@@ -18,7 +18,6 @@ API:
     POST /api/pause        → пауза (user_paused)
     POST /api/stop         → стоп (user_paused)
     POST /api/next         → следующий трек/станция
-    POST /api/prev         → предыдущий трек/станция
     POST /api/volume       → установить громкость
     POST /api/order        → отправить заказ (смена волны) на внешний сервер
     POST /api/orders/remove → убрать треки из «Моего плейлиста»
@@ -57,7 +56,7 @@ log = logging.getLogger(__name__)
 ORDER_MATCH_LIMIT = 5
 
 #: Сколько секунд ждать освобождения MPD-замка на управляющих запросах
-#: (next/prev/pause/play). Дольше — отвечаем «занято», чтобы запрос не «висел».
+#: (next/pause/play). Дольше — отвечаем «занято», чтобы запрос не «висел».
 CONTROL_LOCK_TIMEOUT = 2.0
 
 #: Префиксы потоковых (радио) записей очереди.
@@ -224,7 +223,6 @@ def _offline_now() -> Dict[str, Any]:
         "subtitle": "",
         "cover": None,
         "has_next": False,
-        "has_prev": False,
     }
 
 
@@ -261,7 +259,6 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
             "subtitle": station_catalog.GENRE_NAMES.get(station.genre, "") if station else "",
             "cover": None,
             "has_next": nav,
-            "has_prev": nav,
         }
 
     # Локальный трек: навигация по локальным записям очереди.
@@ -283,7 +280,6 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
             "subtitle": _tag(current, "Artist", "artist"),
             "cover": None,
             "has_next": any(pos > song_pos for pos in positions),
-            "has_prev": any(pos < song_pos for pos in positions),
         }
 
     offline = _offline_now()
@@ -405,7 +401,7 @@ def _register_api(
                     if pos != 0:
                         controller.mpd.move(pos, 0)
                     controller.mpd.play_pos(0)
-                    controller.source = SOURCE_PLAYLIST
+                    controller.begin_playlist()
             except MPDBusyError:
                 return _error("MPD занят, повторите", 503)
             except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
@@ -448,15 +444,6 @@ def _register_api(
         try:
             with controller.mpd.locked(timeout=CONTROL_LOCK_TIMEOUT):
                 controller.next()
-        except MPDBusyError:
-            return _error("MPD занят, повторите", 503)
-        return _ok()
-
-    @app.post("/api/prev")
-    def api_prev() -> Any:
-        try:
-            with controller.mpd.locked(timeout=CONTROL_LOCK_TIMEOUT):
-                controller.prev()
         except MPDBusyError:
             return _error("MPD занят, повторите", 503)
         return _ok()

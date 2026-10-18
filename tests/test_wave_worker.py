@@ -482,3 +482,66 @@ def test_failing_entry_does_not_stop_others(monkeypatch, tmp_path) -> None:
     worker._tick_once()
     assert queue.spoken == []
     assert queue.samples == [cfg.paths.sounds_dir / "08.mp3"]
+
+
+# --- страховка consume в такте -------------------------------------------
+
+class ConsumeController:
+    """Заглушка контроллера: помнит вызовы идемпотентного ``_apply_consume``."""
+
+    def __init__(self, source: str, *, fail: bool = False) -> None:
+        self.source = source
+        self.mpd = None
+        self.fail = fail
+        self.calls = 0
+
+    def _apply_consume(self) -> None:
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("MPD недоступен")
+
+
+def _consume_worker(controller) -> WaveSyncWorker:
+    return WaveSyncWorker(
+        _cfg(),
+        FakeWave(),
+        controller,
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: {"added": []},
+    )
+
+
+def test_tick_reasserts_consume_in_playlist_mode(monkeypatch) -> None:
+    """В режиме «Мой плейлист» каждый такт (вновь) включает consume."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    controller = ConsumeController("playlist")
+    worker = _consume_worker(controller)
+
+    worker._tick_once()
+
+    assert controller.calls == 1
+    assert worker.snapshot()["error"] is None
+
+
+def test_tick_does_not_reassert_consume_in_radio_mode(monkeypatch) -> None:
+    """На радио consume не трогаем (страховка только для плейлиста)."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    controller = ConsumeController("radio")
+    worker = _consume_worker(controller)
+
+    worker._tick_once()
+
+    assert controller.calls == 0
+    assert worker.snapshot()["error"] is None
+
+
+def test_reassert_consume_failure_does_not_break_tick(monkeypatch) -> None:
+    """Сбой включения consume не выставляет ошибку такта и не рвёт воркер."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    controller = ConsumeController("playlist", fail=True)
+    worker = _consume_worker(controller)
+
+    worker._tick_once()
+
+    assert controller.calls == 1
+    assert worker.snapshot()["error"] is None

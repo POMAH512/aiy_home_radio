@@ -8,11 +8,13 @@ GPIO-контроллер кнопки (см. :mod:`radio.gpio_io`), поэто�
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import subprocess
+import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from . import library
 from . import stations as station_catalog
@@ -45,10 +47,6 @@ class Controller(ABC):
     @abstractmethod
     def next(self) -> None:
         """Следующий трек/станция."""
-
-    @abstractmethod
-    def prev(self) -> None:
-        """Предыдущий трек/станция."""
 
     @abstractmethod
     def toggle_source(self) -> None:
@@ -90,6 +88,9 @@ class RadioController(Controller):
         self._last_played: List[str] = []
         #: Файлы, покинувшие очередь, но пока не удалённые (нет замены — держим буфер).
         self._pending_delete: List[str] = []
+        #: Счётчик активных объявлений: ``radio-gpio`` по нему зажигает «яркий» LED.
+        self._announce_depth = 0
+        self._announce_lock = threading.Lock()
 
     # --- источники -------------------------------------------------------
 
@@ -100,6 +101,24 @@ class RadioController(Controller):
             station = station_catalog.STATIONS[0]
             self.station_id = station.id
         return station
+
+    def _apply_consume(self) -> None:
+        """Включает MPD ``consume`` (идемпотентно): проигранное само уходит.
+
+        Как в rpi ``service._apply_consume``: ``consume`` держим ВКЛЮЧЁННЫМ всегда.
+        Станция-поток при этом не «съедается» (она не заканчивается), а сменённые
+        потоки уходят сами; локальный проигранный трек тоже покидает очередь, из-за
+        чего топ-ап видит свободное место и двигает волну. Ошибки не критичны.
+        """
+        try:
+            self.mpd.consume(True)
+        except Exception as exc:  # noqa: BLE001 - consume не должен ломать вызов
+            log.debug("Не удалось включить consume: %s", exc)
+
+    def begin_playlist(self) -> None:
+        """Переводит источник в «Мой плейлист» и (вновь) включает ``consume``."""
+        self.source = SOURCE_PLAYLIST
+        self._apply_consume()
 
     def play_station(self, station_id: Optional[str] = None) -> None:
         """Включает станцию по id (или текущую) и переводит источник в radio.
@@ -113,9 +132,11 @@ class RadioController(Controller):
             log.warning("Каталог станций пуст — включать нечего")
             return
         self.source = SOURCE_RADIO
-        # ``consume`` мог остаться включённым от «Моего плейлиста»: тогда
-        # единственный поток-станция был бы «съеден» и станция оборвалась бы.
-        self.mpd.consume(False)
+        # ``consume`` ОСТАЁТСЯ включённым (rpi держит его всегда): поток-станция не
+        # «съедается», т.к. никогда не заканчивается, а сменённые потоки уходят
+        # сами. Выключать его нельзя — иначе проигранные локальные треки навсегда
+        # застревают в живой очереди и топ-ап волны не двигается.
+        self._apply_consume()
         # Станция ДОПИСЫВАЕТСЯ в очередь, НЕ стирая локальные треки «Моего
         # плейлиста» (rpi ``queue_ops.play_station``): прежние потоки уходят,
         # локальные остаются и продолжатся после станции.
@@ -143,10 +164,6 @@ class RadioController(Controller):
         """Следующая станция по кругу (плоский порядок каталога)."""
         self._cycle_station(1)
 
-    def prev_station(self) -> None:
-        """Предыдущая станция по кругу (плоский порядок каталога)."""
-        self._cycle_station(-1)
-
     def play_playlist(self, name: Optional[str] = None) -> None:
         """Возврат к «Моему плейлисту»: снять потоки и играть локальные треки.
 
@@ -157,8 +174,7 @@ class RadioController(Controller):
         «Мой плейлист пуст» (как раньше).
         """
         if name is not None:
-            self.source = SOURCE_PLAYLIST
-            self.mpd.consume(True)
+            self.begin_playlist()
             self.mpd.purge_streams()
             self._play_named_local(name)
             self._set_user_paused(False)
@@ -167,8 +183,7 @@ class RadioController(Controller):
         if not self.queue_files():
             self.speak("Мой плейлист пуст")
             return
-        self.source = SOURCE_PLAYLIST
-        self.mpd.consume(True)
+        self.begin_playlist()
         self.mpd.purge_streams()
         # Играем первый ЛОКАЛЬНЫЙ трек очереди (потоки уже сняты).
         with self.mpd.locked():
@@ -265,13 +280,6 @@ class RadioController(Controller):
             return ""
         return Path(str(current.get("file") or "")).name
 
-    def prev(self) -> None:
-        """Предыдущий трек (плейлист) или станция (радио)."""
-        if self.source == SOURCE_PLAYLIST:
-            self.mpd.prev()
-        else:
-            self.prev_station()
-
     def playlist_queue(self) -> List[Dict[str, Any]]:
         """Локальные (не потоковые) записи очереди MPD в порядке проигрывания.
 
@@ -335,7 +343,7 @@ class RadioController(Controller):
         Замок MPD держим ТОЛЬКО вокруг самих команд: обновление базы MPD
         (``update`` + ``wait_update``, полная переиндексация — секунды) выполняется
         ВНЕ замка. Иначе фоновый такт держал бы замок долго и стопорил управляющие
-        запросы (``/api/next``/``prev``/``pause``), накапливая их в очередь.
+        запросы (``/api/next``/``/api/pause``), накапливая их в очередь.
 
         :returns: ``True``, если трек действительно добавлен.
         """
@@ -357,7 +365,7 @@ class RadioController(Controller):
             except Exception:
                 pass  # база могла ещё не знать файл — обновим БЕЗ удержания замка
 
-        # Долгая операция — без замка (иначе стопорит next/prev/pause).
+        # Долгая операция — без замка (иначе стопорит next/pause).
         try:
             self.after_download()
         except Exception as exc:  # noqa: BLE001 - обновление не критично
@@ -478,12 +486,17 @@ class RadioController(Controller):
     def set_volume(self, value: int) -> int:
         """Устанавливает громкость с учётом границ конфигурации."""
         clamped = max(self.config.audio.volume_min, min(self.config.audio.volume_max, int(value)))
-        return self.mpd.set_volume(clamped)
+        applied = self.mpd.set_volume(clamped)
+        # Атрибуция: по журналам radio-gpio/radio-web видно, кто меняет громкость.
+        log.info("Громкость: set_volume(%s) → применено %s", value, applied)
+        return applied
 
     def volume_step(self, delta: int) -> int:
         """Меняет громкость на ``delta`` с учётом границ."""
         current = self.mpd.volume()
-        return self.set_volume(current + delta)
+        applied = self.set_volume(current + delta)
+        log.info("Громкость: volume_step(%+d) от %s → %s", delta, current, applied)
+        return applied
 
     def speak_volume(self) -> None:
         """Озвучивает текущую громкость (после длинного нажатия)."""
@@ -516,6 +529,27 @@ class RadioController(Controller):
 
     # --- объявления ------------------------------------------------------
 
+    def is_announcing(self) -> bool:
+        """``True``, пока синтез/воспроизведение объявления не завершены.
+
+        Используется сервисом ``radio-gpio``: пока играет объявление, LED светит
+        ровным ярким светом (:data:`radio.led.STATE_ANNOUNCEMENT`), а не мигает
+        состоянием плеера. Счётчик защищён от вложенных вызовов и потоков.
+        """
+        return self._announce_depth > 0
+
+    @contextlib.contextmanager
+    def _announcing(self) -> Iterator[None]:
+        """Помечает участок как «идёт объявление» (для LED ``radio-gpio``)."""
+        with self._announce_lock:
+            self._announce_depth += 1
+        try:
+            yield
+        finally:
+            with self._announce_lock:
+                if self._announce_depth > 0:
+                    self._announce_depth -= 1
+
     def speak(self, text: str) -> None:
         """Озвучивает текст поверх радио.
 
@@ -528,22 +562,26 @@ class RadioController(Controller):
         Порядок: СНАЧАЛА синтез (музыка продолжает играть — нет долгой тишины),
         и только ЗАТЕМ пауза/дукинг и воспроизведение. Сбой синтеза музыку не
         трогает: пауза/дукинг не применяются, ошибка только логируется.
+
+        На всё время синтеза и проигрывания :meth:`is_announcing` возвращает
+        ``True`` (для LED ``radio-gpio``).
         """
-        volume = self._announce_volume()
+        with self._announcing():
+            volume = self._announce_volume()
 
-        try:
-            path = self.tts.synthesize(text)
-        except TTSError as exc:
-            log.warning("Озвучка не удалась: %s", exc)
-            return  # синтез не удался — музыку не глушим и не паузим
-
-        def play() -> None:
             try:
-                self.tts.play_file(path, duck=True, volume=volume)
+                path = self.tts.synthesize(text)
             except TTSError as exc:
                 log.warning("Озвучка не удалась: %s", exc)
+                return  # синтез не удался — музыку не глушим и не паузим
 
-        self._with_pause(play)
+            def play() -> None:
+                try:
+                    self.tts.play_file(path, duck=True, volume=volume)
+                except TTSError as exc:
+                    log.warning("Озвучка не удалась: %s", exc)
+
+            self._with_pause(play)
 
     def play_sample(self, path: Path) -> None:
         """Проигрывает звуковой образец как объявление (для расписания).
@@ -557,20 +595,21 @@ class RadioController(Controller):
         if not target.is_file():
             log.debug("Образец объявления не найден: %s", target)
             return
-        volume = self._announce_volume()
+        with self._announcing():
+            volume = self._announce_volume()
 
-        def play() -> None:
+            def play() -> None:
+                try:
+                    self.tts.play_file(target, duck=True, volume=volume)
+                except TTSError as exc:
+                    log.warning("Образец объявления не сыграл: %s", exc)
+                except Exception as exc:  # noqa: BLE001 - плеер может упасть как угодно
+                    log.warning("Образец объявления не сыграл: %s", exc)
+
             try:
-                self.tts.play_file(target, duck=True, volume=volume)
-            except TTSError as exc:
+                self._with_pause(play)
+            except Exception as exc:  # noqa: BLE001 - объявление не критично
                 log.warning("Образец объявления не сыграл: %s", exc)
-            except Exception as exc:  # noqa: BLE001 - плеер может упасть как угодно
-                log.warning("Образец объявления не сыграл: %s", exc)
-
-        try:
-            self._with_pause(play)
-        except Exception as exc:  # noqa: BLE001 - объявление не критично
-            log.warning("Образец объявления не сыграл: %s", exc)
 
     def _announce_volume(self) -> Optional[int]:
         """Громкость объявления: текущая громкость MPD + headroom (0..100).
@@ -640,8 +679,11 @@ class RadioController(Controller):
             if station is not None
             else None
         )
-        if self.source == SOURCE_PLAYLIST:
-            self.note_current(current)
+        # Текущий трек отслеживаем ВСЕГДА, независимо от источника: пока играет
+        # радио, локальный трек, оставшийся в очереди, тоже должен помечаться
+        # проигранным и удаляться (иначе он навсегда остаётся в буфере). Поток
+        # ``note_current`` сам пропускает (stream-safe).
+        self.note_current(current)
         return {
             "source": self.source,
             "state": status.get("state", "stop"),
@@ -672,9 +714,18 @@ class RadioController(Controller):
         Трек, ушедший из очереди (проигран/пропущен), можно удалить — НО только
         если в очереди осталась замена (другой локальный трек). Последний локальный
         трек держим, чтобы буфер не остался пустым (см. ``_pending_delete``).
+
+        Stream-safe: если текущий файл — поток (``http://``/``https://``) или пуст,
+        НЕ помечаем его проигранным и НЕ трогаем ``_last_marked`` (это не локальный
+        трек), но всё равно пробуем завершить отложенные удаления.
         """
         try:
-            file_name = Path(str((current or {}).get("file") or "")).name
+            raw = str((current or {}).get("file") or "")
+            if not raw or raw.startswith(("http://", "https://")):
+                # Поток/пусто: историю не пишем, ``_last_marked`` не сбиваем.
+                self.flush_pending_deletes()
+                return
+            file_name = Path(raw).name
             if file_name and file_name != self._last_marked:
                 previous = self._last_marked
                 self._last_marked = file_name

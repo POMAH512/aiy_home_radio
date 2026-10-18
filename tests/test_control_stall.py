@@ -100,7 +100,7 @@ class AddFailMPD:
 
 
 def test_add_local_updates_db_outside_lock(tmp_path) -> None:
-    """Долгая переиндексация MPD выполняется вне замка (не стопорит next/prev)."""
+    """Долгая переиндексация MPD выполняется вне замка (не стопорит next/pause)."""
     ctrl = RadioController(Config())
     mpd = AddFailMPD()
     ctrl.mpd = mpd

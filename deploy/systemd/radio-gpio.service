@@ -1,0 +1,17 @@
+[Unit]
+Description=aiy_home_radio — кнопка и LED на GPIO (жесты, индикация состояния)
+After=radio-mpd.service radio-init.service
+Wants=radio-mpd.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/radio
+Environment=PYTHONPATH=/home/pi/radio/src
+Environment=RADIO_CONFIG=/home/pi/radio/config.yaml
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/radio/.venv/bin/python -m radio.gpio_io
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
