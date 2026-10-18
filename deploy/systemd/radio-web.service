@@ -1,0 +1,18 @@
+[Unit]
+Description=aiy_home_radio — веб-интерфейс интернет-радио (Flask)
+After=network-online.target radio-mpd.service radio-init.service
+Wants=network-online.target radio-init.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/radio
+Environment=PYTHONPATH=/home/pi/radio/src
+Environment=RADIO_CONFIG=/home/pi/radio/config.yaml
+Environment=PYTHONUNBUFFERED=1
+# Логи также в journalctl --user -u radio-web.
+ExecStart=/home/pi/radio/.venv/bin/python -m radio.webapp
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

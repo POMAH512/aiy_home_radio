@@ -1,0 +1,36 @@
+# Локальные заметки окружения (никогда не коммитим — внутри IP/hostkey).
+AGENTS.md
+
+# Секреты и локальный конфиг: координаты, пароль/ключ SFTP, зона и т.п.
+config.yaml
+cookies*
+*.key
+id_rsa*
+id_ed25519*
+
+# Виртуальные окружения и кеши Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Логи
+*.log
+
+# Данные и загрузки (плейлист, кеш озвучки, скачанная музыка)
+data/
+library/
+downloads/
+
+# Аудио-кеш TTS и прочие mp3
+*.mp3
+*.ogg.tmp
+
+# Служебные файлы редакторов / ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

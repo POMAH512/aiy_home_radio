@@ -1,0 +1,765 @@
+"""Высокоуровневое управление радио.
+
+:class:`RadioController` связывает MPD, локальный «Мой плейлист», озвучку и
+каталог станций в единый интерфейс. Его используют и веб-приложение, и
+GPIO-контроллер кнопки (см. :mod:`radio.gpio_io`), поэтому поведение одинаково
+для обоих способов управления.
+"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from . import library
+from . import stations as station_catalog
+from .autoplay import set_user_paused
+from .config import Config
+from .mpdctl import MPDController
+from .playlist import PlaylistError, PlaylistManager
+from .tts import TTS, TTSError
+
+log = logging.getLogger(__name__)
+
+SOURCE_RADIO = "radio"
+SOURCE_PLAYLIST = "playlist"
+VALID_SOURCES = (SOURCE_RADIO, SOURCE_PLAYLIST)
+
+
+def _queue_pos(entry: Dict[str, Any]) -> int:
+    """Позиция записи очереди для сортировки (``-1``, если неизвестна)."""
+    pos = entry.get("pos")
+    return pos if isinstance(pos, int) else -1
+
+
+class Controller(ABC):
+    """Интерфейс управления, на который завязан GPIO-контроллер кнопки."""
+
+    @abstractmethod
+    def play_pause(self) -> None:
+        """Пауза/воспроизведение."""
+
+    @abstractmethod
+    def next(self) -> None:
+        """Следующий трек/станция."""
+
+    @abstractmethod
+    def prev(self) -> None:
+        """Предыдущий трек/станция."""
+
+    @abstractmethod
+    def toggle_source(self) -> None:
+        """Переключить источник радио/плейлист."""
+
+    @abstractmethod
+    def volume_step(self, delta: int) -> int:
+        """Изменить громкость на ``delta``; вернуть новую громкость."""
+
+    @abstractmethod
+    def speak_volume(self) -> None:
+        """Озвучить текущую громкость."""
+
+    @abstractmethod
+    def poweroff(self) -> None:
+        """Выключить питание устройства."""
+
+    @abstractmethod
+    def beep(self) -> None:
+        """Короткий звуковой сигнал нажатия."""
+
+
+class RadioController(Controller):
+    """Реализация управления радио поверх MPD/TTS/плейлиста."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.mpd = MPDController(config.mpd)
+        self.tts = TTS(config.audio, config.paths.voice_cache_dir, config.net)
+        self.playlist = PlaylistManager(config.paths.music_dir)
+        self.source = SOURCE_RADIO
+        #: id текущей станции в плоском каталоге (см. radio.stations).
+        self.station_id: Optional[str] = (
+            station_catalog.STATIONS[0].id if station_catalog.STATIONS else None
+        )
+        #: История прослушиваний для LRU-вытеснения локальной библиотеки.
+        self.history_path = library.history_path(config.paths.data_dir)
+        self._last_marked: Optional[str] = None
+        self._last_played: List[str] = []
+        #: Файлы, покинувшие очередь, но пока не удалённые (нет замены — держим буфер).
+        self._pending_delete: List[str] = []
+
+    # --- источники -------------------------------------------------------
+
+    def current_station(self) -> Optional["station_catalog.Station"]:
+        """Текущая станция каталога (или первая, если id потерялся)."""
+        station = station_catalog.by_id(self.station_id) if self.station_id else None
+        if station is None and station_catalog.STATIONS:
+            station = station_catalog.STATIONS[0]
+            self.station_id = station.id
+        return station
+
+    def play_station(self, station_id: Optional[str] = None) -> None:
+        """Включает станцию по id (или текущую) и переводит источник в radio.
+
+        Неизвестный id игнорируется — остаётся текущая станция.
+        """
+        if station_id is not None and station_catalog.by_id(station_id) is not None:
+            self.station_id = station_id
+        station = self.current_station()
+        if station is None:
+            log.warning("Каталог станций пуст — включать нечего")
+            return
+        self.source = SOURCE_RADIO
+        # ``consume`` мог остаться включённым от «Моего плейлиста»: тогда
+        # единственный поток-станция был бы «съеден» и станция оборвалась бы.
+        self.mpd.consume(False)
+        # Станция ДОПИСЫВАЕТСЯ в очередь, НЕ стирая локальные треки «Моего
+        # плейлиста» (rpi ``queue_ops.play_station``): прежние потоки уходят,
+        # локальные остаются и продолжатся после станции.
+        self.mpd.play_stream(station.url)
+        self._set_user_paused(False)
+        log.info("Играет станция: %s", station.name)
+
+    def _set_user_paused(self, paused: bool) -> None:
+        """Запоминает ручной стоп/паузу (автопродление не спорит с человеком)."""
+        try:
+            set_user_paused(self.config.paths.data_dir, paused)
+        except Exception as exc:  # noqa: BLE001 - флаг не критичен
+            log.debug("Не удалось сохранить user_paused: %s", exc)
+
+    def _cycle_station(self, step: int) -> None:
+        """Переходит к соседней станции плоского каталога (с зацикливанием)."""
+        station = station_catalog.neighbour(self.station_id, step)
+        if station is None:
+            log.warning("Каталог станций пуст — переключать нечего")
+            return
+        self.station_id = station.id
+        self.play_station()
+
+    def next_station(self) -> None:
+        """Следующая станция по кругу (плоский порядок каталога)."""
+        self._cycle_station(1)
+
+    def prev_station(self) -> None:
+        """Предыдущая станция по кругу (плоский порядок каталога)."""
+        self._cycle_station(-1)
+
+    def play_playlist(self, name: Optional[str] = None) -> None:
+        """Возврат к «Моему плейлисту»: снять потоки и играть локальные треки.
+
+        Очередь НЕ стирается и НЕ перезагружается из библиотеки: локальные треки
+        уже живут в живой очереди MPD (их держит фоновый топ-ап). Проигранное
+        уходит само (``consume``). Без имени играем первый локальный трек; имя
+        переводит названный трек в начало очереди. Если локальных нет — озвучиваем
+        «Мой плейлист пуст» (как раньше).
+        """
+        if name is not None:
+            self.source = SOURCE_PLAYLIST
+            self.mpd.consume(True)
+            self.mpd.purge_streams()
+            self._play_named_local(name)
+            self._set_user_paused(False)
+            return
+
+        if not self.queue_files():
+            self.speak("Мой плейлист пуст")
+            return
+        self.source = SOURCE_PLAYLIST
+        self.mpd.consume(True)
+        self.mpd.purge_streams()
+        # Играем первый ЛОКАЛЬНЫЙ трек очереди (потоки уже сняты).
+        with self.mpd.locked():
+            for item in self.mpd.queue():
+                file = str(item.get("file") or "")
+                pos = item.get("pos")
+                if file and not file.startswith(("http://", "https://")) and pos is not None:
+                    self.mpd.play_pos(pos)
+                    break
+        self._set_user_paused(False)
+        log.info("Играет «Мой плейлист»")
+
+    def _play_named_local(self, name: str) -> None:
+        """Переводит названный локальный трек в начало очереди и играет его.
+
+        Если трека в очереди нет, но он есть в библиотеке — дописываем и играем
+        (как rpi ``queue_ops.play_local_now``); иначе :class:`PlaylistError`.
+        """
+        base = Path(str(name)).name
+        with self.mpd.locked():
+            pos = self._local_pos(base)
+            if pos is None:
+                if not self.playlist.exists(base):
+                    raise PlaylistError(f"Трек не найден: {name}")
+                self.mpd.add(base)
+                pos = self._local_pos(base)
+            if pos is None:
+                raise PlaylistError(f"Трек не найден: {name}")
+            if pos != 0:
+                self.mpd.move(pos, 0)
+            self.mpd.play_pos(0)
+        library.mark_played(self.history_path, base)
+        log.info("Играет «Мой плейлист» с трека: %s", base)
+
+    def _local_pos(self, base: str) -> Optional[int]:
+        """Позиция локального трека с именем ``base`` в очереди (или ``None``)."""
+        for item in self.mpd.queue():
+            if Path(str(item.get("file") or "")).name == base:
+                pos = item.get("pos")
+                if pos is not None:
+                    return pos
+        return None
+
+    def toggle_source(self) -> None:
+        """Переключает источник: radio <-> playlist."""
+        if self.source == SOURCE_RADIO:
+            self.play_playlist()
+        else:
+            self.play_station()
+
+    # --- базовое управление ---------------------------------------------
+
+    def play_pause(self) -> None:
+        """Пауза/воспроизведение (ручное действие — фиксируем ``user_paused``)."""
+        self.mpd.toggle()
+        try:
+            playing = self.mpd.status().get("state") == "play"
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось узнать состояние MPD: %s", exc)
+            return
+        self._set_user_paused(not playing)
+
+    def next(self) -> None:
+        """Следующий трек (плейлист) или станция (радио).
+
+        Для плейлиста — семантика «пропустить»: уходим вперёд и убираем из
+        очереди покинутый трек (как ``next_local`` в rpi-radio); файл в кэше
+        остаётся.
+        """
+        if self.source == SOURCE_PLAYLIST:
+            self._skip_playlist()
+        else:
+            self.next_station()
+
+    def _skip_playlist(self) -> None:
+        """Переход вперёд с удалением покинутого трека — ОДНОЙ атомарной операцией.
+
+        Чтение текущего ≥ ``next()`` ≥ чтение текущего ≥ ``delete_file(left)`` идут
+        под одним замком, чтобы параллельный фоновый такт не вклинился между ними.
+        """
+        with self.mpd.locked():
+            left = self._current_basename()
+            self.mpd.next()
+            if not left:
+                return
+            if left != self._current_basename():
+                self.mpd.delete_file(left)
+
+    def _current_basename(self) -> str:
+        """Имя файла текущего трека MPD (поток тоже; ``""`` если неизвестно)."""
+        try:
+            current = self.mpd.current() or {}
+        except Exception:  # noqa: BLE001 - MPD может быть недоступен
+            return ""
+        return Path(str(current.get("file") or "")).name
+
+    def prev(self) -> None:
+        """Предыдущий трек (плейлист) или станция (радио)."""
+        if self.source == SOURCE_PLAYLIST:
+            self.mpd.prev()
+        else:
+            self.prev_station()
+
+    def playlist_queue(self) -> List[Dict[str, Any]]:
+        """Локальные (не потоковые) записи очереди MPD в порядке проигрывания.
+
+        :returns: ``[{name, file, playing}]``; ``playing`` — текущий трек.
+        """
+        current_file = str((self.mpd.current() or {}).get("file") or "")
+        entries: List[Dict[str, Any]] = []
+        for item in self.mpd.queue():
+            file = str(item.get("file") or "")
+            if not file or file.startswith(("http://", "https://")):
+                continue
+            entries.append(
+                {
+                    "name": Path(file).name,
+                    "file": file,
+                    "playing": bool(current_file) and file == current_file,
+                }
+            )
+        return entries
+
+    def remove_from_queue(self, name: str) -> bool:
+        """Убирает трек из живой очереди MPD (файл в кэше остаётся)."""
+        base = Path(str(name)).name
+        if not base:
+            return False
+        return bool(self.mpd.delete_file(base))
+
+    def purge_streams(self) -> int:
+        """Убирает из очереди все потоковые (радио) записи; возвращает счёт.
+
+        Станция — транзитная запись: она нужна MPD, чтобы «сыграть» поток, но не
+        должна оставаться в списке между локальными треками. Вызывается перед
+        тем, как включить трек «Моего плейлиста», чтобы MPD не ушёл в поток
+        после последнего локального трека.
+        """
+        removed = 0
+        with self.mpd.locked():
+            for entry in sorted(self.mpd.queue(), key=_queue_pos, reverse=True):
+                file = str(entry.get("file") or "")
+                pos = entry.get("pos")
+                if pos is None or not file.startswith(("http://", "https://")):
+                    continue
+                self.mpd.delete_pos(pos)
+                removed += 1
+        return removed
+
+    # --- живая очередь: адаптер для топ-апа ------------------------------
+
+    def queue_files(self) -> List[str]:
+        """Имена непотоковых треков очереди MPD в порядке проигрывания."""
+        return [
+            Path(str(entry.get("file") or "")).name
+            for entry in self.mpd.queue()
+            if entry.get("file")
+            and not str(entry.get("file")).startswith(("http://", "https://"))
+        ]
+
+    def add_local(self, name: str) -> bool:
+        """Дописывает локальный трек в КОНЕЦ очереди (без дублей).
+
+        Замок MPD держим ТОЛЬКО вокруг самих команд: обновление базы MPD
+        (``update`` + ``wait_update``, полная переиндексация — секунды) выполняется
+        ВНЕ замка. Иначе фоновый такт держал бы замок долго и стопорил управляющие
+        запросы (``/api/next``/``prev``/``pause``), накапливая их в очередь.
+
+        :returns: ``True``, если трек действительно добавлен.
+        """
+        base = Path(str(name)).name
+        if not base:
+            return False
+
+        def present() -> bool:
+            return base in {
+                Path(str(entry.get("file") or "")).name for entry in self.mpd.queue()
+            }
+
+        with self.mpd.locked():
+            if present():
+                return False
+            try:
+                self.mpd.add(base)
+                return True
+            except Exception:
+                pass  # база могла ещё не знать файл — обновим БЕЗ удержания замка
+
+        # Долгая операция — без замка (иначе стопорит next/prev/pause).
+        try:
+            self.after_download()
+        except Exception as exc:  # noqa: BLE001 - обновление не критично
+            log.debug("Не удалось обновить базу MPD: %s", exc)
+
+        with self.mpd.locked():
+            if present():
+                return False
+            try:
+                self.mpd.add(base)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Не удалось добавить в очередь %s: %s", base, exc)
+                return False
+
+    def after_download(self) -> None:
+        """Обновляет базу MPD, чтобы свежескачанный трек стал доступен в очереди."""
+        self.mpd.update("")
+        self.mpd.wait_update()
+
+    def clear_pending(self, keep_ahead: int = 1) -> int:
+        """Смена волны: оставить играющий трек и ``keep_ahead`` следом, убрать прочее.
+
+        Возвращает число удалённых записей. Если ничего не играет — очередь
+        очищается полностью (как rpi ``queue_ops.clear_pending``).
+        """
+        removed = 0
+        with self.mpd.locked():
+            entries = self.mpd.queue()
+            try:
+                raw_song = self.mpd.status().get("song")
+                cur_pos = int(raw_song) if raw_song is not None else None
+            except (TypeError, ValueError):
+                cur_pos = None
+            keep: set = set()
+            if cur_pos is not None:
+                keep.add(cur_pos)
+                for step in range(1, max(0, int(keep_ahead)) + 1):
+                    keep.add(cur_pos + step)
+            for entry in sorted(entries, key=_queue_pos, reverse=True):
+                pos = entry.get("pos")
+                if pos is None or pos in keep:
+                    continue
+                self.mpd.delete_pos(pos)
+                removed += 1
+        return removed
+
+    def removal_plan(self, requested: List[str]) -> Dict[str, Any]:
+        """Что из ``requested`` реально можно убрать из живой очереди.
+
+        Правила: НЕ убираем текущий/загруженный трек (в т.ч. на паузе/стопе, где
+        ``song == -1``) и НЕ отдаём буфер локальных треков в ноль — минимум один
+        локальный остаётся.
+
+        :returns: ``{"positions": [pos...], "names": [...], "kept": [...],
+        "blocked": [...], "current_hit": bool, "total": int}``. ``kept`` — то, что
+        оставлено ради буфера; ``blocked`` — текущий/отсутствующие/потоки.
+        """
+        try:
+            entries = self.mpd.queue()
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось прочитать очередь: %s", exc)
+            return {
+                "positions": [],
+                "names": [],
+                "kept": [],
+                "blocked": [str(x) for x in requested],
+                "current_hit": False,
+                "total": 0,
+            }
+
+        current = self.current_file_name()
+        local: List[Dict[str, Any]] = []
+        by_name: Dict[str, int] = {}
+        for entry in entries:
+            pos = entry.get("pos")
+            raw = str(entry.get("file") or "")
+            if pos is None or not raw or raw.startswith(("http://", "https://")):
+                continue
+            name = Path(raw).name
+            local.append({"pos": pos, "name": name})
+            by_name.setdefault(name, pos)
+        total = len(local)
+
+        candidates: Dict[str, int] = {}
+        kept: List[str] = []
+        blocked: List[str] = []
+        current_hit = False
+        for raw in requested:
+            name = Path(str(raw)).name
+            if not name:
+                continue
+            if current and name == current:
+                current_hit = True
+                blocked.append(name)
+                continue
+            pos = by_name.get(name)
+            if pos is None:
+                blocked.append(name)
+                continue
+            candidates[name] = pos
+
+        # Не оставляем буфер пустым: если уборка снесла бы все локальные — держим один.
+        if candidates and total - len(candidates) < 1:
+            keep = min(candidates, key=lambda n: candidates[n])
+            kept.append(keep)
+            del candidates[keep]
+
+        return {
+            "positions": list(candidates.values()),
+            "names": list(candidates.keys()),
+            "kept": kept,
+            "blocked": blocked,
+            "current_hit": current_hit,
+            "total": total,
+        }
+
+    def set_volume(self, value: int) -> int:
+        """Устанавливает громкость с учётом границ конфигурации."""
+        clamped = max(self.config.audio.volume_min, min(self.config.audio.volume_max, int(value)))
+        return self.mpd.set_volume(clamped)
+
+    def volume_step(self, delta: int) -> int:
+        """Меняет громкость на ``delta`` с учётом границ."""
+        current = self.mpd.volume()
+        return self.set_volume(current + delta)
+
+    def speak_volume(self) -> None:
+        """Озвучивает текущую громкость (после длинного нажатия)."""
+        self.speak(f"Громкость {self.mpd.volume()}")
+
+    def beep(self) -> None:
+        """Звуковой сигнал нажатия (без паузы MPD; ошибки не критичны).
+
+        Живой поток на паузу НЕ ставим (ICY-сервер рвёт соединение), поэтому
+        бип приглушает звук штатным PulseAudio-ducking'ом и играет поверх эфира.
+        """
+        beep = self.tts.audio.beep_file
+        if not beep or not Path(beep).is_file():
+            return
+        try:
+            self.tts.play_beep(duck=True)
+        except TTSError as exc:
+            log.debug("Бип не сыграл: %s", exc)
+
+    def poweroff(self) -> None:
+        """Озвучивает прощание и выключает питание."""
+        try:
+            self.tts.speak("Выключаюсь")
+        except TTSError as exc:
+            log.warning("Не удалось озвучить выключение: %s", exc)
+        try:
+            subprocess.run(["sudo", "systemctl", "poweroff"], check=False, timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.error("Не удалось выключить питание: %s", exc)
+
+    # --- объявления ------------------------------------------------------
+
+    def speak(self, text: str) -> None:
+        """Озвучивает текст поверх радио.
+
+        Громкость объявления = текущая громкость MPD + ``audio.announce_headroom``
+        (по умолчанию +10), а НЕ 100% — чтобы объявление было чуть громче музыки,
+        но не било по ушам. Для локального плейлиста MPD ставится на паузу (музыка
+        не мешает), для живого потока MPD НЕ паузим (ICY рвёт соединение) — звук
+        станции глушится PulseAudio-ducking'ом её sink-input.
+
+        Порядок: СНАЧАЛА синтез (музыка продолжает играть — нет долгой тишины),
+        и только ЗАТЕМ пауза/дукинг и воспроизведение. Сбой синтеза музыку не
+        трогает: пауза/дукинг не применяются, ошибка только логируется.
+        """
+        volume = self._announce_volume()
+
+        try:
+            path = self.tts.synthesize(text)
+        except TTSError as exc:
+            log.warning("Озвучка не удалась: %s", exc)
+            return  # синтез не удался — музыку не глушим и не паузим
+
+        def play() -> None:
+            try:
+                self.tts.play_file(path, duck=True, volume=volume)
+            except TTSError as exc:
+                log.warning("Озвучка не удалась: %s", exc)
+
+        self._with_pause(play)
+
+    def play_sample(self, path: Path) -> None:
+        """Проигрывает звуковой образец как объявление (для расписания).
+
+        Использует тот же путь, что и :meth:`speak`: громкость объявления
+        (:meth:`_announce_volume`) + ducking/пауза (:meth:`_with_pause`). Никогда
+        не поднимает исключений — сбой только логируется, чтобы фоновая нить не
+        падала.
+        """
+        target = Path(path)
+        if not target.is_file():
+            log.debug("Образец объявления не найден: %s", target)
+            return
+        volume = self._announce_volume()
+
+        def play() -> None:
+            try:
+                self.tts.play_file(target, duck=True, volume=volume)
+            except TTSError as exc:
+                log.warning("Образец объявления не сыграл: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - плеер может упасть как угодно
+                log.warning("Образец объявления не сыграл: %s", exc)
+
+        try:
+            self._with_pause(play)
+        except Exception as exc:  # noqa: BLE001 - объявление не критично
+            log.warning("Образец объявления не сыграл: %s", exc)
+
+    def _announce_volume(self) -> Optional[int]:
+        """Громкость объявления: текущая громкость MPD + headroom (0..100).
+
+        ``None`` — если громкость MPD недоступна (тогда играем на дефолтной
+        ``audio.player_volume``).
+        """
+        try:
+            base = int(self.mpd.volume())
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось узнать громкость MPD: %s", exc)
+            return None
+        if base < 0:  # MPD отдаёт -1, когда микшер недоступен
+            return None
+        headroom = int(getattr(self.config.audio, "announce_headroom", 10) or 0)
+        return max(0, min(100, base + headroom))
+
+    def _with_pause(self, fn: Callable[[], Any]) -> Any:
+        """Ставит MPD на паузу на время ``fn`` ТОЛЬКО для локального плейлиста.
+
+        Живой поток (радио) на паузу не ставим: ICY-сервер рвёт соединение при
+        паузе (MPD issue #322), и станция замолкает. Для радио объявление/бип
+        приглушаются штатным PulseAudio-ducking'ом (``TTS.speak(duck=True)`` /
+        ``play_beep(duck=True)``). Если MPD был на паузе или недоступен — не
+        возобновляем. Ошибки MPD не критичны.
+        """
+        pause_mpd = self.source != SOURCE_RADIO
+        was_playing = False
+        if pause_mpd:
+            try:
+                was_playing = self.mpd.status().get("state") == "play"
+            except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+                log.debug("Не удалось узнать состояние MPD: %s", exc)
+            if was_playing:
+                try:
+                    self.mpd.pause()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("Не удалось поставить MPD на паузу: %s", exc)
+        try:
+            return fn()
+        finally:
+            if pause_mpd and was_playing:
+                try:
+                    self.mpd.play()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("Не удалось возобновить MPD: %s", exc)
+
+    def dedupe_played(self, played: List[str]) -> List[str]:
+        """Запоминает сыгранные локальные файлы (для отложенного удаления)."""
+        self._last_played = list(played)
+        return self._last_played
+
+    # --- информация для UI ----------------------------------------------
+
+    def status(self) -> Dict[str, Any]:
+        """Сводный статус для веб-интерфейса."""
+        status = self.mpd.status()
+        current = self.mpd.current() or {}
+        station = self.current_station()
+        station_payload = (
+            {
+                "id": station.id,
+                "name": station.name,
+                "url": station.url,
+                "genre": station.genre,
+            }
+            if station is not None
+            else None
+        )
+        if self.source == SOURCE_PLAYLIST:
+            self.note_current(current)
+        return {
+            "source": self.source,
+            "state": status.get("state", "stop"),
+            "volume": status.get("volume"),
+            "station": station_payload,
+            "current": current,
+        }
+
+    def current_file_name(self) -> str:
+        """Имя текущего/загруженного ЛОКАЛЬНОГО трека (устойчиво к ``song == -1``).
+
+        Берём ``currentsong`` (он остаётся валидным на паузе/стопе), а не числовой
+        индекс ``song`` — в этих состояниях он часто ``-1``. Потоки → ``""``.
+        """
+        try:
+            current = self.mpd.current() or {}
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось прочитать текущий трек: %s", exc)
+            return ""
+        raw = str(current.get("file") or "")
+        if not raw or raw.startswith(("http://", "https://")):
+            return ""
+        return Path(raw).name
+
+    def note_current(self, current: Dict[str, Any]) -> None:
+        """Отслеживает смену трека: удаляет покинутый локальный файл (транзитный буфер).
+
+        Трек, ушедший из очереди (проигран/пропущен), можно удалить — НО только
+        если в очереди осталась замена (другой локальный трек). Последний локальный
+        трек держим, чтобы буфер не остался пустым (см. ``_pending_delete``).
+        """
+        try:
+            file_name = Path(str((current or {}).get("file") or "")).name
+            if file_name and file_name != self._last_marked:
+                previous = self._last_marked
+                self._last_marked = file_name
+                try:
+                    library.mark_played(self.history_path, file_name)
+                except Exception:  # noqa: BLE001 - история не критична
+                    log.debug("Не удалось записать историю: %s", file_name)
+                if previous:
+                    self._delete_left_file(previous)
+            self.flush_pending_deletes()
+        except Exception as exc:  # noqa: BLE001 - отслеживание не критично
+            log.debug("Не удалось отследить трек: %s", exc)
+
+    def _delete_left_file(self, name: str) -> None:
+        """Удаляет локальный файл, покинувший очередь, — если есть замена.
+
+        Файл НЕ трогаем, если это текущий/загруженный трек, если он ещё в очереди
+        или если это ПОСЛЕДНИЙ локальный трек (буфер нельзя оставить пустым): такой
+        файл откладываем до появления замены (``_pending_delete``).
+        """
+        base = Path(str(name)).name
+        if not base or base.startswith(("http://", "https://")):
+            return
+        if base == self.current_file_name():
+            return  # текущий/загруженный (в т.ч. на паузе/стопе) не удаляем
+        try:
+            queued = self.queue_files()
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось прочитать очередь для удаления: %s", exc)
+            return
+        if base in queued:
+            return  # ещё в очереди — не трогаем
+        if not queued:
+            # Замены нет: держим последний локальный файл, пока не появится новый.
+            if base not in self._pending_delete:
+                self._pending_delete.append(base)
+            return
+        self._unlink_local(base)
+
+    def flush_pending_deletes(self) -> None:
+        """Удаляет отложенные файлы, как только в очереди появилась замена.
+
+        Отложенные (``_pending_delete``) держались, чтобы буфер не опустел. Как
+        только в очереди снова есть локальный трек — их можно удалить. Если трек
+        вернулся в очередь или снова стал текущим — перестаём за ним следить.
+        """
+        if not self._pending_delete:
+            return
+        try:
+            queued = set(self.queue_files())
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось прочитать очередь для отложенного удаления: %s", exc)
+            return
+        current = self.current_file_name()
+        remaining: List[str] = []
+        for base in self._pending_delete:
+            if base in queued or base == current:
+                continue  # вернулся/играет — не удаляем
+            if not queued:
+                remaining.append(base)  # замены всё ещё нет — держим
+                continue
+            self._unlink_local(base)
+        self._pending_delete = remaining
+
+    def _unlink_local(self, name: str) -> None:
+        """Удаляет файл локального трека из каталога (транзитный буфер)."""
+        base = Path(str(name)).name
+        if not base or base.startswith(("http://", "https://")):
+            return
+        target = Path(self.playlist.music_dir) / base
+        try:
+            if target.is_file():
+                target.unlink()
+                log.info("Удалён проигранный трек: %s", base)
+        except OSError as exc:
+            log.debug("Не удалось удалить %s: %s", base, exc)
+
+    def remove_played_files(self) -> List[str]:
+        """Удаляет локальные файлы, помеченные как сыгранные."""
+        removed = []
+        for name in list(self._last_played):
+            try:
+                if self.playlist.remove(name):
+                    removed.append(name)
+            except PlaylistError:
+                continue
+        self._last_played = []
+        return removed

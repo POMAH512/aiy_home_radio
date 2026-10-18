@@ -1,0 +1,484 @@
+"""Тесты долгоживущего топ-ап воркера (без сети и без зависаний)."""
+
+from __future__ import annotations
+
+import threading
+from datetime import datetime
+from types import SimpleNamespace
+
+from radio import wave_worker as ww
+from radio.scheduler import ScheduleEntry, Scheduler
+from radio.wave_worker import WaveSyncWorker
+
+
+class FakeWave:
+    """Заглушка WaveState: ``is_pending`` без обращения к диску."""
+
+    def __init__(self, pending: bool = False) -> None:
+        self._pending = pending
+
+    def is_pending(self) -> bool:
+        return self._pending
+
+
+class RecordingFetcher:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _cfg(list_target: int = 3, poll_interval: float = 30.0, enabled: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        autoplay=SimpleNamespace(
+            enabled=enabled,
+            list_target=list_target,
+            poll_interval=poll_interval,
+            wave_stall_seconds=120.0,
+        ),
+        youtubot=SimpleNamespace(),
+        net=SimpleNamespace(),
+    )
+
+
+def test_kick_is_non_blocking_and_single_instance(monkeypatch) -> None:
+    """``kick`` не блокирует, а повторные вызовы не запускают второй такт."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"factory": 0}
+
+    def tick_fn(cfg, wave, fetcher, queue, list_target):
+        started.set()
+        release.wait(timeout=5)
+        return {"added": ["a.ogg"]}
+
+    def factory():
+        calls["factory"] += 1
+        return RecordingFetcher()
+
+    worker = WaveSyncWorker(
+        _cfg(), FakeWave(), object(), fetcher_factory=factory, tick_fn=tick_fn
+    )
+
+    first = worker.kick()  # должен вернуться немедленно, такт ещё заблокирован
+    assert first["running"] is True
+    assert started.wait(timeout=2)
+    assert not release.is_set()
+
+    second = worker.kick()  # такт уже идёт — второй не стартует
+    assert second["running"] is True
+    assert calls["factory"] == 1
+
+    release.set()
+    result = worker.wait_idle(timeout=5)
+    assert result["running"] is False
+    assert result["added"] == ["a.ogg"]
+    assert calls["factory"] == 1
+
+    worker.stop()
+    worker.join(timeout=5)
+    thread = worker._thread
+    assert thread is not None and not thread.is_alive()
+
+
+def test_worker_renices(monkeypatch) -> None:
+    """Поток понижает приоритет (``os.nice``); ошибки не критичны."""
+    levels = []
+    monkeypatch.setattr(ww, "_renice", lambda level=None: levels.append(level or ww.NICE_LEVEL))
+    worker = WaveSyncWorker(
+        _cfg(), FakeWave(), object(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda cfg, wave, fetcher, queue, target: {"added": []},
+    )
+    worker.kick()
+    worker.wait_idle(timeout=5)
+    assert levels == [ww.NICE_LEVEL]
+    worker.stop()
+    worker.join(timeout=5)
+
+
+def test_worker_swallows_errors(monkeypatch) -> None:
+    """Ошибка такта не вылетает наружу и фиксируется в снимке."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+
+    def boom(cfg, wave, fetcher, queue, target):
+        raise RuntimeError("SFTP недоступен")
+
+    worker = WaveSyncWorker(
+        _cfg(), FakeWave(), object(), fetcher_factory=RecordingFetcher, tick_fn=boom
+    )
+    worker.kick()
+    result = worker.wait_idle(timeout=5)
+    assert result["running"] is False
+    assert result["error"] == "SFTP недоступен"
+    assert result["added"] == []
+    worker.stop()
+    worker.join(timeout=5)
+
+
+def test_disabled_worker_does_not_start(monkeypatch) -> None:
+    """При ``autoplay.enabled=false`` поток не стартует, ``kick`` — no-op."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    worker = WaveSyncWorker(
+        _cfg(enabled=False), FakeWave(), object(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda cfg, wave, fetcher, queue, target: {"added": ["x.ogg"]},
+    )
+    snapshot = worker.kick()
+    assert snapshot["running"] is False
+    assert worker._thread is None
+
+
+def test_worker_runs_autoplay_after_topup(monkeypatch) -> None:
+    """Каждый такт: сначала добор очереди, затем автопродление."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    order = []
+
+    class FakeAutoplay:
+        def tick(self):
+            order.append("autoplay")
+
+    def tick_fn(cfg, wave, fetcher, queue, target):
+        order.append("topup")
+        return {"added": []}
+
+    worker = WaveSyncWorker(
+        _cfg(), FakeWave(), object(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=tick_fn,
+        autoplay=FakeAutoplay(),
+    )
+    worker.kick()
+    worker.wait_idle(timeout=5)
+    assert order == ["topup", "autoplay"]
+    worker.stop()
+    worker.join(timeout=5)
+
+
+def test_worker_ensures_amp_when_playing(monkeypatch) -> None:
+    """Каждый такт при живом MPD проверяет/включает усилитель voiceHAT."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    calls = []
+
+    class PlayingMPD:
+        def status(self):
+            return {"state": "play"}
+
+    class Controller:
+        mpd = PlayingMPD()
+
+    monkeypatch.setattr(ww.amp, "read_amp_level", lambda pin=16: 0)
+    monkeypatch.setattr(ww.amp, "ensure_amp", lambda pin=16, mpd=None: calls.append(pin))
+
+    worker = WaveSyncWorker(
+        _cfg(), FakeWave(), Controller(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: {"added": []},
+    )
+    worker.kick()
+    worker.wait_idle(timeout=5)
+
+    assert calls == [16]  # cfg без gpio -> дефолтный пин 16
+
+    worker.stop()
+    worker.join(timeout=5)
+
+
+def test_worker_skips_amp_when_not_playing(monkeypatch) -> None:
+    """Если MPD не играет — усилитель не трогаем (без subprocess)."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    calls = []
+
+    class StoppedMPD:
+        def status(self):
+            return {"state": "stop"}
+
+    class Controller:
+        mpd = StoppedMPD()
+
+    monkeypatch.setattr(ww.amp, "read_amp_level", lambda pin=16: 0)
+    monkeypatch.setattr(ww.amp, "ensure_amp", lambda pin=16, mpd=None: calls.append(pin))
+
+    worker = WaveSyncWorker(
+        _cfg(), FakeWave(), Controller(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: {"added": []},
+    )
+    worker.kick()
+    worker.wait_idle(timeout=5)
+
+    assert calls == []
+
+    worker.stop()
+    worker.join(timeout=5)
+
+
+# --- расписание объявлений ------------------------------------------------
+
+class RecordingController:
+    """Заглушка :class:`RadioController`: пишет озвучку и образцы."""
+
+    def __init__(self) -> None:
+        self.mpd = None
+        self.spoken = []
+        self.samples = []
+
+    def speak(self, text: str) -> None:
+        self.spoken.append(text)
+
+    def play_sample(self, path) -> None:
+        self.samples.append(path)
+
+
+class ScriptedScheduler:
+    """Отдаёт заранее заданные порции событий (по одному ``poll`` на порцию)."""
+
+    def __init__(self, batches) -> None:
+        self._batches = [list(batch) for batch in batches]
+
+    def poll(self, now=None):
+        if self._batches:
+            return self._batches.pop(0)
+        return []
+
+
+class MutableNowScheduler(Scheduler):
+    """Реальный :class:`Scheduler` с управляемым «сейчас» (для дедупа по дню)."""
+
+    def __init__(self, entries, now: datetime) -> None:
+        super().__init__(entries, cooldown=0.0, clock=lambda: 0.0)
+        self.now = now
+
+    def poll(self, now=None):
+        return super().poll(now or self.now)
+
+
+def _sched_cfg(tmp_path) -> SimpleNamespace:
+    """Конфиг с путями расписания/образцов и блоком погоды."""
+    return SimpleNamespace(
+        autoplay=SimpleNamespace(enabled=True, list_target=3, poll_interval=30.0),
+        youtubot=SimpleNamespace(),
+        net=SimpleNamespace(),
+        weather=SimpleNamespace(),
+        paths=SimpleNamespace(
+            schedule_file=tmp_path / "schedule.txt",
+            sounds_dir=tmp_path / "sounds",
+            holiday_file=tmp_path / "holidays.txt",
+            birthday_file=tmp_path / "birthdays.txt",
+        ),
+    )
+
+
+def _sched_worker(cfg, queue, *, scheduler=None, autoplay=None, schedule_path=None):
+    """Воркер с расписанием и безопасным тактом (без сети/MPD)."""
+    return WaveSyncWorker(
+        cfg,
+        FakeWave(),
+        queue,
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: {"added": []},
+        autoplay=autoplay,
+        scheduler=scheduler,
+        schedule_path=schedule_path,
+    )
+
+
+def test_tick_dispatches_weather(monkeypatch, tmp_path) -> None:
+    """Назревшее событие-погода озвучивается через очередь."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода: ясно")
+    queue = RecordingController()
+    worker = _sched_worker(
+        _sched_cfg(tmp_path),
+        queue,
+        scheduler=ScriptedScheduler([[ScheduleEntry("08:00", "weather")]]),
+    )
+    worker._tick_once()
+    assert queue.spoken == ["Погода: ясно"]
+    assert queue.samples == []
+
+
+def test_tick_dispatches_holiday(monkeypatch, tmp_path) -> None:
+    """Назревшее событие-праздник озвучивается через очередь."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    monkeypatch.setattr(ww, "get_holiday_text", lambda h, b: "Сегодня праздник")
+    queue = RecordingController()
+    worker = _sched_worker(
+        _sched_cfg(tmp_path),
+        queue,
+        scheduler=ScriptedScheduler([[ScheduleEntry("08:35", "holyday")]]),
+    )
+    worker._tick_once()
+    assert queue.spoken == ["Сегодня праздник"]
+
+
+def test_tick_skips_empty_text(monkeypatch, tmp_path) -> None:
+    """Пустой текст объявления (погода/праздник) — пропуск, без озвучки."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "")
+    monkeypatch.setattr(ww, "get_holiday_text", lambda h, b: "")
+    queue = RecordingController()
+    worker = _sched_worker(
+        _sched_cfg(tmp_path),
+        queue,
+        scheduler=ScriptedScheduler(
+            [[ScheduleEntry("08:00", "weather"), ScheduleEntry("08:01", "holiday")]]
+        ),
+    )
+    worker._tick_once()
+    assert queue.spoken == []
+
+
+def test_tick_dispatches_sample(monkeypatch, tmp_path) -> None:
+    """Действие-имя файла играется как образец объявления."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    cfg = _sched_cfg(tmp_path)
+    cfg.paths.sounds_dir.mkdir()
+    (cfg.paths.sounds_dir / "08.mp3").write_text("", encoding="utf-8")
+    queue = RecordingController()
+    worker = _sched_worker(
+        cfg, queue, scheduler=ScriptedScheduler([[ScheduleEntry("08:00", "08.mp3")]])
+    )
+    worker._tick_once()
+    assert queue.samples == [cfg.paths.sounds_dir / "08.mp3"]
+    assert queue.spoken == []
+
+
+def test_schedule_dispatched_after_autoplay_before_amp(monkeypatch, tmp_path) -> None:
+    """Порядок такта: добор → автопродление → расписание → усилитель."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
+    order = []
+
+    class FakeAutoplay:
+        def tick(self):
+            order.append("autoplay")
+
+    queue = RecordingController()
+    worker = WaveSyncWorker(
+        _sched_cfg(tmp_path),
+        FakeWave(),
+        queue,
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: (order.append("topup") or {"added": []}),
+        autoplay=FakeAutoplay(),
+        scheduler=ScriptedScheduler([[ScheduleEntry("08:00", "weather")]]),
+    )
+    monkeypatch.setattr(worker, "_ensure_amp", lambda: order.append("amp"))
+    worker._tick_once()
+    assert order == ["topup", "autoplay", "amp"]
+    assert queue.spoken == ["Погода"]
+
+
+def test_entry_fires_at_most_once_per_day(monkeypatch, tmp_path) -> None:
+    """Событие срабатывает не более одного раза в сутки (дедуп Scheduler)."""
+    monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
+    queue = RecordingController()
+    scheduler = MutableNowScheduler(
+        [ScheduleEntry("08:00", "weather")], datetime(2026, 10, 17, 8, 0, 0)
+    )
+    worker = _sched_worker(_sched_cfg(tmp_path), queue, scheduler=scheduler)
+
+    worker._dispatch_schedule()
+    worker._dispatch_schedule()  # тот же день — повторно не срабатывает
+    assert queue.spoken == ["Погода"]
+
+    scheduler.now = datetime(2026, 10, 18, 8, 0, 0)  # следующий день — снова можно
+    worker._dispatch_schedule()
+    assert queue.spoken == ["Погода", "Погода"]
+
+
+def test_missing_schedule_file_is_noop(tmp_path) -> None:
+    """Нет файла расписания — диспетчер молча ничего не делает."""
+    queue = RecordingController()
+    worker = _sched_worker(
+        _sched_cfg(tmp_path), queue, schedule_path=tmp_path / "absent.txt"
+    )
+    worker._dispatch_schedule()
+    assert queue.spoken == []
+    assert queue.samples == []
+
+
+def test_empty_schedule_file_is_noop(tmp_path) -> None:
+    """Пустой файл расписания — событий нет, диспетчер не падает."""
+    path = tmp_path / "schedule.txt"
+    path.write_text("", encoding="utf-8")
+    queue = RecordingController()
+    worker = _sched_worker(_sched_cfg(tmp_path), queue, schedule_path=path)
+    worker._dispatch_schedule()
+    assert queue.spoken == []
+    assert queue.samples == []
+
+
+def test_schedule_reparsed_when_file_changes(tmp_path) -> None:
+    """Правка файла (mtime/size) пересобирает планировщик без перезапуска."""
+    path = tmp_path / "schedule.txt"
+    path.write_text("08:00\nweather\n", encoding="utf-8")
+    cfg = _sched_cfg(tmp_path)
+    cfg.paths.schedule_file = path
+    queue = RecordingController()
+    worker = _sched_worker(cfg, queue)  # без инъекции -> берёт cfg.paths.schedule_file
+
+    first = worker._get_scheduler()
+    assert worker._get_scheduler() is first  # без изменений — тот же объект
+
+    path.write_text("08:00\nweather\n09:00\nxvatit.mp3\n", encoding="utf-8")
+    second = worker._get_scheduler()
+    assert second is not first
+    assert [(e.time_str, e.action) for e in second.entries] == [
+        ("08:00", "weather"),
+        ("09:00", "xvatit.mp3"),
+    ]
+
+
+def test_raising_dispatcher_does_not_break_tick(monkeypatch, tmp_path) -> None:
+    """Исключение в диспетчере расписания не ломает такт (усилитель всё равно)."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    order = []
+
+    class FakeAutoplay:
+        def tick(self):
+            order.append("autoplay")
+
+    worker = _sched_worker(
+        _sched_cfg(tmp_path), RecordingController(), autoplay=FakeAutoplay()
+    )
+    monkeypatch.setattr(
+        worker,
+        "_dispatch_schedule",
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    monkeypatch.setattr(worker, "_ensure_amp", lambda: order.append("amp"))
+
+    worker._tick_once()  # не должно бросить наружу
+
+    snapshot = worker.snapshot()
+    assert snapshot["running"] is False
+    assert snapshot["error"] is None
+    assert order == ["autoplay", "amp"]  # такт дошёл до конца
+
+
+def test_failing_entry_does_not_stop_others(monkeypatch, tmp_path) -> None:
+    """Сбой одного события не мешает обработать следующее."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+
+    def boom(cfg):
+        raise RuntimeError("нет сети")
+
+    monkeypatch.setattr(ww, "get_weather_text", boom)
+    cfg = _sched_cfg(tmp_path)
+    cfg.paths.sounds_dir.mkdir()
+    (cfg.paths.sounds_dir / "08.mp3").write_text("", encoding="utf-8")
+    queue = RecordingController()
+    worker = _sched_worker(
+        cfg,
+        queue,
+        scheduler=ScriptedScheduler(
+            [[ScheduleEntry("08:00", "weather"), ScheduleEntry("08:01", "08.mp3")]]
+        ),
+    )
+    worker._tick_once()
+    assert queue.spoken == []
+    assert queue.samples == [cfg.paths.sounds_dir / "08.mp3"]

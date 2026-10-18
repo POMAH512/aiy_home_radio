@@ -1,0 +1,337 @@
+"""Тесты автопродления «бесконечного радио» (Autoplay, без сети/MPD)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from radio.autoplay import Autoplay, is_user_paused, set_user_paused
+
+
+class FakeMPD:
+    def __init__(self) -> None:
+        self.state = "stop"
+        self.song = {}
+
+    def status(self):
+        return {"state": self.state}
+
+    def current(self):
+        return dict(self.song)
+
+
+class FakeController:
+    """Мини-контроллер: только то, что нужно Autoplay."""
+
+    def __init__(self) -> None:
+        self.mpd = FakeMPD()
+        self.locals = []
+        self.played_playlist = 0
+        self.played_stations = []
+
+    def queue_files(self):
+        return list(self.locals)
+
+    def play_playlist(self, name=None):
+        self.played_playlist += 1
+
+    def play_station(self, station_id=None):
+        self.played_stations.append(station_id)
+
+
+class StubFetcher:
+    def __init__(self, files=None, request_present=False, request_empty=False):
+        self.files = list(files or [])
+        self.request_present = request_present
+        self.request_empty = request_empty
+        self.requests = []
+        self.closed = 0
+
+    def list_remote_media(self):
+        return list(self.files)
+
+    def remote_exists(self, name):
+        return self.request_present
+
+    def request_pending(self):
+        # Пустой (0-байтный) request.txt считается уже «съеденным».
+        return bool(self.request_present and not self.request_empty)
+
+    def write_request(self, seed):
+        self.requests.append(seed)
+
+    def close(self):
+        self.closed += 1
+
+
+class FakeWave:
+    def __init__(self, remaining=None):
+        self._remaining = list(remaining or [])
+        self.pending = []
+
+    def remaining(self):
+        return list(self._remaining)
+
+    def is_pending(self):
+        return False
+
+    def set_pending(self, value, ttl=None):
+        self.pending.append(value)
+
+
+def make_cfg(tmp_path, **overrides):
+    ap = dict(
+        enabled=True,
+        list_target=3,
+        poll_interval=30.0,
+        server_refill_at=1,
+        cooldown_seconds=180.0,
+        seed_cooldown_seconds=1800.0,
+        pending_seconds=300.0,
+        wave_stall_seconds=120.0,
+        fallback_enabled=True,
+        fallback_station="europa-plus",
+    )
+    ap.update(overrides)
+    return SimpleNamespace(
+        paths=SimpleNamespace(data_dir=Path(tmp_path) / "data"),
+        youtubot=SimpleNamespace(request_filename="request.txt"),
+        net=SimpleNamespace(),
+        autoplay=SimpleNamespace(**ap),
+    )
+
+
+def _auto(cfg, wave, controller, fetcher, clock=None):
+    return Autoplay(
+        cfg,
+        wave,
+        controller,
+        fetcher_factory=lambda: fetcher,
+        clock=clock or (lambda: 1000.0),
+    )
+
+
+def _playing(controller, title="Kino", artist="Viktor", file="a.ogg"):
+    controller.mpd.state = "play"
+    controller.mpd.song = {"file": file, "Title": title, "Artist": artist}
+
+
+# --- новый запрос-сид -----------------------------------------------------
+
+def test_seed_when_server_empty_and_wave_exhausted(tmp_path) -> None:
+    """Сид уходит, когда на сервере 0 незабранных и волна исчерпана."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=["only"])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == ["Viktor Kino"]
+    assert wave.pending == [True]  # поднят флаг «грузится волна»
+
+
+def test_no_seed_when_server_has_untaken(tmp_path) -> None:
+    """Пока на сервере есть незабранные аудио — новую волну не заказываем."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=["only"])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=["new.ogg"], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == []
+
+
+def test_no_seed_when_wave_not_exhausted(tmp_path) -> None:
+    """Остаток волны больше ``server_refill_at`` — ждём."""
+    cfg = make_cfg(tmp_path, server_refill_at=1)
+    wave = FakeWave(remaining=["a", "b"])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == []
+
+
+def test_no_seed_when_request_pending(tmp_path) -> None:
+    """Висящий ``request.txt`` не дублируем."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=[], request_present=True)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == []
+
+
+def test_seed_cooldown_honored(tmp_path) -> None:
+    """Повторный запрос не уходит раньше cooldown/seed-cooldown."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=[], request_present=False)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()
+    assert len(fetcher.requests) == 1
+
+    auto._maybe_request()  # сразу — cooldown/pending не истекли
+    assert len(fetcher.requests) == 1
+
+    clock["t"] += 2000  # > cooldown и > seed_cooldown
+    auto._maybe_request()
+    assert len(fetcher.requests) == 2
+
+
+def test_seed_persisted_in_state(tmp_path) -> None:
+    """Сид помнится в ``autoplay_state.json`` (переживает перезапуск)."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl, title="Song", artist="Band")
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    data = json.loads((cfg.paths.data_dir / "autoplay_state.json").read_text(encoding="utf-8"))
+    assert data["seed"] == "Band Song"
+    assert "Band Song" in data["seeds"]
+
+
+# --- fallback (без тишины) -----------------------------------------------
+
+def test_fallback_plays_station_when_queue_empty(tmp_path) -> None:
+    """Пустая очередь и ничего не играет → включаем fallback-станцию."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.locals = []
+    ctrl.mpd.state = "stop"
+    ctrl.mpd.song = {}
+
+    _auto(cfg, FakeWave(), ctrl, StubFetcher())._maybe_fallback()
+
+    assert ctrl.played_stations == ["europa-plus"]
+
+
+def test_fallback_returns_to_list_when_locals_appear(tmp_path) -> None:
+    """Локальные треки появились — возвращаемся к «Моему плейлисту»."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.locals = []
+    ctrl.mpd.song = {}
+    auto = _auto(cfg, FakeWave(), ctrl, StubFetcher())
+
+    auto._maybe_fallback()  # включили станцию
+    assert ctrl.played_stations == ["europa-plus"]
+
+    ctrl.locals = ["a.ogg"]
+    ctrl.mpd.song = {"file": "http://stream"}
+    auto._maybe_fallback()
+
+    assert ctrl.played_playlist == 1
+
+
+def test_fallback_disabled(tmp_path) -> None:
+    """``fallback_enabled=false`` — станцию не включаем."""
+    cfg = make_cfg(tmp_path, fallback_enabled=False)
+    ctrl = FakeController()
+    ctrl.locals = []
+    ctrl.mpd.song = {}
+
+    _auto(cfg, FakeWave(), ctrl, StubFetcher())._maybe_fallback()
+
+    assert ctrl.played_stations == []
+
+
+def test_fallback_plays_even_with_user_paused(tmp_path) -> None:
+    """fallback не гейтится `user_paused` (тишину не оставляем; rpi-поведение)."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.locals = []
+    ctrl.mpd.song = {}
+    auto = _auto(cfg, FakeWave(), ctrl, StubFetcher())
+
+    set_user_paused(cfg.paths.data_dir, True)
+    auto._maybe_fallback()
+
+    assert ctrl.played_stations == ["europa-plus"]
+
+
+def test_seed_ignores_empty_request_txt(tmp_path) -> None:
+    """Пустой (0-байтный) request.txt не блокирует новый запрос (уже съеден)."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl, title="Song", artist="Band")
+    fetcher = StubFetcher(files=[], request_present=True, request_empty=True)
+    auto = _auto(cfg, wave, ctrl, fetcher)
+
+    auto._maybe_request()
+
+    assert fetcher.requests == ["Band Song"]
+
+
+def test_seed_blocked_by_nonempty_request_txt(tmp_path) -> None:
+    """Активный (непустой) request.txt не дублируем."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=[], request_present=True, request_empty=False)
+    auto = _auto(cfg, wave, ctrl, fetcher)
+
+    auto._maybe_request()
+
+    assert fetcher.requests == []
+
+
+# --- user_paused ----------------------------------------------------------
+
+def test_user_paused_blocks_resume(tmp_path) -> None:
+    """Ручная пауза/стоп отключает автовозбуждение до ручного play."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.locals = ["a.ogg"]
+    ctrl.mpd.state = "stop"
+    auto = _auto(cfg, FakeWave(), ctrl, StubFetcher())
+
+    set_user_paused(cfg.paths.data_dir, True)
+    auto._maybe_resume()
+    assert ctrl.played_playlist == 0
+
+    set_user_paused(cfg.paths.data_dir, False)
+    auto._maybe_resume()
+    assert ctrl.played_playlist == 1
+
+
+def test_resume_when_queue_full_and_stopped(tmp_path) -> None:
+    """Очередь не пуста, плеер стоит — возобновляем первый локальный."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.locals = ["a.ogg"]
+    ctrl.mpd.state = "stop"
+
+    _auto(cfg, FakeWave(), ctrl, StubFetcher())._maybe_resume()
+
+    assert ctrl.played_playlist == 1
+
+
+def test_tick_disabled_noop(tmp_path) -> None:
+    """При ``autoplay.enabled=false`` такт ничего не делает."""
+    cfg = make_cfg(tmp_path, enabled=False)
+    ctrl = FakeController()
+    ctrl.locals = []
+    ctrl.mpd.song = {}
+    _auto(cfg, FakeWave(), ctrl, StubFetcher()).tick()
+
+    assert ctrl.played_stations == [] and ctrl.played_playlist == 0

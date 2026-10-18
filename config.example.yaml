@@ -1,0 +1,142 @@
+# Пример конфигурации «интернет-радио» на Raspberry Pi.
+# Скопируйте в config.yaml и заполните локальными значениями.
+# config.yaml НИКОГДА не коммитится (см. .gitignore): там координаты,
+# пароль/ключ SFTP и прочие чувствительные данные.
+#
+# Любое значение можно переопределить переменной окружения с префиксом RADIO_*,
+# например RADIO_WEB_PORT=8083, RADIO_WEATHER_LATITUDE=..., RADIO_MPD_HOST=...
+
+# --- Пути --------------------------------------------------------------
+# Пути можно указывать абсолютно; относительные считаются от корня проекта.
+paths:
+  data_dir: data                     # общий каталог данных
+  music_dir: library                 # каталог-кэш MPD (library, как в rpi-radio)
+  voice_cache_dir: data/voice_cache  # кеш озвучки TTS (mp3)
+  sounds_dir: data/sounds            # образцы объявлений (по имени из расписания)
+  # Hand-editable каталог радиостанций (формат — см. README / stations.example.txt).
+  stations_file: data/stations.txt
+  # Каталог объявлений: расписание, праздники и дни рождения.
+  schedule_dir: data/schedule
+  # Три файла ниже по умолчанию берутся из schedule_dir; можно задать явный
+  # путь, тогда он имеет приоритет над schedule_dir.
+  holiday_file: data/schedule/holidays.txt    # праздники (формат из README)
+  birthday_file: data/schedule/birthdays.txt  # дни рождения (формат из README)
+  schedule_file: data/schedule/schedule.txt   # расписание объявлений
+  log_dir: data/logs
+
+# --- MPD (аудио-движок) ------------------------------------------------
+mpd:
+  host: localhost
+  port: 6600
+  timeout: 10.0
+  password: null            # если MPD требует пароль
+
+# --- youtubot (SFTP-сервер, отдающий музыку) ---------------------------
+youtubot:
+  host: music.example.com      # публичный хост сервера youtubot
+  port: 22
+  user: ""                  # пользователь из конфига (НЕ хардкодить в git)
+  password: null            # пароль (или используйте key_file)
+  key_file: null            # путь к приватному SSH-ключу
+  host_key: null            # ожидаемый host key (ed25519), опционально
+  channel_dir: downloads/pi # рабочий каталог канала на сервере
+  known_filename: known.txt
+  request_filename: request.txt
+  playlist_filename: playlist.txt
+  connect_timeout: 15.0
+  operation_timeout: 60.0
+  max_local_files: 3        # устаревший синоним (используется только legacy-методом)
+  buffer_size: 500          # размер локальной библиотеки «Моего плейлиста» (LRU)
+  wave_size: 6              # размер волны (контракт сервера: 1 сид + 5)
+  sync_batch_size: 2        # сколько треков забирает один такт фоновой докачки
+  sync_batch_sleep: 0.5     # пауза между тактами докачки, сек (щадит MPD)
+  pending_seconds: 300.0    # TTL флага «Загружаю волну…», сек (не даёт залипнуть)
+  wave_stall_seconds: 120.0 # ждать недоступный пункт волны, сек, затем пропуск
+  delete_remote_after_download: true
+
+# --- Погода (Open-Meteo, без API-ключа) --------------------------------
+# Координаты чувствительны — только в config.yaml, не в git!
+weather:
+  latitude: null            # широта (например 55.75)
+  longitude: null           # долгота (например 37.62)
+  timezone: Europe/Moscow
+  timeout: 15.0
+  retries: 3
+
+# --- Веб-интерфейс -----------------------------------------------------
+web:
+  host: 0.0.0.0
+  port: 8083
+  debug: false
+
+# --- Аудио / PulseAudio ------------------------------------------------
+audio:
+  sink: "@DEFAULT_SINK@"    # имя sink PulseAudio (или @DEFAULT_SINK@)
+  duck_level: 0             # громкость ЗВУКА MPD под TTS/бип (0 — молчит)
+  duck_input_name: "Music Player Daemon"  # application.name sink-input MPD
+  volume_min: 0
+  volume_max: 100
+  volume_step: 5
+  # Плеер файлов: auto (ffplay -> paplay -> aplay) либо явно ffplay/paplay/aplay.
+  # auto обязателен для mp3 (озвучка, джинглы, бипы): на Raspberry Pi OS Buster
+  # paplay не декодирует mp3, а ffplay — умеет.
+  player: auto
+  player_volume: null       # громкость ffplay (-volume 0..100); null — не задавать
+  announce_headroom: 10     # объявления (погода/праздники) = громкость MPD + N (0..100)
+  play_timeout: 30.0        # предохранитель проигрывания для НЕИЗВЕСТНОЙ длины, сек
+  play_pad_ms: 3000         # хвостовой пад (мс): тишина после фразы, чтобы PA не срезал конец (~до 1.9 с)
+  play_fade_ms: 40          # затухание в конце аудио (мс): убрать щелчок на резком конце джингла; 0 — выключить
+  sink_volume: 100          # громкость voiceHAT-sink при загрузке, % (100 — нет двойного затухания)
+  boot_volume: null         # громкость MPD при загрузке, %; null — НЕ трогать сохранённую
+  mixer: pactl              # микшер Pulse
+  beep_file: null           # бип нажатия (mp3), напр. data/sounds/beep.mp3
+
+# --- Сеть: повторы и таймауты внешних вызовов (gTTS, SFTP) -------------
+# Каждая попытка ограничена по времени; неудачи повторяются с задержкой
+# backoff^(N-1). Защищает от «зависаний» на сети.
+net:
+  attempts: 3               # число попыток
+  backoff: 1.5              # база экспоненциальной задержки, сек
+  timeout: 15.0             # лимит на одну попытку, сек
+
+# --- Кнопка и светодиод (GPIO) -----------------------------------------
+gpio:
+  enabled: false            # на ПК/сервере выключено; на Pi — true
+  button_pin: 23
+  led_pin: 25
+  # amp_pin: 16             # SDMODE усилителя voiceHAT (включаем при тишине)
+  hold_time: 0.7            # порог длинного нажатия, сек
+  bounce_time: 0.05
+  poweroff_hold: 30.0       # удержание для выключения питания, сек
+  click_window: 0.4         # окно склейки мульти-кликов, сек
+
+# --- Приветствие при загрузке ------------------------------------------
+# Оркестратор radio.init: звук (карта/sink/усилитель) → MPD → громкость →
+# проверка цепочки (тест-сигнал) → приветствие (джингл → речь → джингл).
+boot:
+  enabled: true             # проигрывать приветствие при загрузке
+  jingle: r2d2.mp3          # файл в sounds_dir (data/sounds)
+  probe: true               # играть короткий тест-сигнал при проверке цепочки
+  verify: true              # проверять готовность звуковой цепочки на старте
+  silent: true              # после загрузки молчать: выставить флаг user_paused
+  volume: null              # громкость приветствия 0..100; null — MPD + announce_headroom
+
+# --- Живая очередь «Моего плейлиста» + автопродление --------------------
+# «Мой плейлист» — транзитная живая очередь MPD размером list_target: трек
+# уходит из очереди после проигрывания/пропуска (consume), а его файл удаляется.
+# Фоновый поток держит очередь заполненной по манифесту волны (в порядке волны) и
+# дозаказывает «похожее», когда сервер и текущая волна исчерпаны. Пока пачка
+# едет и очередь пуста — играет fallback_station (без тишины).
+# Дедуп известных названий хранится в data/known.json (переживает удаление файлов)
+# и выкладывается на сервер как known.txt — уже виденное не качается повторно.
+autoplay:
+  enabled: true             # включить фоновый топ-ап и автопродление
+  list_target: 3            # размер живой очереди MPD (буфер), треков
+  poll_interval: 30.0       # период фонового такта, сек
+  server_refill_at: 1       # запрашивать новую волну при <= N незабранных на сервере
+  cooldown_seconds: 180.0   # не чаще одного автозапроса за N сек
+  seed_cooldown_seconds: 1800.0  # не повторять один сид чаще, чем раз в N сек
+  pending_seconds: 300.0    # пауза после запроса, пока сервер готовит пачку, сек
+  wave_stall_seconds: 120.0 # ждать недоступный пункт волны, сек, затем пропуск
+  fallback_enabled: true    # играть станцию, когда очередь пуста (без тишины)
+  fallback_station: europa-plus  # id станции из stations.py для фолбэка
