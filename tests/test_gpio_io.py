@@ -169,7 +169,8 @@ def test_release_accrues_clicks_in_window() -> None:
     gesture = _gesture(controller, GPIOConfig(click_window=5.0))
     try:
         gesture._on_press()
-        assert controller.calls == ["beep"]
+        # Бип уходит в фон (событийный поток кнопки не блокируется) — ждём его.
+        assert _wait_until(lambda: controller.calls == ["beep"])
         gesture._on_release()
         first_timer = gesture._click_timer
         assert gesture._click_count == 1 and first_timer is not None
@@ -304,10 +305,12 @@ def test_feedback_active_window() -> None:
         assert gesture.feedback_active() is False
         gesture._on_press()
         assert gesture.feedback_active() is True
-        clock.t += 1.0  # окно давно истекло
-        assert gesture.feedback_active() is False
     finally:
+        # close() дожидается фоновой вспышки: она тоже продлевает окно отклика,
+        # поэтому закрываемся ДО сдвига часов (иначе окно окажется «живым»).
         gesture.close()
+    clock.t += 1.0  # окно давно истекло
+    assert gesture.feedback_active() is False
 
 
 def test_on_press_flashes_once() -> None:

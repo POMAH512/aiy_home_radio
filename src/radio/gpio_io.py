@@ -10,7 +10,11 @@
   от нажатия к нажатию), на отпускании громкость озвучивается;
 - удержание 30 с и более — «Выключаюсь» и выключение питания.
 
-На каждое нажатие — короткий бип.
+На нажатие — короткий бип и вспышка. Бип/вспышку НЕ выполняем прямо в колбэке
+кнопки: gpiozero/RPi.GPIO вызывают ``when_pressed``/``when_released`` в одном
+общем событийном потоке, поэтому блокирующий бип (ffprobe+pactl+ffmpeg) задержал
+бы ``when_released`` и потерял быстрые нажатия. Обратная связь уходит в
+отдельный демон-поток (см. :meth:`GestureController._submit_feedback`).
 
 Модуль — точка входа юнита ``radio-gpio``: :func:`run` создаёт ОДИН ``LED``
 (общий для обратной связи жестов и для :class:`radio.led.LedIndicator`),
@@ -23,6 +27,7 @@ gpiozero импортируется лениво, а фабрики кнопки
 from __future__ import annotations
 
 import logging
+import queue
 import socket
 import sys
 import threading
@@ -47,6 +52,8 @@ _RAMP_INTERVAL = 0.4
 _FEEDBACK_SECONDS = 0.25
 #: Длительность одной вспышки/паузы обратной связи (сек).
 _FLASH_INTERVAL = 0.05
+#: Сигнал остановки фонового потока обратной связи.
+_FEEDBACK_STOP = object()
 
 #: Количество коротких нажатий -> имя действия.
 GESTURES = {
@@ -90,6 +97,11 @@ class GestureController:
         self._ramp_direction = 1  # чередуется на каждом длинном нажатии
         #: До какого момента LED принадлежит слою жестов (индикатор уступает).
         self._feedback_until = 0.0
+        #: Фон обратной связи: бип/вспышки идут ВНЕ потока кнопки (вместимость 1).
+        self._feedback = queue.Queue(maxsize=1)
+        self._feedback_thread: Optional[threading.Thread] = None
+        self._feedback_lock = threading.Lock()
+        self._closing = False
 
         self._wire_events()
 
@@ -116,15 +128,25 @@ class GestureController:
     # --- обработчики -----------------------------------------------------
 
     def _on_press(self) -> None:
-        """Нажатие: окно отклика, бип, отметка времени и короткая вспышка."""
+        """Нажатие: окно отклика, отметка времени и метка «не удерживается».
+
+        Бип и вспышку здесь НЕ выполняем: этот колбэк идёт в единственном
+        событийном потоке gpiozero/RPi.GPIO, поэтому блокирующий бип задержал бы
+        ``when_released`` и потерял быстрые нажатия. Обратная связь уходит в
+        :meth:`_submit_feedback` и играет в фоне.
+        """
         self._set_feedback_until(self._clock() + _FEEDBACK_SECONDS)
-        try:
-            self.controller.beep()
-        except Exception as exc:  # noqa: BLE001 - бип не должен ронять колбэк
-            log.debug("GPIO: бип не сыграл: %s", exc)
         with self._lock:
             self._pressed_at = self._clock()
             self._held = False
+        self._submit_feedback(self._press_feedback)
+
+    def _press_feedback(self) -> None:
+        """Бип и короткая вспышка на нажатие (выполняется в фоне)."""
+        try:
+            self.controller.beep()
+        except Exception as exc:  # noqa: BLE001 - бип не должен ронять поток
+            log.debug("GPIO: бип не сыграл: %s", exc)
         self.flash(1)  # визуальное подтверждение нажатия
 
     def _on_held(self) -> None:
@@ -158,10 +180,12 @@ class GestureController:
             duration = self._clock() - self._pressed_at
 
         if held:
+            # Озвучку/выключение уводим в фон: синтез и проигрыш блокировали бы
+            # событийный поток и теряли бы следующие нажатия.
             if duration >= self.config.poweroff_hold:
-                self.controller.poweroff()
+                self._submit_feedback(self.controller.poweroff)
             else:
-                self.controller.speak_volume()
+                self._submit_feedback(self.controller.speak_volume)
             return
 
         with self._lock:
@@ -183,8 +207,9 @@ class GestureController:
         if action is not None:
             getattr(self.controller, action)()
         if count > 0:
-            # Столько вспышек, сколько было нажатий (не больше 3).
-            self.flash(min(count, 3))
+            # Столько вспышек, сколько было нажатий (не больше 3) — в фоне.
+            flashes = min(count, 3)
+            self._submit_feedback(lambda: self.flash(flashes))
 
     def _button_pressed(self) -> bool:
         """Физически ли нажата кнопка (True, если прочитать нельзя)."""
@@ -192,6 +217,54 @@ class GestureController:
             return bool(getattr(self._button, "is_pressed", True))
         except Exception:  # noqa: BLE001 - не смогли прочитать → считаем нажатой
             return True
+
+    # --- фон обратной связи (бип/вспышки вне потока кнопки) ---------------
+
+    def _submit_feedback(self, job: Callable[[], None]) -> None:
+        """Ставит работу (бип/вспышку/озвучку) в фон, не блокируя поток кнопки.
+
+        Очередь вмещает ОДНУ отложенную задачу: новый запрос вытесняет ещё не
+        начатый старый, поэтому быстрые нажатия не копят бипы. Задачи играет
+        единственный демон-поток, так что LED и аудио не пересекаются.
+        """
+        if self._closing:
+            return
+        try:
+            self._feedback.put_nowait(job)
+        except queue.Full:
+            # Вытесняем ещё не начатую задачу (самая свежая — самая важная).
+            try:
+                self._feedback.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._feedback.put_nowait(job)
+            except queue.Full:
+                pass
+        self._ensure_feedback_thread()
+
+    def _ensure_feedback_thread(self) -> None:
+        """Запускает фоновый поток обратной связи, если он ещё не бежит."""
+        with self._feedback_lock:
+            thread = self._feedback_thread
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._feedback_loop, name="gpio-feedback", daemon=True
+            )
+            self._feedback_thread = thread
+            thread.start()
+
+    def _feedback_loop(self) -> None:
+        """Выполняет отложенные задачи, пока не придёт сигнал остановки."""
+        while True:
+            job = self._feedback.get()
+            if job is _FEEDBACK_STOP:
+                return
+            try:
+                job()
+            except Exception as exc:  # noqa: BLE001 - обратная связь не критична
+                log.debug("GPIO: обратная связь не отработала: %s", exc)
 
     def _ramp_volume(self, direction: int, started: Optional[float] = None) -> None:
         """Плавно меняет громкость, пока кнопка нажата и не истёк предел.
@@ -291,10 +364,20 @@ class GestureController:
             self._set_feedback_until(hold_until)
 
     def close(self) -> None:
-        """Освобождает ресурсы GPIO (сначала останавливает разгон)."""
+        """Освобождает ресурсы GPIO (сначала останавливает разгон и фон)."""
         with self._lock:
             self._ramping = False  # ДО закрытия устройств
             self._feedback_until = 0.0
+        self._closing = True
+        if self._feedback_thread is not None:
+            # Сигнал в хвост очереди: уже поставленные задачи успевают сыграть,
+            # затем поток завершается. Демон — не переживёт процесс в любом случае.
+            try:
+                self._feedback.put(_FEEDBACK_STOP, timeout=1.0)
+            except queue.Full:
+                pass
+            self._feedback_thread.join(timeout=1.0)
+            self._feedback_thread = None
         if self._click_timer is not None:
             self._click_timer.cancel()
         for device in (self._button, self._led):

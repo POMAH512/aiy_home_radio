@@ -184,7 +184,7 @@ class GPIOConfig:
     hold_time: float = 0.7
     bounce_time: float = 0.05
     poweroff_hold: float = 30.0
-    click_window: float = 0.4
+    click_window: float = 0.3
 
 
 @dataclass
@@ -387,7 +387,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         hold_time=float(gpio_data.get("hold_time", 0.7)),
         bounce_time=float(gpio_data.get("bounce_time", 0.05)),
         poweroff_hold=float(gpio_data.get("poweroff_hold", 30.0)),
-        click_window=float(gpio_data.get("click_window", 0.4)),
+        click_window=float(gpio_data.get("click_window", 0.3)),
     )
 
     boot_data = data.get("boot") or {}
