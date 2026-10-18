@@ -1,0 +1,18 @@
+[Unit]
+Description=aiy_home_radio — инициализация звука (карта/sink voiceHAT/усилитель)
+After=sound.target pulseaudio.service
+Wants=pulseaudio.service
+Before=radio-mpd.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/pi/radio
+Environment=PYTHONPATH=/home/pi/radio/src
+Environment=RADIO_CONFIG=/home/pi/radio/config.yaml
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/radio/.venv/bin/python -m radio.init --stage audio
+# Держим «active (exited)»: на этот юнит завязаны MPD/веб/init.
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target

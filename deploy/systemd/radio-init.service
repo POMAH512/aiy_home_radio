@@ -1,0 +1,18 @@
+[Unit]
+Description=aiy_home_radio — инициализация: MPD, громкость, проверка цепочки, приветствие
+After=radio-mpd.service radio-audio-init.service network-online.target pulseaudio.service
+Wants=radio-mpd.service radio-audio-init.service network-online.target
+Before=radio-web.service
+TimeoutStartSec=180
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/pi/radio
+Environment=PYTHONPATH=/home/pi/radio/src
+Environment=RADIO_CONFIG=/home/pi/radio/config.yaml
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/radio/.venv/bin/python -m radio.init
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,359 @@
+"""Фоновый топ-ап ЖИВОЙ очереди «Моего плейлиста».
+
+Зачем: забор треков с сервера youtubot по SFTP — медленная сетевая операция.
+Раньше он выполнялся в потоке Flask-запроса и на слабом Raspberry Pi «звёзд»
+получившего запрос, из-за чего MPD (тот же процессор) захлёбывался и эфир
+прерывался.
+
+Теперь это ОДИН долгоживущий демон-поток, который раз в ``autoplay.poll_interval``
+(и по требованию ``kick``) держит живую очередь MPD в размере
+``autoplay.list_target`` строго в порядке манифеста волны (порт rpi
+``WaveFetcher._replenish`` + ``_drain_when_full`` + cap библиотеки).
+
+Гарантии:
+
+- **ровно один воркер** (замок): повторные ``kick`` во время идущего такта не
+  запускают второй забор;
+- **не блокирует** вызывающий поток: ``kick`` возвращается немедленно;
+- поток понижает приоритет (``os.nice(19)``) и спит ``poll_interval`` между
+  автоматическими тактами;
+- никаких бесконечных циклов: такт ограничен флагом pending и курсором волны, а
+  SFTP-вызовы ограничены таймаутами/повторами.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import amp
+from .holidays import get_holiday_text
+from .order import top_up_tick
+from .scheduler import Scheduler, parse_schedule, resolve_sound
+from .weather import get_weather_text
+from .yt_fetcher import YtFetcher
+
+log = logging.getLogger(__name__)
+
+#: Приоритет фонового потока (POSIX nice; на не-POSIX тихо игнорируется).
+NICE_LEVEL = 19
+
+#: Значения по умолчанию, если конфигурация их не задала.
+DEFAULT_LIST_TARGET = 3
+DEFAULT_POLL_INTERVAL = 30.0
+
+
+def _renice(level: int = NICE_LEVEL) -> None:
+    """Понижает приоритет текущего потока (``os.nice``); ошибки не критичны."""
+    try:
+        import os
+
+        nice = getattr(os, "nice", None)
+        if nice is not None:
+            nice(level)
+    except Exception:  # noqa: BLE001 - не-POSIX/нет прав: просто не понижаем
+        log.debug("Не удалось понизить приоритет воркера волны", exc_info=True)
+
+
+def _mpd_playing(mpd: Any) -> bool:
+    """Дешёвая проверка: MPD в состоянии ``play`` (для страховки усилителя)."""
+    if mpd is None:
+        return False
+    try:
+        if hasattr(mpd, "status"):
+            return (mpd.status() or {}).get("state") == "play"
+        state = getattr(mpd, "state", None)
+        if callable(state):
+            return state() == "play"
+    except Exception:  # noqa: BLE001 - MPD может быть недоступен
+        return False
+    return False
+
+
+class WaveSyncWorker:
+    """Долгоживущий поток, поддерживающий живую очередь в размере ``list_target``."""
+
+    def __init__(
+        self,
+        cfg: Any,
+        wave: Any,
+        queue: Any,
+        *,
+        fetcher_factory: Optional[Callable[[], Any]] = None,
+        tick_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        autoplay: Any = None,
+        scheduler: Any = None,
+        schedule_path: Optional[Any] = None,
+        sleep: Callable[[float], None] = time.sleep,
+        nice: bool = True,
+    ) -> None:
+        self._cfg = cfg
+        self._wave = wave
+        self._queue = queue
+        self._fetcher_factory = fetcher_factory or (
+            lambda: YtFetcher(cfg.youtubot, cfg.net)
+        )
+        self._tick = tick_fn or top_up_tick
+        self._autoplay_engine = autoplay
+        #: Готовый планировщик (инъекция для тестов): переразбор файла не делается.
+        self._provided_scheduler = scheduler
+        #: Явный путь к ``schedule.txt`` (иначе берётся ``cfg.paths.schedule_file``).
+        self._schedule_path = Path(schedule_path) if schedule_path is not None else None
+        #: Лениво собранный планировщик и подпись файла (mtime_ns, size).
+        self._scheduler: Any = None
+        self._schedule_signature: Optional[Tuple[int, int]] = None
+        self._sleep = sleep
+        self._nice = nice
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._started = False
+        self._running = False
+        self._added: List[str] = []
+        self._error: Optional[str] = None
+
+    # --- свойства конфигурации -------------------------------------------
+
+    @property
+    def _autoplay(self) -> Any:
+        return getattr(self._cfg, "autoplay", None)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(getattr(self._autoplay, "enabled", True))
+
+    @property
+    def list_target(self) -> int:
+        try:
+            return max(0, int(getattr(self._autoplay, "list_target", DEFAULT_LIST_TARGET)))
+        except (TypeError, ValueError):
+            return DEFAULT_LIST_TARGET
+
+    @property
+    def poll_interval(self) -> float:
+        try:
+            return max(1.0, float(getattr(self._autoplay, "poll_interval", DEFAULT_POLL_INTERVAL)))
+        except (TypeError, ValueError):
+            return DEFAULT_POLL_INTERVAL
+
+    # --- жизненный цикл ---------------------------------------------------
+
+    def start(self) -> None:
+        """Запускает долгоживущий поток (идемпотентно; уважает ``enabled``)."""
+        with self._lock:
+            if self._started or not self.enabled:
+                return
+            self._started = True
+            self._thread = threading.Thread(
+                target=self._loop, name="wave-sync", daemon=True
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        """Просит поток завершиться после текущего такта."""
+        self._stop.set()
+        self._wake.set()
+
+    def kick(self) -> Dict[str, Any]:
+        """Просит немедленный такт и сразу возвращает снимок (не блокирует)."""
+        self.start()
+        with self._lock:
+            if not self._started or self._running:
+                return self._snapshot_locked()
+            self._running = True
+            self._added = []
+            self._error = None
+        self._wake.set()
+        return self.snapshot()
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Текущий статус воркера (без запуска)."""
+        with self._lock:
+            return self._snapshot_locked()
+
+    def wait_idle(self, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Ждёт окончания текущего такта (для тестов/выключения)."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while self._running:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+        return self.snapshot()
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        """Дожидается завершения потока (после :meth:`stop`)."""
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    # --- внутреннее -------------------------------------------------------
+
+    def _snapshot_locked(self) -> Dict[str, Any]:
+        return {
+            "running": self._running,
+            "added": list(self._added),
+            "pending": self._wave.is_pending(),
+            "error": self._error,
+            "target": self.list_target,
+        }
+
+    def _loop(self) -> None:
+        if self._nice:
+            _renice()
+        while not self._stop.is_set():
+            self._wake.wait(timeout=self.poll_interval)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            self._tick_once()
+
+    def _tick_once(self) -> None:
+        """Один такт: собрать статус, выполнить добор, опубликовать результат."""
+        with self._lock:
+            self._running = True
+            self._added = []
+            self._error = None
+
+        added: List[str] = []
+        error: Optional[str] = None
+        fetcher = None
+        try:
+            fetcher = self._fetcher_factory()
+            result = self._tick(
+                self._cfg, self._wave, fetcher, self._queue, self.list_target
+            )
+            raw = result.get("added")
+            added = list(raw) if isinstance(raw, (list, tuple)) else []
+            if self._autoplay_engine is not None:
+                self._autoplay_engine.tick()
+            # Объявления по расписанию — ПОСЛЕ автопродления и ДО страховки
+            # усилителя: сбой расписания не должен мешать ни тому, ни другому.
+            try:
+                self._dispatch_schedule()
+            except Exception as exc:  # noqa: BLE001 - расписание не ломает такт
+                log.warning("Расписание: такт диспетчера не удался: %s", exc)
+            self._ensure_amp()
+        except Exception as exc:  # noqa: BLE001 - воркер не должен падать наружу
+            error = str(exc)
+            log.warning("Фоновый такт волны завершился ошибкой: %s", exc)
+        finally:
+            if fetcher is not None:
+                try:
+                    fetcher.close()
+                except Exception:  # noqa: BLE001
+                    log.debug("Не удалось закрыть фетчер волны", exc_info=True)
+            with self._cond:
+                self._added = added
+                self._error = error
+                self._running = False
+                self._cond.notify_all()
+
+    # --- расписание объявлений -------------------------------------------
+
+    def _resolve_schedule_path(self) -> Optional[Path]:
+        """Путь к ``schedule.txt``: явный из конструктора, иначе из конфига."""
+        if self._schedule_path is not None:
+            return self._schedule_path
+        paths = getattr(self._cfg, "paths", None)
+        candidate = getattr(paths, "schedule_file", None) if paths is not None else None
+        return Path(candidate) if candidate else None
+
+    @staticmethod
+    def _stat_signature(path: Path) -> Optional[Tuple[int, int]]:
+        """Подпись файла ``(mtime_ns, size)`` или ``None``, если файла нет."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def _get_scheduler(self) -> Any:
+        """Лениво собирает/пересобирает :class:`Scheduler` по ``schedule.txt``.
+
+        Инъектированный планировщик возвращается как есть. Иначе файл
+        переразбирается при изменении mtime/size — правки руками применяются без
+        перезапуска. Отсутствующий файл даёт пустой планировщик (no-op).
+        """
+        if self._provided_scheduler is not None:
+            return self._provided_scheduler
+
+        path = self._resolve_schedule_path()
+        if path is None:
+            return None
+
+        signature = self._stat_signature(path)
+        if self._scheduler is None or signature != self._schedule_signature:
+            self._scheduler = Scheduler(parse_schedule(path))
+            self._schedule_signature = signature
+        return self._scheduler
+
+    def _dispatch_schedule(self) -> None:
+        """Отправляет назревшие объявления расписания (best-effort).
+
+        Любые сбои (разбор файла, получение текста, воспроизведение) логируются и
+        НЕ прерывают такт воркера; одно сбойное событие не мешает остальным.
+        """
+        try:
+            scheduler = self._get_scheduler()
+        except Exception as exc:  # noqa: BLE001 - расписание не критично
+            log.debug("Расписание: не удалось подготовить планировщик: %s", exc)
+            return
+        if scheduler is None:
+            return
+
+        try:
+            due = scheduler.poll() or []
+        except Exception as exc:  # noqa: BLE001 - планировщик не должен ломать такт
+            log.warning("Расписание: опрос не удался: %s", exc)
+            return
+
+        for entry in due:
+            self._dispatch_entry(entry)
+
+    def _dispatch_entry(self, entry: Any) -> None:
+        """Обрабатывает одно событие расписания (погода/праздник/образец)."""
+        action = getattr(entry, "action", "")
+        try:
+            if getattr(entry, "is_weather", False):
+                text = get_weather_text(self._cfg.weather)
+                if text:
+                    self._queue.speak(text)
+                return
+            if getattr(entry, "is_holiday", False):
+                paths = self._cfg.paths
+                text = get_holiday_text(paths.holiday_file, paths.birthday_file)
+                if text:
+                    self._queue.speak(text)
+                return
+
+            sound = resolve_sound(action, self._cfg.paths.sounds_dir)
+            if sound is not None:
+                self._queue.play_sample(sound)
+        except Exception as exc:  # noqa: BLE001 - одно событие не рвёт остальные
+            log.warning("Расписание: событие %r не обработано: %s", action, exc)
+
+    def _ensure_amp(self) -> None:
+        """Страховка усилителя voiceHAT: если MPD играет, а пин низкий — включить.
+
+        Драйвер глушит усилитель на PCM STOP, поэтому после любой остановки звук
+        может пропасть. Дёшево и не фатально: любые сбои только логируются.
+        """
+        try:
+            mpd = getattr(self._queue, "mpd", None)
+            if mpd is None or not _mpd_playing(mpd):
+                return
+            pin = getattr(getattr(self._cfg, "gpio", None), "amp_pin", None)
+            if pin is None:
+                pin = amp.DEFAULT_AMP_PIN
+            if amp.read_amp_level(pin) == 0:
+                amp.ensure_amp(pin=pin, mpd=mpd)
+        except Exception:  # noqa: BLE001 - страховка не должна ломать такт
+            log.debug("amp: фоновая проверка усилителя не удалась", exc_info=True)

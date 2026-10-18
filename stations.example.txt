@@ -1,0 +1,53 @@
+# Каталог радиостанций (hand-editable).
+# Одна станция — на строку: id | Название | URL | жанр
+# Жанры задаются строками: genre: id | Отображаемое название
+#   (порядок genre-строк = порядок жанров в интерфейсе).
+# Пустые строки и строки, начинающиеся с '#', игнорируются.
+# После правки перезапустите сервис (radio-web.service).
+# Если файл отсутствует/пуст — используются встроенные значения из
+# src/radio/stations.py.
+
+# --- Жанры (порядок и отображаемые имена) ---
+genre: pop | Поп и хиты
+genre: retro | Ретро и 90-е
+genre: rock | Рок
+genre: chanson | Шансон и дорога
+genre: dance | Танцевальное
+genre: rap | Рэп и хип-хоп
+genre: chill | Спокойное
+genre: kids | Детям
+
+# --- Станции ---
+europa-plus | Европа Плюс | http://ep128.hostingradio.ru:8030/ep128 | pop
+russkoe-radio | Русское Радио | https://rusradio.hostingradio.ru/rusradio96.aacp | pop
+hit-fm | Хит FM | https://hitfm.hostingradio.ru/hitfm96.aacp | pop
+dfm | DFM | https://dfm.hostingradio.ru/dfm96.aacp | pop
+record | Record | https://radiorecord.hostingradio.ru/rr_main96.aacp | pop
+record-bighits | Record Big Hits | https://radiorecord.hostingradio.ru/bighits96.aacp | pop
+record-russian-hits | Record Русские хиты | https://radiorecord.hostingradio.ru/russianhits96.aacp | pop
+retro-fm | Ретро FM | http://retroserver.streamr.ru:8043/retro256.mp3 | retro
+sd90 | Супердискотека 90-х | https://radiorecord.hostingradio.ru/sd9096.aacp | retro
+record-gold | Record Gold | https://radiorecord.hostingradio.ru/gold96.aacp | retro
+eurodance | Eurodance | https://radiorecord.hostingradio.ru/eurodance96.aacp | retro
+dancecore | Dancecore | https://radiorecord.hostingradio.ru/dc96.aacp | retro
+record-80 | Record 80-е | https://radiorecord.hostingradio.ru/198096.aacp | retro
+nashe-radio | Наше Радио | http://nashe1.hostingradio.ru/nashe-128.mp3 | rock
+maximum | Радио Максимум | http://maximum.hostingradio.ru/maximum128.mp3 | rock
+record-rock | Record Rock | https://radiorecord.hostingradio.ru/rock96.aacp | rock
+chanson | Радио Шансон | http://chanson.hostingradio.ru:8041/chanson256.mp3 | chanson
+dorozhnoe | Дорожное радио | http://dorognoe.hostingradio.ru:8000/dorognoe | chanson
+record-deep | Record Deep | https://radiorecord.hostingradio.ru/deep96.aacp | dance
+house-hits | House Hits | https://radiorecord.hostingradio.ru/househits96.aacp | dance
+club-edm | Club (EDM) | https://radiorecord.hostingradio.ru/club96.aacp | dance
+techno | Techno | https://radiorecord.hostingradio.ru/techno96.aacp | dance
+trance-classics | Trance Classics | https://radiorecord.hostingradio.ru/trancehits96.aacp | dance
+lofi | Lo-Fi | https://radiorecord.hostingradio.ru/lofi96.aacp | dance
+rap-hits | Rap Hits | https://radiorecord.hostingradio.ru/rap96.aacp | rap
+rap-classics | Rap Classics | https://radiorecord.hostingradio.ru/rapclassics96.aacp | rap
+phonk | Phonk | https://radiorecord.hostingradio.ru/phonk96.aacp | rap
+gop-fm | Гоп FM | https://radiorecord.hostingradio.ru/gop96.aacp | rap
+chill-out | Chill-Out | https://radiorecord.hostingradio.ru/chil96.aacp | chill
+dream-pop | Dream Pop | https://radiorecord.hostingradio.ru/dreampop96.aacp | chill
+ambient | Ambient | https://radiorecord.hostingradio.ru/ambient96.aacp | chill
+kids-record | Детское (Record) | https://radiorecord.hostingradio.ru/deti96.aacp | kids
+skazki | Сказки (Record) | https://radiorecord.hostingradio.ru/skazki96.aacp | kids

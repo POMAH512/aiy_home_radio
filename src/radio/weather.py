@@ -1,0 +1,275 @@
+"""Погода через wttr.in (без API-ключа) и rule-based подсказка по одежде.
+
+Провайдер Open-Meteo недоступен напрямую из целевой сети, поэтому используется
+wttr.in (JSON ``?format=j1``). Ответ нормализуется к форме Open-Meteo
+(``{"current": {...}}``), чтобы остальной код не зависел от источника данных.
+
+Сетевой запрос выполняется лениво; ``requests`` импортируется внутри функции,
+поэтому модуль можно импортировать и тестировать без установленного requests.
+Координаты задаются только в ``config.yaml`` (не в git).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Dict, Optional
+
+from .config import WeatherConfig
+
+log = logging.getLogger(__name__)
+
+WTTR_URL = "https://wttr.in"
+USER_AGENT = "aiy_home_radio/1.0"
+
+#: Расшифровка WMO weather codes на русском.
+WEATHER_CODES = {
+    0: "ясно",
+    1: "в основном ясно",
+    2: "переменная облачность",
+    3: "пасмурно",
+    45: "туман",
+    48: "туман с изморозью",
+    51: "морось слабая",
+    53: "морось умеренная",
+    55: "морось сильная",
+    56: "ледяная морось",
+    57: "ледяная морось сильная",
+    61: "дождь слабый",
+    63: "дождь умеренный",
+    65: "дождь сильный",
+    66: "ледяной дождь",
+    67: "ледяной дождь сильный",
+    71: "снег слабый",
+    73: "снег умеренный",
+    75: "снег сильный",
+    77: "снежные зёрна",
+    80: "ливень слабый",
+    81: "ливень умеренный",
+    82: "ливень сильный",
+    85: "снегопад слабый",
+    86: "снегопад сильный",
+    95: "гроза",
+    96: "гроза с градом",
+    99: "гроза с градом сильным",
+}
+
+#: Соответствие кодов WWO (wttr.in ``weatherCode``) ближайшим WMO-кодам.
+_WWO_TO_WMO = {
+    113: 0, 116: 2, 119: 3, 122: 3,
+    143: 45, 248: 45, 260: 45,
+    176: 80, 263: 51, 266: 53, 293: 61, 296: 63, 299: 65,
+    302: 63, 305: 63, 308: 65, 311: 56, 314: 57, 317: 56, 320: 73,
+    323: 71, 326: 71, 329: 73, 332: 73, 335: 75, 338: 75,
+    350: 66, 353: 80, 356: 81, 359: 82, 362: 66, 365: 67,
+    368: 85, 371: 86, 374: 66, 377: 67,
+    179: 71, 182: 66, 185: 56,
+    200: 95, 386: 95, 389: 96, 392: 95, 395: 96,
+    227: 75, 230: 75,
+}
+
+#: Коды осадков дождя / снега / грозы / тумана.
+_RAIN_CODES = frozenset({51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82})
+_SNOW_CODES = frozenset({71, 73, 75, 77, 85, 86})
+_THUNDER_CODES = frozenset({95, 96, 99})
+_FOG_CODES = frozenset({45, 48})
+
+
+def describe_code(code: Optional[int]) -> str:
+    """Текстовое описание погоды по WMO-коду."""
+    if code is None:
+        return "неизвестно"
+    return WEATHER_CODES.get(int(code), "неизвестно")
+
+
+def precipitation_kind(code: Optional[int]) -> Optional[str]:
+    """Возвращает вид осадков: ``дождь``/``снег``/``гроза``/``туман`` или ``None``."""
+    if code is None:
+        return None
+    code = int(code)
+    if code in _THUNDER_CODES:
+        return "гроза"
+    if code in _SNOW_CODES:
+        return "снег"
+    if code in _RAIN_CODES:
+        return "дождь"
+    if code in _FOG_CODES:
+        return "туман"
+    return None
+
+
+def _plural(number: int, one: str, few: str, many: str) -> str:
+    """Русское склонение существительного по числу."""
+    abs_number = abs(int(number)) % 100
+    last = abs_number % 10
+    if 11 <= abs_number <= 19:
+        return many
+    if last == 1:
+        return one
+    if 2 <= last <= 4:
+        return few
+    return many
+
+
+def _degrees_word(temp: int) -> str:
+    """Слово «градус/градуса/градусов» для (не)отрицательной температуры."""
+    return _plural(temp, "градус", "градуса", "градусов")
+
+
+def _meters_word(value: int) -> str:
+    """Слово «метр/метра/метров» для скорости ветра."""
+    return _plural(value, "метр", "метра", "метров")
+
+
+def clothing_hint(temp: int, wind: int, precip: Optional[str]) -> str:
+    """Подсказка по одежде на основе температуры, ветра и осадков (без LLM).
+
+    :param temp: температура воздуха (обычно «ощущается как»), °C;
+    :param wind: скорость ветра, м/с;
+    :param precip: вид осадков (``дождь``/``снег``/``гроза``/``туман``) или ``None``.
+    """
+    parts = []
+    if temp < -20:
+        parts.append(
+            "Очень холодно! Нужны зимняя куртка, термобельё, шапка, шарф и варежки."
+        )
+    elif temp < -10:
+        parts.append("Морозно. Наденьте зимнюю куртку, шапку, шарф и перчатки.")
+    elif temp < 0:
+        parts.append("Прохладно. Наденьте тёплую куртку, шапку и шарф.")
+    elif temp < 10:
+        parts.append("Прохладно. Подойдут пальто или ветровка и лёгкий шарф.")
+    elif temp < 20:
+        parts.append("Тепло. Наденьте джинсы, свитер или толстовку и лёгкую куртку.")
+    elif temp < 30:
+        parts.append("Жарко. Лучше футболка, шорты и головной убор.")
+    else:
+        parts.append(
+            "Очень жарко! Носите лёгкую одежду, головной убор и солнцезащитные очки."
+        )
+
+    if wind > 10:
+        parts.append("Ветер сильный, нужна ветрозащита.")
+    elif wind > 5:
+        parts.append("Ветер ощутимый, это стоит учесть.")
+
+    if precip == "дождь":
+        parts.append("Идёт дождь — возьмите зонт и непромокаемую обувь.")
+    elif precip == "снег":
+        parts.append("Идёт снег — оденьтесь теплее и непромокаемо.")
+    elif precip == "гроза":
+        parts.append("Гроза — лучше остаться дома.")
+    elif precip == "туман":
+        parts.append("Туман — будьте осторожны на улице.")
+
+    return " ".join(parts)
+
+
+def _wwo_to_wmo(code: Any, desc: str = "") -> int:
+    """Переводит код WWO (wttr.in) в ближайший WMO-код; fallback по описанию."""
+    try:
+        mapped = _WWO_TO_WMO.get(int(code))
+    except (TypeError, ValueError):
+        mapped = None
+    if mapped is not None:
+        return mapped
+    text = (desc or "").lower()
+    if "thunder" in text:
+        return 95
+    if "snow" in text or "sleet" in text or "blizzard" in text:
+        return 71
+    if "rain" in text or "drizzle" in text or "shower" in text:
+        return 61
+    if "fog" in text or "mist" in text:
+        return 45
+    return 0
+
+
+def fetch_weather(config: WeatherConfig, session: Any = None) -> Optional[Dict[str, Any]]:
+    """Запрашивает текущую погоду у wttr.in с повторами.
+
+    Ответ нормализуется к форме Open-Meteo (``{"current": {...}}``).
+
+    :returns: нормализованный ответ API или ``None`` при неудаче.
+    """
+    if not config.configured:
+        log.warning("Координаты погоды не заданы — запрос пропущен")
+        return None
+
+    import requests
+
+    url = f"{WTTR_URL}/{config.latitude},{config.longitude}"
+    params = {"format": "j1"}
+    headers = {"User-Agent": USER_AGENT}
+    http = session or requests
+
+    for attempt in range(1, config.retries + 1):
+        try:
+            response = http.get(
+                url, params=params, headers=headers, timeout=config.timeout
+            )
+            if response.status_code == 200:
+                return _normalize_wttr(response.json())
+            log.warning("wttr.in вернул HTTP %s", response.status_code)
+        except Exception as exc:  # noqa: BLE001 - сеть бывает любой
+            log.warning("Ошибка запроса погоды (попытка %d): %s", attempt, exc)
+        if attempt < config.retries:
+            time.sleep(2)
+
+    log.error("Не удалось получить погоду после %d попыток", config.retries)
+    return None
+
+
+def _normalize_wttr(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Приводит ответ wttr.in к форме Open-Meteo."""
+    conditions = data.get("current_condition") or []
+    if not conditions:
+        return None
+    cc = conditions[0]
+    try:
+        temp = float(cc.get("temp_C", 0) or 0)
+        feels = float(cc.get("FeelsLikeC", temp) or temp)
+        wind_ms = round(float(cc.get("windspeedKmph", 0) or 0) / 3.6)
+    except (TypeError, ValueError):
+        return None
+    desc = ""
+    weather_desc = cc.get("weatherDesc") or []
+    if weather_desc:
+        desc = weather_desc[0].get("value", "")
+    code = _wwo_to_wmo(cc.get("weatherCode"), desc)
+    return {
+        "current": {
+            "temperature_2m": temp,
+            "apparent_temperature": feels,
+            "wind_speed_10m": wind_ms,
+            "weather_code": code,
+        }
+    }
+
+
+def format_weather(data: Optional[Dict[str, Any]]) -> str:
+    """Превращает ответ Open-Meteo в произносимую фразу на русском."""
+    if not data:
+        return "Не удалось получить данные о погоде."
+
+    current = data.get("current") or {}
+    temp = round(float(current.get("temperature_2m", 0)))
+    feels_like = round(float(current.get("apparent_temperature", temp)))
+    wind = round(float(current.get("wind_speed_10m", 0)))
+    code = current.get("weather_code")
+
+    description = describe_code(code)
+    precip = precipitation_kind(code)
+    hint = clothing_hint(feels_like, wind, precip)
+
+    return (
+        f"Сейчас на улице {description}. "
+        f"Температура воздуха {temp} {_degrees_word(temp)}, "
+        f"ощущается как {feels_like} {_degrees_word(feels_like)}. "
+        f"Ветер {wind} {_meters_word(wind)} в секунду. {hint}"
+    )
+
+
+def get_weather_text(config: WeatherConfig, session: Any = None) -> str:
+    """Полная фраза о погоде для озвучки."""
+    return format_weather(fetch_weather(config, session=session))

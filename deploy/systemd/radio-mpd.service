@@ -1,0 +1,17 @@
+[Unit]
+Description=aiy_home_radio — MPD (аудио-движок интернет-радио)
+After=sound.target radio-audio-init.service
+Wants=radio-audio-init.service
+
+[Service]
+Type=simple
+# MPD подключается как user-сервис и отдаёт звук в PulseAudio.
+ExecStart=/usr/bin/mpd --no-daemon /home/pi/radio/deploy/mpd.conf
+Restart=on-failure
+RestartSec=3
+# Попытка realtime-приоритета аудио-потока MPD (иначе ядро пишет
+# «sched_setscheduler failed: Operation not permitted» на непривилегированных).
+LimitRTPRIO=95
+
+[Install]
+WantedBy=default.target

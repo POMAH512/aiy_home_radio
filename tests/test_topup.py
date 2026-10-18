@@ -1,0 +1,364 @@
+"""Тесты топ-апа ЖИВОЙ очереди «Моего плейлиста» (порт rpi _replenish)."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from radio import library
+from radio.config import Config
+from radio.control import RadioController
+from radio.order import _wave_incoming, local_audio_names, top_up_tick
+from radio.wave import WaveState
+
+
+def make_config(
+    tmp_path,
+    buffer_size=500,
+    wave_size=6,
+    stall=120.0,
+    list_target=3,
+    delete=True,
+):
+    """Минимальный конфиг (duck-typed) для order.top_up_tick."""
+    return SimpleNamespace(
+        paths=SimpleNamespace(
+            music_dir=Path(tmp_path) / "music",
+            data_dir=Path(tmp_path) / "data",
+        ),
+        youtubot=SimpleNamespace(
+            buffer_size=buffer_size,
+            wave_size=wave_size,
+            sync_batch_size=2,
+            sync_batch_sleep=0.0,
+            pending_seconds=300.0,
+            wave_stall_seconds=stall,
+            delete_remote_after_download=delete,
+            request_filename="request.txt",
+        ),
+        autoplay=SimpleNamespace(
+            enabled=True,
+            list_target=list_target,
+            poll_interval=30.0,
+            wave_stall_seconds=stall,
+        ),
+    )
+
+
+class StubFetcher:
+    """Заглушка YtFetcher: манифест, серверные файлы и request.txt (без сети)."""
+
+    def __init__(self, manifest="", server_files=None, request_present=False):
+        self.manifest = manifest
+        self.server = list(server_files or [])
+        self.request_present = request_present
+        self.downloaded = []
+        self.deleted = []
+        self.known = []
+
+    def list_remote_media(self):
+        return list(self.server)
+
+    def read_playlist_raw(self):
+        return self.manifest
+
+    def remote_exists(self, name):
+        return self.request_present
+
+    def download(self, filename, local_dir):
+        target = Path(local_dir) / Path(filename).name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+        self.downloaded.append(Path(filename).name)
+        if filename in self.server:
+            self.server.remove(filename)
+        return target
+
+    def delete_remote(self, filename):
+        self.deleted.append(filename)
+        if filename in self.server:
+            self.server.remove(filename)
+
+    def write_known(self, names):
+        self.known.append(list(names))
+
+    def close(self):
+        pass
+
+
+class EmptyRequestFetcher(StubFetcher):
+    """``request.txt`` присутствует, но пуст (0 байт) — сервер уже «съел» запрос."""
+
+    def request_pending(self):
+        return False
+
+
+class FakeQueue:
+    """Заглушка живой очереди MPD (adapter интерфейса воркера)."""
+
+    def __init__(self, files=None, playing=0):
+        self.files = list(files or [])
+        self.playing = playing
+        self.updates = 0
+
+    def queue_files(self):
+        return list(self.files)
+
+    def add_local(self, name):
+        base = Path(name).name
+        if base in self.files:
+            return False
+        self.files.append(base)
+        return True
+
+    def after_download(self):
+        self.updates += 1
+
+
+class CtrlMPD:
+    """Мини-MPD для RadioController (`queue`/`status`/`delete_pos`/`add`)."""
+
+    def __init__(self, files=None, playing=None):
+        self.files = list(files or [])
+        self.playing = playing
+
+    def queue(self):
+        return [{"file": name, "pos": i} for i, name in enumerate(self.files)]
+
+    def status(self):
+        return {"song": self.playing}
+
+    def delete_pos(self, pos):
+        self.files.pop(pos)
+        if self.playing is not None and pos < self.playing:
+            self.playing -= 1
+
+    def add(self, name):
+        self.files.append(Path(name).name)
+
+    def update(self, path=""):
+        pass
+
+    def wait_update(self, timeout=10.0):
+        pass
+
+    def locked(self):
+        return contextlib.nullcontext()
+
+
+# --- топ-ап очереди -------------------------------------------------------
+
+def test_topup_fills_queue_to_target_in_order(tmp_path) -> None:
+    """Очередь дотягивается до ``list_target``: библиотека + скачанное, по порядку."""
+    cfg = make_config(tmp_path, list_target=3)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Lib One.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Lib One\nSrv Two\nSrv Three\nSrv Four",
+        server_files=["Srv Two.ogg", "Srv Three.ogg", "Srv Four.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Lib One.ogg", "Srv Two.ogg", "Srv Three.ogg"]
+    assert queue.files == ["Lib One.ogg", "Srv Two.ogg", "Srv Three.ogg"]
+    assert wave.read()[2] == 3
+    assert wave.remaining() == ["Srv Four"]
+    assert fetcher.downloaded == ["Srv Two.ogg", "Srv Three.ogg"]
+    assert queue.updates == 2  # mpd.update после каждого скачивания
+    # Файлы скачаны в библиотеку (кэш), known.txt обновлён.
+    assert set(local_audio_names(music)) == {"Lib One.ogg", "Srv Two.ogg", "Srv Three.ogg"}
+    assert fetcher.known
+
+
+def test_topup_skips_item_when_later_server_file_exists(tmp_path) -> None:
+    """Недоступный пункт, файл следующего уже приехал → сразу пропускаем (не виснем)."""
+    cfg = make_config(tmp_path, list_target=3)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Gone\nLater", server_files=["Later.ogg"], request_present=False
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Later.ogg"]
+    assert queue.files == ["Later.ogg"]
+    assert wave.read()[2] == 2  # оба пункта пройдены
+
+
+def test_topup_stall_then_skips_remainder(tmp_path) -> None:
+    """Нет файлов сервера: ждём окно, затем пропускаем весь остаток манифеста."""
+    cfg = make_config(tmp_path, list_target=3, stall=120.0)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Missing One\nMissing Two", server_files=[], request_present=False
+    )
+    queue = FakeQueue()
+
+    first = top_up_tick(cfg, wave, fetcher, queue)
+    assert first["added"] == []
+    assert wave.read()[2] == 0
+    _sig, _t, _c, stall = wave.read()
+    assert stall is not None  # окно ожидания открыто
+
+    wave.set_stall(time.time() - 999)  # имитируем истечение окна
+    second = top_up_tick(cfg, wave, fetcher, queue)
+    assert second["added"] == []
+    assert wave.read()[2] == 2  # остаток пропущен разом, без зависания
+
+
+def test_topup_skips_known_item_and_drains_wave(tmp_path) -> None:
+    """Известный (но отсутствующий) пункт пропускается — волна доходит до конца."""
+    cfg = make_config(tmp_path, list_target=3)
+    library.add_known(library.known_path(cfg.paths.data_dir), "этажи")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Этажи\nНовый трек",
+        server_files=["Новый трек.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Новый трек.ogg"]
+    assert wave.read()[2] == 2  # известный пункт пропущен, курсор в конце
+    assert queue.files == ["Новый трек.ogg"]
+
+
+def test_wave_incoming_ignores_empty_request(tmp_path) -> None:
+    """Пустой (0-байтный) request.txt НЕ считается «входящей волной»."""
+    cfg = make_config(tmp_path)
+    wave = WaveState(tmp_path / "wave_state.json")
+
+    present = StubFetcher(request_present=True)  # заглушка без request_pending
+    assert _wave_incoming(wave, present, cfg) is True
+
+    empty = EmptyRequestFetcher(request_present=True)  # файл есть, но пуст
+    assert _wave_incoming(wave, empty, cfg) is False
+
+
+def test_drain_when_full_ignores_empty_request(tmp_path) -> None:
+    """Очередь полна + пустой request.txt: готовые файлы сервера «спасаются»."""
+    cfg = make_config(tmp_path, list_target=1)
+    wave = WaveState(tmp_path / "wave_state.json")
+    wave.set_wave("sig", ["In Queue", "Ready"])
+    fetcher = EmptyRequestFetcher(
+        manifest="In Queue\nReady",
+        server_files=["Ready.ogg"],
+        request_present=True,
+    )
+    queue = FakeQueue(files=["In Queue.ogg"])
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["drained"] == ["Ready.ogg"]
+    assert (Path(cfg.paths.music_dir) / "Ready.ogg").is_file()
+
+
+def test_topup_refills_after_consume(tmp_path) -> None:
+    """Проигранный (consume) трек уходит из очереди — добор заполняет снова."""
+    cfg = make_config(tmp_path, list_target=2)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="A\nB\nC", server_files=["A.ogg", "B.ogg", "C.ogg"], request_present=False
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+    assert queue.files == ["A.ogg", "B.ogg"]
+
+    queue.files = [name for name in queue.files if name != "A.ogg"]  # MPD consume
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["C.ogg"]
+    assert queue.files == ["B.ogg", "C.ogg"]
+
+
+def test_topup_drains_when_queue_full(tmp_path) -> None:
+    """Очередь полна: готовые файлы сервера сохраняются в библиотеку (не в очередь)."""
+    cfg = make_config(tmp_path, list_target=1)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "In Queue.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    wave.set_wave("sig", ["In Queue", "Ready"])
+    fetcher = StubFetcher(
+        manifest="In Queue\nReady", server_files=["Ready.ogg"], request_present=False
+    )
+    queue = FakeQueue(files=["In Queue.ogg"])
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == []
+    assert result["drained"] == ["Ready.ogg"]
+    assert queue.files == ["In Queue.ogg"]  # очередь не тронута
+    assert (music / "Ready.ogg").is_file()  # файл спасён в библиотеку
+
+
+def test_topup_remembers_known_after_download(tmp_path) -> None:
+    """Скачанные названия попадают в персистентный ``known.json`` и переживают удаление."""
+    cfg = make_config(tmp_path, list_target=1)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(manifest="Solo", server_files=["Solo.ogg"], request_present=False)
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+
+    known = library.load_known(library.known_path(cfg.paths.data_dir))
+    assert known == ["solo"]
+    # Файл удаляем (проигран) — «известное» имя остаётся.
+    (Path(cfg.paths.music_dir) / "Solo.ogg").unlink()
+    assert library.load_known(library.known_path(cfg.paths.data_dir)) == ["solo"]
+    # И именно это персистентное имя выкладывается на сервер.
+    assert fetcher.known and fetcher.known[-1] == ["solo"]
+
+
+# --- ручки очереди MPD (RadioController) ---------------------------------
+
+def test_clear_pending_trims_to_playing_plus_one() -> None:
+    """Смена волны: остаются играющий трек и один следом, прочее удаляется."""
+    ctrl = RadioController(Config())
+    ctrl.mpd = CtrlMPD(["a.ogg", "b.ogg", "c.ogg", "d.ogg"], playing=1)
+
+    removed = ctrl.clear_pending()
+
+    assert removed == 2
+    assert ctrl.mpd.files == ["b.ogg", "c.ogg"]
+
+
+def test_clear_pending_empties_when_stopped() -> None:
+    """Ничего не играет — очередь очищается полностью."""
+    ctrl = RadioController(Config())
+    ctrl.mpd = CtrlMPD(["a.ogg", "b.ogg"], playing=None)
+
+    removed = ctrl.clear_pending()
+
+    assert removed == 2
+    assert ctrl.mpd.files == []
+
+
+def test_add_local_appends_without_duplicates() -> None:
+    """``add_local`` дописывает в конец и не дублирует уже стоящий трек."""
+    ctrl = RadioController(Config())
+    ctrl.mpd = CtrlMPD(["a.ogg"], playing=0)
+
+    assert ctrl.add_local("b.ogg") is True
+    assert ctrl.add_local("a.ogg") is False
+    assert ctrl.mpd.files == ["a.ogg", "b.ogg"]
+
+
+def test_queue_files_excludes_streams() -> None:
+    """``queue_files`` отдаёт только непотоковые имена очереди."""
+    ctrl = RadioController(Config())
+    ctrl.mpd = CtrlMPD(["a.ogg"], playing=0)
+    ctrl.mpd.files = ["a.ogg", "http://stream.example/x", "b.ogg"]
+
+    assert ctrl.queue_files() == ["a.ogg", "b.ogg"]
