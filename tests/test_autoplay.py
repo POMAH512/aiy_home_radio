@@ -90,6 +90,7 @@ def make_cfg(tmp_path, **overrides):
         seed_cooldown_seconds=1800.0,
         pending_seconds=300.0,
         wave_stall_seconds=120.0,
+        request_stale_seconds=1800.0,
         fallback_enabled=True,
         fallback_station="europa-plus",
     )
@@ -290,6 +291,87 @@ def test_seed_blocked_by_nonempty_request_txt(tmp_path) -> None:
     fetcher = StubFetcher(files=[], request_present=True, request_empty=False)
     auto = _auto(cfg, wave, ctrl, fetcher)
 
+    auto._maybe_request()
+
+    assert fetcher.requests == []
+
+
+# --- протухший request.txt (сервер молчит) --------------------------------
+
+class ConstantMtimeFetcher(StubFetcher):
+    """Сервер «молчит»: время самого свежего файла канала не меняется."""
+
+    def __init__(self, *args, mtime=100.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mtime = mtime
+
+    def channel_newest_mtime(self):
+        return self.mtime
+
+
+class GrowingMtimeFetcher(StubFetcher):
+    """Сервер работает: каждый зонд видит более свежий файл."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mtime = 100.0
+
+    def channel_newest_mtime(self):
+        self.mtime += 1.0
+        return self.mtime
+
+
+def test_autoplay_requeues_when_request_stale(tmp_path) -> None:
+    """Сервер молчит дольше окна — протухший request.txt перезаписываем сидом."""
+    cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = ConstantMtimeFetcher(files=[], request_present=True)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()  # первый зонд: запоминаем mtime, но не окно
+    assert fetcher.requests == []
+
+    clock["t"] += 1799  # ещё внутри окна
+    auto._maybe_request()
+    assert fetcher.requests == []
+
+    clock["t"] += 2  # суммарно > request_stale_seconds
+    auto._maybe_request()
+    assert fetcher.requests == ["Viktor Kino"]
+
+
+def test_autoplay_keeps_waiting_while_channel_progresses(tmp_path) -> None:
+    """Файлы канала обновляются — запрос не протухает, даже если время идёт."""
+    cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = GrowingMtimeFetcher(files=[], request_present=True)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    for _ in range(5):
+        auto._maybe_request()
+        clock["t"] += 5000  # много больше окна между зондами
+
+    assert fetcher.requests == []
+
+
+def test_autoplay_request_stale_conservative_without_probe(tmp_path) -> None:
+    """Без channel_newest_mtime нечем мерить прогресс — request не трогаем."""
+    cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=[], request_present=True)  # без зонда
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()
+    clock["t"] += 99999
     auto._maybe_request()
 
     assert fetcher.requests == []

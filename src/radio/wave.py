@@ -89,6 +89,23 @@ class WaveState:
             wave_store.wave_stall(data, ts)
             self._save(data)
 
+    def set_available(self, names: List[str]) -> None:
+        """Запомнить серверные аудиофайлы последнего такта (для хвоста UI).
+
+        Пишем только если список изменился, чтобы не дёргать диск каждый такт.
+        """
+        with self._lock:
+            data = self._load()
+            if wave_store.available_get(data) == [str(n) for n in names if str(n).strip()]:
+                return
+            wave_store.available_set(data, names)
+            self._save(data)
+
+    def available(self) -> List[str]:
+        """Серверные аудиофайлы из последнего такта (пусто, если данных нет)."""
+        with self._lock:
+            return wave_store.available_get(self._load())
+
     # --- флаг «грузится волна» -------------------------------------------
 
     def set_pending(self, pending: bool, ttl: Optional[float] = None) -> None:

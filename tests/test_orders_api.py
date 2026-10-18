@@ -255,3 +255,20 @@ def test_play_orders_unknown_id_not_found_and_untouched(tmp_path) -> None:
     assert resp.status_code == 400
     assert resp.get_json()["error"] == "Трек не найден"
     assert controller.mpd._queue == ["A.ogg", "B.ogg"]  # ничего не тронуто
+
+
+def test_api_orders_hides_wave_rows_without_real_file(tmp_path) -> None:
+    """``wave:``-строки есть только для пунктов, чей файл реально существует."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg"], playing="A.ogg")
+    wave = app.extensions["playlist_wave"]
+    wave.set_wave("sig", ["Promise"])
+    client = app.test_client()
+
+    before = client.get("/api/orders").get_json()
+    assert not [i for i in before["items"] if str(i["id"]).startswith("wave:")]
+
+    wave.set_available(["Promise.ogg"])  # файл приехал на сервер
+    after = client.get("/api/orders").get_json()
+    rows = [i for i in after["items"] if str(i["id"]).startswith("wave:")]
+    assert [row["title"] for row in rows] == ["Promise"]

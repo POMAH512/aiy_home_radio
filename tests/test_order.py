@@ -17,6 +17,7 @@ from radio.order import (
     manifest_from_text,
     submit_order,
     sync_tick,
+    top_up_tick,
     wave_payload,
 )
 from radio.wave import WaveState
@@ -85,6 +86,26 @@ class StubPlaylist:
 
     def list_tracks(self):
         return [Path(n) for n in self._names]
+
+
+class _TopQueue:
+    """Мини-очередь для ``top_up_tick`` (без MPD)."""
+
+    def __init__(self):
+        self.files = []
+
+    def queue_files(self):
+        return list(self.files)
+
+    def add_local(self, name):
+        base = Path(name).name
+        if base in self.files:
+            return False
+        self.files.append(base)
+        return True
+
+    def after_download(self):
+        pass
 
 
 def _write_history(cfg, mapping) -> None:
@@ -196,6 +217,8 @@ def test_wave_tail_is_remaining(tmp_path) -> None:
 
     assert result["added"] == ["A.ogg", "B.ogg"]
     assert wave.remaining() == ["C"]
+    # Хвост показывает только то, для чего файл реально есть на сервере.
+    wave.set_available(["C.ogg"])
     assert wave_payload(cfg, wave) == [{"title": "C", "source": "server"}]
 
 
@@ -276,11 +299,39 @@ def test_wave_payload_sources(tmp_path) -> None:
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True)
     (music / "Beta.ogg").write_bytes(b"x")
+    wave.set_available(["Alpha.ogg"])  # на сервере реально есть только Alpha
 
     assert wave_payload(cfg, wave) == [
         {"title": "Alpha", "source": "server"},
         {"title": "Beta", "source": "disk"},
     ]
+
+
+def test_wave_payload_hides_titles_without_files(tmp_path) -> None:
+    """Пункты-обещания без файла (на сервере только .jpg) в хвост не попадают."""
+    cfg = make_config(tmp_path)
+    wave = WaveState(tmp_path / "ws.json")
+    # В канале сервера лежит только превью .jpg — аудиофайлов нет.
+    fetcher = StubFetcher(
+        manifest="Alpha\nBeta", server_files=["Alpha.jpg"], request_present=False
+    )
+
+    top_up_tick(cfg, wave, fetcher, _TopQueue())
+
+    assert wave.available() == []  # .jpg не считается серверным аудио
+    assert wave_payload(cfg, wave) == []
+
+
+def test_wave_payload_keeps_local_titles(tmp_path) -> None:
+    """Локальный файл без серверного листинга всё равно показывается как disk."""
+    cfg = make_config(tmp_path)
+    wave = WaveState(tmp_path / "ws.json")
+    wave.set_wave("s", ["Alpha"])
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True)
+    (music / "Alpha.ogg").write_bytes(b"x")
+
+    assert wave_payload(cfg, wave) == [{"title": "Alpha", "source": "disk"}]
 
 
 # --- known.txt (вся библиотека) -------------------------------------------

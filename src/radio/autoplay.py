@@ -120,6 +120,8 @@ class Autoplay:
         self._seeds: Dict[str, float] = {}
         self._seed: Optional[str] = None
         self._fallback_active = False
+        self._last_channel_mtime: Optional[float] = None
+        self._last_progress_at = 0.0
         self._load_state()
 
     # --- одна проверка ----------------------------------------------------
@@ -207,6 +209,33 @@ class Autoplay:
 
     # --- запрос продолжения ----------------------------------------------
 
+    def _stale_request(self, fetcher, now: float) -> bool:
+        """``True`` — непустой ``request.txt`` висит, а сервер давно молчит.
+
+        Молчание меряем по свежести ЛЮБОГО файла канала: если ``newest`` не
+        меняется ``request_stale_seconds`` — запрос протух, его можно
+        перезаписать новым сидом.
+        """
+        probe = getattr(fetcher, "channel_newest_mtime", None)
+        if not callable(probe):
+            return False  # нечем измерить прогресс — запрос не трогаем
+        try:
+            raw = probe()
+        except Exception:  # noqa: BLE001 - сервер внешний
+            return False
+        if raw is None:
+            return False
+        try:
+            newest = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+        if newest != self._last_channel_mtime:
+            self._last_channel_mtime = newest
+            self._last_progress_at = now
+            return False
+        limit = float(getattr(self._cfg.autoplay, "request_stale_seconds", 1800.0))
+        return now - self._last_progress_at >= limit
+
     def _maybe_request(self) -> None:
         """Отправляет ``request.txt`` с сидом, когда волна/сервер исчерпаны."""
         cfg = self._cfg
@@ -238,8 +267,10 @@ class Autoplay:
                 log.debug("autoplay: в волне ещё %s непройденных пунктов — жду", remaining)
                 return
             if server_request_pending(fetcher, cfg.youtubot.request_filename):
-                log.debug("autoplay: request.txt уже висит — не мешаю")
-                return
+                if not self._stale_request(fetcher, now):
+                    log.debug("autoplay: request.txt уже висит — не мешаю")
+                    return
+                log.warning("autoplay: request.txt протух — повторяю запрос")
             fetcher.write_request(seed)
         except Exception as exc:  # noqa: BLE001 - сервер внешний
             log.debug("autoplay: запрос пропущен: %s", exc)
