@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import amp
+from .control import SOURCE_PLAYLIST
 from .holidays import get_holiday_text
 from .order import top_up_tick
 from .scheduler import Scheduler, parse_schedule, resolve_sound
@@ -241,6 +242,9 @@ class WaveSyncWorker:
             except Exception as exc:  # noqa: BLE001 - расписание не ломает такт
                 log.warning("Расписание: такт диспетчера не удался: %s", exc)
             self._ensure_amp()
+            # Страховка ``consume``: в режиме плейлиста проигранное обязано уходить
+            # из живой очереди, иначе топ-ап видит «полно» и волна замирает.
+            self._reassert_consume()
         except Exception as exc:  # noqa: BLE001 - воркер не должен падать наружу
             error = str(exc)
             log.warning("Фоновый такт волны завершился ошибкой: %s", exc)
@@ -357,3 +361,20 @@ class WaveSyncWorker:
                 amp.ensure_amp(pin=pin, mpd=mpd)
         except Exception:  # noqa: BLE001 - страховка не должна ломать такт
             log.debug("amp: фоновая проверка усилителя не удалась", exc_info=True)
+
+    def _reassert_consume(self) -> None:
+        """Страховка: в режиме «Мой плейлист» MPD ``consume`` должен быть включён.
+
+        Идемпотентно (``consume(True)``) и best-effort: любые сбои только
+        логируются и НЕ выставляют ошибку такта. ``self._queue`` — это живой
+        :class:`~radio.control.RadioController`, поэтому используем его же
+        :meth:`~radio.control.RadioController._apply_consume`.
+        """
+        try:
+            if getattr(self._queue, "source", None) != SOURCE_PLAYLIST:
+                return
+            apply_consume = getattr(self._queue, "_apply_consume", None)
+            if callable(apply_consume):
+                apply_consume()
+        except Exception:  # noqa: BLE001 - страховка не должна ломать такт
+            log.debug("consume: фоновая страховка не удалась", exc_info=True)

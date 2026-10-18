@@ -45,6 +45,7 @@ HTTP-запроса**. Их делает единственный долгожи
 | `radio-web.service` | simple | Flask-веб-интерфейс и API (`python -m radio.webapp`) + фоновый `WaveSyncWorker`. `After=network-online.target radio-mpd.service radio-init.service`; `Restart=on-failure`. |
 | `radio-audio-init.service` | oneshot | Аудио-инициализация (`python -m radio.init --stage audio`): карта voiceHAT ПО ИМЕНИ (не `card0`), реальный sink (не `auto_null`), усилитель GPIO16. `After=sound.target pulseaudio.service`, **`Before=radio-mpd.service`**, `RemainAfterExit=yes`. |
 | `radio-init.service` | oneshot | Полная инициализация (`python -m radio.init`): MPD, политика громкости, проверка звуковой цепочки (тест-сигнал), приветствие (джингл → речь → джингл). `After=radio-mpd.service radio-audio-init.service network-online.target pulseaudio.service`, **`Before=radio-web.service`**, `TimeoutStartSec=180`, `RemainAfterExit=yes`. |
+| `radio-gpio.service` | simple | Кнопка и LED на GPIO (`python -m radio.gpio_io`): жесты (play/pause, next, источник, громкость по удержанию, выключение удержанием 30 с) и индикация состояния. `After=radio-mpd.service radio-init.service`, `Wants=radio-mpd.service`, `Restart=on-failure`, `RestartSec=5`. При `gpio.enabled=false` не трогает GPIO. |
 
 ### Системные (system)
 
@@ -185,7 +186,7 @@ voiceHAT DAC:  48000 Hz, S32_LE
 |--------|-----------------|
 | `config` | Загрузка `config.yaml`/env в датаклассы (`Config`, `PathsConfig`, `AudioConfig`, `NetConfig`, …). `ensure_dirs()`, разрешение относительных путей, значения по умолчанию. |
 | `mpdctl` | Низкоуровневый клиент MPD поверх python-mpd2: очередь, статус, громкость, `pause`/`play`/`next`, `consume`, `update`/`wait_update`, замок `locked()` и ошибка `MPDBusyError`. |
-| `control` | `RadioController` — высокоуровневый фасад: станции/плейлист, громкость, объявления (`speak`, `play_sample`), живая очередь для топ-апа, транзитные удаления файлов. |
+| `control` | `RadioController` — высокоуровневый фасад: станции/плейлист, громкость, объявления (`speak`, `play_sample`), живая очередь для топ-апа, транзитные удаления файлов. `is_announcing()` — ``True``, пока играет объявление (по нему `radio-gpio` зажигает «яркий» LED). |
 | `webapp` | Flask-приложение: страница, REST API, сборка `RadioController`, `WaveState`, `Autoplay`, `WaveSyncWorker`; запуск фонового потока. |
 | `order` | «Волна»: разбор манифеста `playlist.txt`, сопоставление названий, `top_up_tick` (порт `replenish`), `submit_order`, `wave_payload`. |
 | `autoplay` | Автопродление: не оставить тишину (resume/fallback), отправить `request.txt` с сидом, когда волна/сервер исчерпаны. Состояние в `data/autoplay_state.json`. |
@@ -202,9 +203,11 @@ voiceHAT DAC:  48000 Hz, S32_LE
 | `boot` | Тонкая совместимость: `python -m radio.boot` → `radio.init.main` (логика в `init`). |
 | `stations` | Каталог радиостанций: загрузка из `stations.txt`/встроенного списка, поиск `by_id`/`by_url`, сосед `neighbour`, жанры. |
 | `playlist` | Локальная музыка «Моего плейлиста»: список/добавление/удаление, `exists`, `add_bytes` (загрузка файла), ошибка `PlaylistError`. |
+| `gpio_io` | Кнопка на GPIO: `GestureController` (1/2/3 клика → play/pause, next, источник; удержание → громкость; ≥30 с → выключение), общий `LED` для обратной связи, `make_state_provider` (состояние → имя для LED) и точка входа сервиса `run()` (`python -m radio.gpio_io`). |
+| `led` | Индикация: `PATTERNS`/`pattern_for` (состояние → шаблон) и `LedIndicator` — фоновый поток, переутверждающий состояние каждый тик. |
 
-Дополнительно: `gpio_io` (кнопка), `led`, `library` (история/`known.json`),
-`wave_store`, `netutil` — вспомогательные.
+Дополнительно: `library` (история/`known.json`), `wave_store`, `netutil` —
+вспомогательные.
 
 ---
 

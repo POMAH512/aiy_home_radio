@@ -31,7 +31,7 @@ class MPDBusyError(RuntimeError):
     """MPD занят: замок не удалось получить за отведённое время.
 
     Поднимается из :meth:`MPDController.locked` с ``timeout`` — управляющий запрос
-    (next/prev/pause) не «висит» за долгой фоновой операцией, а сразу отвечает
+    (next/pause) не «висит» за долгой фоновой операцией, а сразу отвечает
     «занято».
     """
 
@@ -244,10 +244,6 @@ class MPDController:
     def next(self) -> None:
         """Следующий трек очереди."""
         self._call("next")
-
-    def prev(self) -> None:
-        """Предыдущий трек очереди."""
-        self._call("previous")
 
     def toggle(self) -> None:
         """Переключает play/pause, не сбиваясь при пограничных состояниях."""

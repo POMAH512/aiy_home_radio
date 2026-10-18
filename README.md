@@ -18,7 +18,7 @@
 - **Объявления** — расписание `schedule.txt` (`HH:MM` / действие: имя звука,
   `weather`, `holiday`), TTS через gTTS с кешем по sha256 и ducking через PulseAudio.
   Все три файла лежат в отдельном каталоге `data/schedule/` (см. раздел ниже).
-- **Кнопка + LED** — жесты на GPIO (gpiozero): play/pause, next/prev, смена
+- **Кнопка + LED** — жесты на GPIO (gpiozero): play/pause, next, смена
   источника, громкость длинным нажатием, выключение удержанием 30 с.
 - **youtubot** — обмен по файловому контракту `known.txt` / `request.txt` /
   `playlist.txt` + скачивание `.ogg`/`.opus` по SFTP (paramiko). Каноническая
@@ -79,16 +79,36 @@ cp deploy/systemd/radio-audio-init.service ~/.config/systemd/user/
 cp deploy/systemd/radio-init.service ~/.config/systemd/user/
 cp deploy/systemd/radio-mpd.service ~/.config/systemd/user/
 cp deploy/systemd/radio-web.service ~/.config/systemd/user/
+cp deploy/systemd/radio-gpio.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now \
   radio-audio-init.service radio-init.service \
-  radio-mpd.service radio-web.service
+  radio-mpd.service radio-web.service radio-gpio.service
 ```
 
 При загрузке `radio-audio-init` (фазы звука) → `radio-mpd` → `radio-init`
-(громкость, проверка цепочки, приветствие) → `radio-web`. Порядок задан
-`After=`/`Before=` в юнитах. Логи инициализации: `data/logs/init.log`, машинный
-отчёт `data/logs/init_report.json` (доступен как `GET /api/boot`).
+(громкость, проверка цепочки, приветствие) → `radio-web` и `radio-gpio`.
+Порядок задан `After=`/`Before=` в юнитах. Логи инициализации: `data/logs/init.log`,
+машинный отчёт `data/logs/init_report.json` (доступен как `GET /api/boot`).
+
+## Кнопка и LED (`radio-gpio`)
+
+Кнопка на GPIO23 и светодиод на GPIO25 (пины — `gpio.button_pin`/`gpio.led_pin`).
+Сервис `radio-gpio` (`python -m radio.gpio_io`) включает жесты и индикацию.
+При `gpio.enabled: false` сервис не трогает GPIO (dev-машины без gpiozero).
+
+| Действие | Жест |
+|----------|------|
+| Play / Pause | 1 короткое нажатие |
+| Следующий | 2 нажатия |
+| Радио ↔ «Мой плейлист» | 3 нажатия |
+| Громкость | удержание (плавно, направление чередуется; на отпускании озвучивается) |
+| Выключение питания | удержание ≥ 30 с (`gpio.poweroff_hold`) |
+
+На каждое нажатие — короткий бип. LED показывает состояние: ровный свет —
+радио, медленная пульсация — плейлист, выключен — пауза/стоп, тройное мигание —
+нет сети, ровный яркий — объявление. Поток индикации переутверждает состояние
+каждый тик, поэтому короткое мигание обратной связи не «залипает».
 
 ## Объявления, праздники и дни рождения (`data/schedule/`)
 

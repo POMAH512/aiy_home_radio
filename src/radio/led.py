@@ -102,10 +102,12 @@ class LedIndicator:
         led,
         state_provider: Callable[[], str],
         tick: float = 0.05,
+        feedback: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._led = led
         self._state_provider = state_provider
         self._tick = tick
+        self._feedback = feedback
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
@@ -125,11 +127,27 @@ class LedIndicator:
             self._thread = None
         self._safe_off()
 
+    def _feedback_active(self) -> bool:
+        """True, пока LED занят слоем жестов (ошибка колбэка = «не занят»)."""
+        if self._feedback is None:
+            return False
+        try:
+            return bool(self._feedback())
+        except Exception:  # noqa: BLE001 - сломанный колбэк не должен ронять поток
+            return False
+
     def _loop(self) -> None:
         while self._running:
+            if self._feedback_active():
+                # Жест сам управляет LED — не перетираем вспышки отклика.
+                self._sleep_changed(lambda: False, self._tick)
+                continue
             state = self._state_provider()
             pattern = pattern_for(state)
-            self._play_pattern(pattern, lambda: self._state_provider() != state)
+            self._play_pattern(
+                pattern,
+                lambda: self._feedback_active() or self._state_provider() != state,
+            )
 
     def _play_pattern(self, pattern: Pattern, changed: Callable[[], bool]) -> None:
         """Проигрывает один цикл шаблона, пока состояние не изменится."""

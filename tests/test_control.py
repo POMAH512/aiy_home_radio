@@ -1,10 +1,12 @@
-"""Тесты управления: пауза только для плейлиста, дукинг бипа, consume(False)."""
+"""Тесты управления: пауза только для плейлиста, дукинг бипа, consume всегда ON."""
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from types import SimpleNamespace
 
+from radio import control as control_mod
 from radio.config import Config
 from radio.control import SOURCE_PLAYLIST, SOURCE_RADIO, RadioController
 from radio.tts import TTSError
@@ -16,6 +18,8 @@ class FakeMPD:
     def __init__(self, state: str = "play") -> None:
         self._state = state
         self._volume = 50
+        self._current = ""
+        self._queue = []
         self.paused = 0
         self.played = 0
         self.consumed = []
@@ -26,6 +30,15 @@ class FakeMPD:
 
     def volume(self):
         return self._volume
+
+    def current(self):
+        return {"file": self._current} if self._current else {}
+
+    def queue(self):
+        return [{"file": name, "pos": i} for i, name in enumerate(self._queue)]
+
+    def locked(self, timeout=None):
+        return contextlib.nullcontext()
 
     def pause(self):
         self.paused += 1
@@ -43,6 +56,14 @@ class FakeMPD:
 
     def play_stream(self, url):
         self.ops.append(("play_stream", url))
+
+    def purge_streams(self):
+        self.ops.append("purge_streams")
+        return 0
+
+    def play_pos(self, pos):
+        self._current = self._queue[pos]
+        self.ops.append(("play_pos", pos))
 
 
 class FakeTTS:
@@ -182,18 +203,26 @@ def test_speak_volume_none_when_mpd_volume_unknown() -> None:
     assert ctrl.tts.spoken == [("Погода", True, None)]
 
 
-# --- consume сбрасывается при включении станции --------------------------
+# --- consume всегда включён (rpi держит его ON) ---------------------------
 
-def test_play_station_disables_consume() -> None:
-    """play_station выключает consume и играет ПОТОК, не стирая очередь."""
+def test_play_station_enables_consume() -> None:
+    """play_station ВКЛЮЧАЕТ consume и играет ПОТОК, не стирая очередь.
+
+    Выключать нельзя: проигранные локальные треки иначе навсегда застревают в
+    живой очереди (волна «Мой плейлист» замирает).
+    """
     ctrl = _controller()
-    ctrl.source = SOURCE_PLAYLIST  # consume мог остаться включённым
+    ctrl.source = SOURCE_PLAYLIST  # переключаемся с плейлиста на радио
+    ctrl.mpd._queue = ["a.ogg", "b.ogg", "c.ogg"]  # буфер list_target
     ctrl.play_station()
-    assert ctrl.mpd.consumed and ctrl.mpd.consumed[0] is False
-    assert ctrl.mpd.ops[0] == ("consume", False)
+    assert ctrl.mpd.consumed and ctrl.mpd.consumed[0] is True
+    assert False not in ctrl.mpd.consumed  # НИКОГДА не выключаем
+    assert ctrl.mpd.ops[0] == ("consume", True)
     assert ctrl.mpd.ops[1][0] == "play_stream"
     assert ctrl.mpd.ops[1][1]  # url станции передан
     assert ctrl.source == SOURCE_RADIO
+    # Регрессия застоя: локальные треки в очереди, но consume всё ещё ON.
+    assert ctrl.mpd.consumed[-1] is True
 
 
 def test_next_in_radio_plays_station() -> None:
@@ -204,7 +233,81 @@ def test_next_in_radio_plays_station() -> None:
     assert any(
         isinstance(op, tuple) and op[0] == "play_stream" for op in ctrl.mpd.ops
     )
-    assert ctrl.mpd.consumed and ctrl.mpd.consumed[0] is False
+    assert ctrl.mpd.consumed and ctrl.mpd.consumed[0] is True
+    assert False not in ctrl.mpd.consumed
+
+
+def test_begin_playlist_sets_source_and_enables_consume() -> None:
+    """begin_playlist переводит источник в плейлист и включает consume."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.begin_playlist()
+    assert ctrl.source == SOURCE_PLAYLIST
+    assert ctrl.mpd.consumed == [True]
+
+
+def test_play_playlist_enables_consume() -> None:
+    """play_playlist() без имени (первый локальный) включает consume."""
+    ctrl = _controller()
+    ctrl.mpd._queue = ["a.ogg", "b.ogg"]
+    ctrl.play_playlist()
+    assert ctrl.source == SOURCE_PLAYLIST
+    assert ctrl.mpd.consumed == [True]
+    assert "purge_streams" in ctrl.mpd.ops
+
+
+def test_play_playlist_named_enables_consume(monkeypatch) -> None:
+    """play_playlist(name) тоже включает consume (до перевода трека)."""
+    ctrl = _controller()
+    monkeypatch.setattr(ctrl, "_play_named_local", lambda name: None)
+    ctrl.play_playlist("a.ogg")
+    assert ctrl.source == SOURCE_PLAYLIST
+    assert ctrl.mpd.consumed == [True]
+    assert "purge_streams" in ctrl.mpd.ops
+
+
+def test_apply_consume_swallows_errors() -> None:
+    """Сбой MPD при включении consume не летит наружу."""
+    ctrl = _controller()
+
+    def boom(enabled):
+        raise RuntimeError("MPD недоступен")
+
+    ctrl.mpd.consume = boom
+    ctrl._apply_consume()  # не должно бросить
+
+
+# --- status(): note_current работает для ЛЮБОГО источника -----------------
+
+def test_status_notes_local_current_on_radio(monkeypatch) -> None:
+    """Пока играет радио, оставшийся локальный текущий трек помечается проигранным."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.mpd._current = "local.ogg"
+    marked = []
+    monkeypatch.setattr(
+        control_mod.library, "mark_played", lambda path, name: marked.append(name)
+    )
+    ctrl.status()
+    assert marked == ["local.ogg"]
+
+
+def test_status_stream_does_not_mark_or_clobber(monkeypatch) -> None:
+    """Поток в статусе НЕ пишется в историю и не сбивает ``_last_marked``."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.mpd._current = "https://rusradio.hostingradio.ru/rusradio96.aacp"
+    ctrl._last_marked = "keep.ogg"
+    marked = []
+    flushed = []
+    monkeypatch.setattr(
+        control_mod.library, "mark_played", lambda path, name: marked.append(name)
+    )
+    monkeypatch.setattr(ctrl, "flush_pending_deletes", lambda: flushed.append(True))
+    ctrl.status()
+    assert marked == []
+    assert ctrl._last_marked == "keep.ogg"
+    assert flushed == [True]  # отложенные удаления всё равно пробуем
 
 
 # --- порядок объявления: синтез ДО паузы/дукинга -------------------------
@@ -246,4 +349,74 @@ def test_speak_synthesis_failure_leaves_music_untouched() -> None:
     assert ctrl.mpd.paused == 0
     assert ctrl.mpd.played == 0
     assert ctrl.tts.spoken == []  # воспроизведения не было
+
+
+# --- флаг объявления для LED radio-gpio ----------------------------------
+
+def test_is_announcing_false_by_default() -> None:
+    """В покое объявление не активно."""
+    ctrl = _controller()
+    assert ctrl.is_announcing() is False
+
+
+def test_is_announcing_true_during_speak_and_resets() -> None:
+    """Пока играет объявление — ``is_announcing`` True, после — снова False."""
+    ctrl = _controller()
+    seen = []
+
+    def fake_play_file(path, duck=False, volume=None):
+        seen.append(ctrl.is_announcing())
+
+    ctrl.tts.play_file = fake_play_file
+    ctrl.speak("Погода")
+
+    assert seen == [True]
+    assert ctrl.is_announcing() is False
+
+
+def test_is_announcing_true_during_synthesis() -> None:
+    """Флаг поднимается уже на синтезе (LED загорается, пока gTTS работает)."""
+    ctrl = _controller()
+    seen = {"during": None}
+
+    def fake_synthesize(text):
+        seen["during"] = ctrl.is_announcing()
+        return FakeTTS.sample
+
+    ctrl.tts.synthesize = fake_synthesize
+    ctrl.speak("Погода")
+
+    assert seen["during"] is True
+
+
+def test_is_announcing_resets_after_synthesis_failure() -> None:
+    """Сбой синтеза не оставляет флаг объявления поднятым."""
+    ctrl = _controller()
+    ctrl.tts.fail_synthesize = True
+    ctrl.speak("Погода")
+    assert ctrl.is_announcing() is False
+
+
+def test_is_announcing_true_during_play_sample(tmp_path) -> None:
+    """Образец расписания тоже помечается как объявление."""
+    ctrl = _controller()
+    sample = tmp_path / "ding.mp3"
+    sample.write_bytes(b"x")
+    seen = []
+
+    def fake_play_file(path, duck=False, volume=None):
+        seen.append(ctrl.is_announcing())
+
+    ctrl.tts.play_file = fake_play_file
+    ctrl.play_sample(sample)
+
+    assert seen == [True]
+    assert ctrl.is_announcing() is False
+
+
+def test_play_sample_missing_file_is_not_announcing(tmp_path) -> None:
+    """Отсутствующий образец — не объявление, флаг не поднимается."""
+    ctrl = _controller()
+    ctrl.play_sample(tmp_path / "нет-такого.mp3")
+    assert ctrl.is_announcing() is False
 

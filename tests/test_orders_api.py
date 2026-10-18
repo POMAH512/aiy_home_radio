@@ -7,6 +7,7 @@ from pathlib import Path
 
 from radio import webapp as webapp_mod
 from radio.config import Config, PathsConfig
+from radio.control import SOURCE_PLAYLIST
 
 
 class FakeMPD:
@@ -15,6 +16,7 @@ class FakeMPD:
     def __init__(self, queue=None, playing=""):
         self._queue = list(queue or [])
         self._playing = playing
+        self.consumed = []
 
     def locked(self, timeout=None):
         return contextlib.nullcontext()
@@ -49,7 +51,7 @@ class FakeMPD:
         pass
 
     def consume(self, enabled):
-        pass
+        self.consumed.append(bool(enabled))
 
     def purge_streams(self):
         return 0
@@ -64,9 +66,6 @@ class FakeMPD:
         pass
 
     def next(self):
-        pass
-
-    def previous(self):
         pass
 
     def set_volume(self, value):
@@ -197,6 +196,24 @@ def test_play_orders_by_id_moves_to_top(tmp_path) -> None:
     assert controller.mpd._queue == ["C.ogg", "A.ogg", "B.ogg"]  # перемещён наверх
     assert controller.mpd._playing == "C.ogg"  # играет именно он
     assert len(controller.mpd._queue) == 3  # НИЧЕГО не удалено
+
+
+def test_play_orders_enables_consume(tmp_path) -> None:
+    """POST /api/play {source:"orders"} включает consume (иначе волна встаёт).
+
+    Переход в плейлист обязан (вновь) включить MPD consume: проигранные локальные
+    треки уходят из живой очереди, топ-ап видит свободное место и двигает волну.
+    """
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg", "B.ogg"], playing="A.ogg")
+
+    resp = app.test_client().post(
+        "/api/play", json={"source": "orders", "id": "B.ogg"}
+    )
+
+    assert resp.status_code == 200
+    assert controller.mpd.consumed == [True]
+    assert controller.source == SOURCE_PLAYLIST
 
 
 def test_play_orders_by_id_beats_index(tmp_path) -> None:
