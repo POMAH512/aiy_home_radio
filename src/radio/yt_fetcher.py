@@ -387,6 +387,25 @@ class YtFetcher:
         media.sort(key=lambda entry: entry.st_mtime or 0)
         return [entry.filename for entry in media]
 
+    def channel_newest_mtime(self) -> Optional[float]:
+        """mtime самого свежего файла канала (любого типа) или ``None``.
+
+        Признак «жизни» сервера: работающий youtubot пишет в канал файлы
+        (превью ``.jpg``, затем ``.ogg``), поэтому время самого свежего файла
+        растёт; у зависшего сервера оно замирает.
+        """
+
+        def op(sftp):
+            entries = sftp.listdir_attr(self.config.channel_dir)
+            times = [float(getattr(e, "st_mtime", 0) or 0) for e in entries]
+            return max(times) if times else None
+
+        try:
+            return self._sftp_call(op, "проверка свежести канала")
+        except netutil.RetryError as exc:
+            log.warning("Не удалось проверить свежесть канала: %s", exc)
+            return None
+
     # --- скачивание / удаление ------------------------------------------
 
     def download(self, filename: str, local_dir: Path) -> Optional[Path]:

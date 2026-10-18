@@ -338,13 +338,22 @@ def sync_tick(
 
 
 def wave_payload(config, wave: WaveState) -> List[Dict[str, str]]:
-    """Хвост волны для UI: ``[{title, source}]``, где source — ``disk``/``server``."""
+    """Хвост волны для UI: только пункты, для которых реально есть файл.
+
+    Пункт попадает в список, только если его файл существует локально или в
+    серверном листинге последнего такта (``wave.available()``). Пункты-обещания
+    без файла не показываем.
+    """
     _sig, titles, cursor, _stall = wave.read()
     local_names = local_audio_names(config.paths.music_dir)
+    server_audio = wave.available()
     out: List[Dict[str, str]] = []
     for title in titles[cursor:]:
-        source = "disk" if _library_match(title, local_names) else "server"
-        out.append({"title": title, "source": source})
+        resolved = resolve_title(title, server_audio, local_names)
+        if resolved is None:
+            continue
+        kind, _name = resolved
+        out.append({"title": title, "source": kind})
     return out
 
 
@@ -528,6 +537,9 @@ def top_up_tick(
 
     server_media = fetcher.list_remote_media() or []
     server_audio = [n for n in server_media if Path(n).suffix.lower() in AUDIO_EXTS]
+    # Хвост UI показывает только то, для чего файл реально есть (локально или
+    # на сервере) — сохраняем серверный листинг последнего такта.
+    wave.set_available(server_audio)
 
     text = fetcher.read_playlist_raw() or ""
     sig, titles = manifest_from_text(text, int(config.youtubot.wave_size))
@@ -539,6 +551,16 @@ def top_up_tick(
     target = max(0, int(target_raw))
     stall_limit = max(
         1.0, float(getattr(getattr(config, "autoplay", None), "wave_stall_seconds", 120.0))
+    )
+    stale_limit = max(
+        stall_limit,
+        float(
+            getattr(
+                getattr(config, "autoplay", None),
+                "request_stale_seconds",
+                1800.0,
+            )
+        ),
     )
 
     local_names = local_audio_names(music_dir)
@@ -585,7 +607,20 @@ def top_up_tick(
                 stall_since = None
                 continue
             if _wave_incoming(wave, fetcher, config):
-                break  # волна ещё едет — подождём следующий такт
+                # Волна «едет» (pending или висит request.txt) — ждём, но не
+                # бесконечно: сервер, молчащий дольше stale_limit (например
+                # «ничего не скачал; keeping request for retry»), считаем
+                # протухшим и обрабатываем пункт как «нет нигде» ниже.
+                if stall_since is None:
+                    wave.set_stall(now)
+                    break
+                if now - stall_since < stale_limit:
+                    break
+                log.warning(
+                    "Волна молчит > %.0f c — считаю request протухшим", stale_limit
+                )
+                # fall through (без continue): ниже сработает ветка stall/пропуска,
+                # где stall_since уже стар и окно истекло немедленно.
             if not server_audio:
                 # Файлов сервера нет: ждём окно, затем пропускаем весь остаток.
                 if stall_since is None:

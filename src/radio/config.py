@@ -222,6 +222,9 @@ class AutoplayConfig:
     pending_seconds: float = 300.0
     #: Сколько ждать недоступный пункт волны, сек, затем пропустить.
     wave_stall_seconds: float = 120.0
+    #: Сколько терпеть «молчащий» сервер (request.txt висит, файлы в канале
+    #: не обновляются), сек, прежде чем счесть запрос протухшим и продолжить.
+    request_stale_seconds: float = 1800.0
     #: Если локальная очередь пуста — играть станцию, чтобы не было тишины.
     fallback_enabled: bool = True
     #: id станции из ``stations.py`` для фолбэка.
@@ -412,6 +415,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         ),
         pending_seconds=float(autoplay_data.get("pending_seconds", 300.0)),
         wave_stall_seconds=float(autoplay_data.get("wave_stall_seconds", 120.0)),
+        request_stale_seconds=float(autoplay_data.get("request_stale_seconds", 1800.0)),
         fallback_enabled=_as_bool(autoplay_data.get("fallback_enabled"), True),
         fallback_station=str(autoplay_data.get("fallback_station", "europa-plus")),
     )
@@ -604,6 +608,10 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.autoplay.pending_seconds = float(get("RADIO_AUTOPLAY_PENDING_SECONDS"))
     if get("RADIO_AUTOPLAY_WAVE_STALL_SECONDS"):
         cfg.autoplay.wave_stall_seconds = float(get("RADIO_AUTOPLAY_WAVE_STALL_SECONDS"))
+    if get("RADIO_AUTOPLAY_REQUEST_STALE_SECONDS"):
+        cfg.autoplay.request_stale_seconds = float(
+            get("RADIO_AUTOPLAY_REQUEST_STALE_SECONDS")
+        )
     if get("RADIO_AUTOPLAY_FALLBACK_ENABLED"):
         cfg.autoplay.fallback_enabled = _as_bool(
             get("RADIO_AUTOPLAY_FALLBACK_ENABLED"), cfg.autoplay.fallback_enabled

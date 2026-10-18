@@ -65,6 +65,16 @@ def wave_stall(data: dict, ts: Optional[float]) -> None:
         data["stall_since"] = float(ts)
 
 
+def available_set(data: dict, names: List[str]) -> None:
+    """Запомнить имена серверных аудиофайлов, виденных в последнем такте."""
+    data["available"] = [str(n) for n in names if str(n).strip()]
+
+
+def available_get(data: dict) -> List[str]:
+    """Имена серверных аудиофайлов из последнего такта (может быть пусто)."""
+    return [str(n) for n in (data.get("available") or []) if str(n).strip()]
+
+
 def pending_set(data: dict, pending: bool, ttl: Optional[float] = None) -> None:
     """Выставить/снять флаг «грузится волна» (``ttl`` — авто-снятие, сек)."""
     data["pending"] = bool(pending)
