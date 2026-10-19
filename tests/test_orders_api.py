@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from pathlib import Path
 
+from radio import order as order_module
 from radio import webapp as webapp_mod
 from radio.config import Config, PathsConfig
 from radio.control import SOURCE_PLAYLIST
@@ -73,6 +74,34 @@ class FakeMPD:
 
     def volume(self):
         return 40
+
+
+class StubFetcher:
+    """Заглушка YtFetcher: без SFTP, запоминает заказ/known и «request.txt»."""
+
+    def __init__(self, remote_pending: bool = False) -> None:
+        self.remote_pending = remote_pending
+        self.requests = []
+        self.written_known = []
+        self.closed = 0
+
+    def request_pending(self) -> bool:
+        return self.remote_pending
+
+    def request(self, query, known_titles=None) -> None:
+        self.requests.append((query, list(known_titles or [])))
+
+    def write_known(self, names) -> None:
+        self.written_known.append(list(names))
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def _patch_fetcher(monkeypatch, remote_pending: bool = False) -> StubFetcher:
+    stub = StubFetcher(remote_pending=remote_pending)
+    monkeypatch.setattr(webapp_mod, "YtFetcher", lambda *a, **k: stub)
+    return stub
 
 
 def _app(tmp_path):
@@ -257,6 +286,34 @@ def test_play_orders_unknown_id_not_found_and_untouched(tmp_path) -> None:
     assert controller.mpd._queue == ["A.ogg", "B.ogg"]  # ничего не тронуто
 
 
+def test_play_orders_current_track_is_full_noop(tmp_path, monkeypatch) -> None:
+    """Тап по УЖЕ играющему треку: ни MPD-команд, ни consume, ни удалений."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg", "B.ogg"], playing="A.ogg")
+    calls = []
+    for name in ("move", "play_pos", "purge_streams"):
+        monkeypatch.setattr(
+            controller.mpd,
+            name,
+            lambda *args, _name=name, **kwargs: calls.append((_name, args)),
+        )
+    monkeypatch.setattr(
+        controller,
+        "purge_streams",
+        lambda *args, **kwargs: calls.append(("controller.purge_streams", args)),
+    )
+
+    resp = app.test_client().post(
+        "/api/play", json={"source": "orders", "id": "A.ogg"}
+    )
+
+    assert resp.status_code == 200 and resp.get_json()["ok"] is True
+    assert calls == []  # ни move, ни play_pos, ни purge_streams
+    assert controller.mpd.consumed == []  # begin_playlist/consume не вызывались
+    assert controller.mpd._queue == ["A.ogg", "B.ogg"]  # ничего не удалено
+    assert controller.mpd._playing == "A.ogg"
+
+
 def test_api_orders_hides_wave_rows_without_real_file(tmp_path) -> None:
     """``wave:``-строки есть только для пунктов, чей файл реально существует."""
     app, controller = _app(tmp_path)
@@ -272,3 +329,162 @@ def test_api_orders_hides_wave_rows_without_real_file(tmp_path) -> None:
     after = client.get("/api/orders").get_json()
     rows = [i for i in after["items"] if str(i["id"]).startswith("wave:")]
     assert [row["title"] for row in rows] == ["Promise"]
+
+
+# --- заказ из формы: гейт «волна грузится» --------------------------------
+
+def _order_side_effects(monkeypatch, controller):
+    effects = []
+    monkeypatch.setattr(
+        controller, "clear_pending", lambda *a, **k: effects.append("clear_pending")
+    )
+    monkeypatch.setattr(
+        controller,
+        "add_local",
+        lambda *a, **k: effects.append("add_local") or True,
+    )
+    return effects
+
+
+def test_order_deferred_while_wave_pending(tmp_path, monkeypatch) -> None:
+    """wave.is_pending() → 202 deferred, без clear_pending/add_local/request."""
+    app, controller = _app(tmp_path)
+    app.extensions["playlist_wave"].set_pending(True, ttl=600)
+    stub = _patch_fetcher(monkeypatch)
+    effects = _order_side_effects(monkeypatch, controller)
+
+    resp = app.test_client().post("/api/order", json={"query": "Order Me"})
+
+    assert resp.status_code == 202
+    body = resp.get_json()
+    assert body["ok"] is True and body["deferred"] is True
+    assert body["queued"] == []
+    assert body["pending"] == 1
+    assert effects == []  # clear_pending/add_local НЕ вызваны
+    assert stub.requests == []
+    assert stub.written_known == []
+    assert stub.closed == 1
+    cfg = app.extensions["radio_config"]
+    stored = order_module.load_pending_orders(cfg.paths.data_dir)
+    assert [item["query"] for item in stored] == ["Order Me"]
+
+
+def test_order_deferred_when_request_txt_pending(tmp_path, monkeypatch) -> None:
+    """Непустой request.txt на сервере → 202 deferred, без побочных эффектов."""
+    app, controller = _app(tmp_path)
+    stub = _patch_fetcher(monkeypatch, remote_pending=True)
+    effects = _order_side_effects(monkeypatch, controller)
+
+    resp = app.test_client().post("/api/order", json={"query": "Order Me"})
+
+    assert resp.status_code == 202
+    body = resp.get_json()
+    assert body["ok"] is True and body["deferred"] is True
+    assert body["queued"] == []
+    assert effects == []
+    assert stub.requests == []
+    assert stub.written_known == []
+    assert stub.closed == 1
+    cfg = app.extensions["radio_config"]
+    assert len(order_module.load_pending_orders(cfg.paths.data_dir)) == 1
+
+
+def test_order_allowed_when_wave_not_loading(tmp_path, monkeypatch) -> None:
+    """Волна не грузится: обычный заказ работает, локальное совпадение в очередь."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg"], playing="A.ogg")
+    cfg = app.extensions["radio_config"]
+    (cfg.paths.music_dir / "Order Me.ogg").write_bytes(b"audio")
+    stub = _patch_fetcher(monkeypatch)
+
+    resp = app.test_client().post("/api/order", json={"query": "Order Me"})
+
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert body["queued"] == ["Order Me.ogg"]
+    assert controller.mpd._queue == ["A.ogg", "Order Me.ogg"]  # добавлено в конец
+    assert [query for query, _known in stub.requests] == ["Order Me"]
+    assert app.extensions["playlist_wave"].is_pending() is True  # submit_order поднял флаг
+    assert stub.closed == 1
+
+
+# --- отложенные заказы: отправка, когда канал освободился ------------------
+
+def test_deferred_order_flushed_when_channel_free(tmp_path, monkeypatch) -> None:
+    """Отложенный заказ уходит при свободном канале, локальное совпадение в очередь."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg"], playing="A.ogg")
+    cfg = app.extensions["radio_config"]
+    (cfg.paths.music_dir / "Order Me.ogg").write_bytes(b"audio")
+    wave = app.extensions["playlist_wave"]
+
+    # Канал занят — заказ принят и отложен.
+    wave.set_pending(True, ttl=600)
+    resp = app.test_client().post("/api/order", json={"query": "Order Me"})
+    assert resp.status_code == 202
+    assert order_module.load_pending_orders(cfg.paths.data_dir)
+
+    # Канал свободен — воркер отправляет отложенное.
+    wave.set_pending(False)
+    stub = _patch_fetcher(monkeypatch)
+    result = order_module.flush_pending_orders(cfg, controller, wave, stub)
+
+    assert result == "Order Me"
+    assert [query for query, _known in stub.requests] == ["Order Me"]
+    assert "Order Me.ogg" in controller.mpd._queue  # локальное совпадение в буфере
+    assert wave.is_pending() is True  # submit_order поднял флаг «грузится волна»
+    assert order_module.load_pending_orders(cfg.paths.data_dir) == []
+
+
+def test_deferred_order_not_flushed_while_busy(tmp_path, monkeypatch) -> None:
+    """Канал занят → flush возвращает None, хранилище не трогает."""
+    app, controller = _app(tmp_path)
+    cfg = app.extensions["radio_config"]
+    wave = app.extensions["playlist_wave"]
+    order_module.enqueue_pending_order(cfg, "Busy Order")
+
+    wave.set_pending(True, ttl=600)  # канал занят
+    stub = _patch_fetcher(monkeypatch)
+
+    assert order_module.flush_pending_orders(cfg, controller, wave, stub) is None
+    assert stub.requests == []
+    queries = [i["query"] for i in order_module.load_pending_orders(cfg.paths.data_dir)]
+    assert queries == ["Busy Order"]  # заказ не потерян
+
+
+def test_deferred_order_dedup_and_ttl(tmp_path) -> None:
+    """Дубль не добавляется, протухшая запись вычищается, cap соблюдается."""
+    app, _controller = _app(tmp_path)
+    cfg = app.extensions["radio_config"]
+    data_dir = cfg.paths.data_dir
+
+    assert order_module.enqueue_pending_order(cfg, "Same Song", now=1000.0) == 1
+    assert order_module.enqueue_pending_order(cfg, "same song", now=1001.0) == 1  # дедуп
+
+    # Запись старше TTL вычищается при следующем добавлении.
+    order_module.save_pending_orders(data_dir, [{"query": "Old", "ts": 0.0}])
+    expired_now = order_module.PENDING_ORDER_TTL + 10.0
+    assert order_module.enqueue_pending_order(cfg, "Fresh", now=expired_now) == 1
+    assert [i["query"] for i in order_module.load_pending_orders(data_dir)] == ["Fresh"]
+
+    # Cap: хранится не больше PENDING_ORDERS_LIMIT (старые вон).
+    for i in range(order_module.PENDING_ORDERS_LIMIT + 3):
+        order_module.enqueue_pending_order(cfg, f"Q{i}", now=2000.0 + i)
+    items = order_module.load_pending_orders(data_dir)
+    assert len(items) == order_module.PENDING_ORDERS_LIMIT
+    assert items[-1]["query"] == f"Q{order_module.PENDING_ORDERS_LIMIT + 2}"
+
+
+def test_api_orders_reports_deferred_count(tmp_path) -> None:
+    """``GET /api/orders`` отдаёт аддитивное ``deferred`` = длина очереди заказов."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg"], playing="A.ogg")
+    cfg = app.extensions["radio_config"]
+    order_module.enqueue_pending_order(cfg, "Later")
+
+    payload = app.test_client().get("/api/orders").get_json()
+
+    assert payload["deferred"] == 1
+    assert "items" in payload  # структуру items не трогали
+

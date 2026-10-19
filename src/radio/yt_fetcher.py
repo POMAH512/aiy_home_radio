@@ -23,6 +23,7 @@ paramiko импортируется лениво — модуль импорти
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import posixpath
@@ -220,8 +221,15 @@ class YtFetcher:
     # --- запись контракта ------------------------------------------------
 
     def write_known(self, titles: List[str]) -> None:
-        """Загружает ``known.txt`` (локальная библиотека) на сервер."""
-        self._upload_text(self.config.known_filename, "\n".join(titles) + "\n")
+        """Загружает ``known.txt`` (снимок диска) на сервер.
+
+        Пустой список пишет ПУСТОЙ файл (``""``), а не один перевод строки: так
+        удаление всех локальных файлов доходит до сервера как «ничего не знаем».
+        """
+        text = "\n".join(str(t) for t in titles)
+        if text:
+            text += "\n"
+        self._upload_text(self.config.known_filename, text)
 
     def write_request(self, query: str) -> None:
         """Загружает ``request.txt`` с поисковым запросом.
@@ -359,12 +367,22 @@ class YtFetcher:
         remote = self._remote_path(self.config.request_filename)
 
         def op(sftp):
-            stat = sftp.stat(remote)
+            # Отсутствие request.txt — ШТАТНОЕ состояние (сервер удаляет файл,
+            # съев заказ). Не ретраим и не шумим WARNING; настоящие сетевые
+            # сбои (не ENOENT) пробрасываем — их обработает обёртка повторов.
+            try:
+                stat = sftp.stat(remote)
+            except OSError as exc:
+                if isinstance(exc, FileNotFoundError) or getattr(
+                    exc, "errno", None
+                ) == errno.ENOENT:
+                    return 0
+                raise
             return int(getattr(stat, "st_size", 0) or 0)
 
         try:
             size = self._sftp_call(op, "проверка request.txt")
-        except Exception:  # noqa: BLE001 - нет файла/сеть: запроса считаем нет
+        except Exception:  # noqa: BLE001 - сеть: запроса считаем нет
             return False
         return bool(size and size > 0)
 

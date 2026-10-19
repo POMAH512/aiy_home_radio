@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import logging
 from pathlib import Path
 
 import pytest
@@ -183,4 +185,50 @@ def test_legacy_removers_absent() -> None:
     """``sync()``/``delete_request()`` удалены: ``request.txt`` удаляет воркер."""
     assert not hasattr(YtFetcher, "sync")
     assert not hasattr(YtFetcher, "delete_request")
+
+
+# --- request.txt: отсутствие файла — не ошибка --------------------------
+
+def _fetcher_retries(attempts: int = 3) -> YtFetcher:
+    """Fetcher с несколькими попытками — проверяем, ретраится ли вызов."""
+    return YtFetcher(
+        YoutubotConfig(channel_dir="downloads/pi"),
+        NetConfig(attempts=attempts, backoff=0.0, timeout=5.0),
+    )
+
+
+def test_request_pending_missing_file_no_retry_no_warning(monkeypatch, caplog) -> None:
+    """Нет ``request.txt`` → одна попытка, ``False``, без WARNING (не ретраим)."""
+    fetcher = _fetcher_retries(attempts=3)
+    calls = []
+
+    class Missing:
+        def stat(self, remote):
+            calls.append(remote)
+            raise FileNotFoundError(errno.ENOENT, "No such file", remote)
+
+    monkeypatch.setattr(fetcher, "connect", lambda: Missing())
+
+    with caplog.at_level(logging.WARNING):
+        assert fetcher.request_pending() is False
+
+    assert calls == [fetcher._remote_path("request.txt")]  # ровно одна попытка
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_request_pending_network_error_still_retries(monkeypatch) -> None:
+    """Настоящий сетевой сбой по-прежнему ретраится (не ENOENT)."""
+    fetcher = _fetcher_retries(attempts=3)
+    calls = []
+
+    class Broken:
+        def stat(self, remote):
+            calls.append(remote)
+            raise OSError(errno.ECONNRESET, "Connection reset")
+
+    monkeypatch.setattr(fetcher, "connect", lambda: Broken())
+
+    assert fetcher.request_pending() is False
+    assert len(calls) == 3  # все попытки израсходованы
+
 

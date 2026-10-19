@@ -10,7 +10,13 @@ from types import SimpleNamespace
 from radio import library
 from radio.config import Config
 from radio.control import RadioController
-from radio.order import _wave_incoming, local_audio_names, top_up_tick
+from radio.order import (
+    _later_file_exists,
+    _wave_incoming,
+    local_audio_names,
+    top_up_tick,
+    wave_payload,
+)
 from radio.wave import WaveState
 
 
@@ -362,22 +368,22 @@ def test_topup_late_server_file_still_picked_up_with_floor(tmp_path) -> None:
 
 
 def test_topup_skips_known_item_and_drains_wave(tmp_path) -> None:
-    """Известный (но отсутствующий) пункт пропускается — волна доходит до конца."""
+    """known.json больше не влияет: пункт без файла держится полом, не пропускается."""
     cfg = make_config(tmp_path, list_target=3)
     library.add_known(library.known_path(cfg.paths.data_dir), "этажи")
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(
-        manifest="Этажи\nНовый трек",
-        server_files=["Новый трек.ogg"],
-        request_present=False,
+        manifest="Этажи", server_files=[], request_present=False
     )
     queue = FakeQueue()
 
     result = top_up_tick(cfg, wave, fetcher, queue)
 
-    assert result["added"] == ["Новый трек.ogg"]
-    assert wave.read()[2] == 2  # известный пункт пропущен, курсор в конце
-    assert queue.files == ["Новый трек.ogg"]
+    # Раньше персистентный known.json мгновенно пропускал такой пункт — теперь
+    # «диск = хранилище»: его нет ни на диске, ни на сервере → удерживаем полом.
+    assert result["added"] == []
+    assert wave.read()[2] == 0
+    assert wave.remaining() == ["Этажи"]
 
 
 def test_wave_incoming_ignores_empty_request(tmp_path) -> None:
@@ -451,7 +457,7 @@ def test_topup_drains_when_queue_full(tmp_path) -> None:
 
 
 def test_topup_remembers_known_after_download(tmp_path) -> None:
-    """Скачанные названия попадают в персистентный ``known.json`` и переживают удаление."""
+    """``known.txt`` = снимок ДИСКА: после удаления файла имя из push исчезает."""
     cfg = make_config(tmp_path, list_target=1)
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(manifest="Solo", server_files=["Solo.ogg"], request_present=False)
@@ -459,13 +465,155 @@ def test_topup_remembers_known_after_download(tmp_path) -> None:
 
     top_up_tick(cfg, wave, fetcher, queue)
 
-    known = library.load_known(library.known_path(cfg.paths.data_dir))
-    assert known == ["solo"]
-    # Файл удаляем (проигран) — «известное» имя остаётся.
-    (Path(cfg.paths.music_dir) / "Solo.ogg").unlink()
-    assert library.load_known(library.known_path(cfg.paths.data_dir)) == ["solo"]
-    # И именно это персистентное имя выкладывается на сервер.
+    # Выложен именно нормализованный снимок диска (файл скачан локально).
     assert fetcher.known and fetcher.known[-1] == ["solo"]
+    # Персистентный known.json из order.py больше НЕ ведётся.
+    assert library.load_known(library.known_path(cfg.paths.data_dir)) == []
+
+    # Файл удаляем (проигран) и делаем такт — имя уходит из следующего снимка.
+    (Path(cfg.paths.music_dir) / "Solo.ogg").unlink()
+    top_up_tick(cfg, wave, fetcher, queue)
+    assert fetcher.known[-1] == []
+
+
+def test_topup_pushes_empty_known_when_disk_empty(tmp_path) -> None:
+    """Пустой диск выкладывает ПУСТОЙ known.txt (удаления доходят до сервера)."""
+    cfg = make_config(tmp_path, list_target=1)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(manifest="Missing", server_files=[], request_present=False)
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+
+    assert fetcher.known == [[]]
+
+
+def test_topup_pushes_known_only_on_change(tmp_path) -> None:
+    """known.txt выкладывается только когда снимок диска изменился."""
+    cfg = make_config(tmp_path, list_target=1)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Alpha.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(manifest="Alpha", server_files=[], request_present=False)
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+    assert fetcher.known == [["alpha"]]
+
+    top_up_tick(cfg, wave, fetcher, queue)  # снимок не изменился — не пишем
+    assert fetcher.known == [["alpha"]]
+
+    (music / "Beta.ogg").write_bytes(b"x")  # диск изменился — выкладываем заново
+    top_up_tick(cfg, wave, fetcher, queue)
+    assert fetcher.known == [["alpha"], ["alpha", "beta"]]
+
+
+# --- диск-первый порядок новой волны (матч known в начале хвоста) ---------
+
+def test_topup_new_wave_puts_disk_titles_first(tmp_path) -> None:
+    """Новая волна: пункт с диска встаёт в начало хвоста и берётся первым."""
+    cfg = make_config(tmp_path, list_target=3)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "On Disk.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Server Only\nOn Disk",
+        server_files=["Server Only.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    # Порядок titles переставлен: диск-совпадение — впереди.
+    assert wave.read()[1] == ["On Disk", "Server Only"]
+    # И забрано первым (диск), серверный — следом.
+    assert result["added"] == ["On Disk.ogg", "Server Only.ogg"]
+    assert queue.files == ["On Disk.ogg", "Server Only.ogg"]
+
+
+def test_topup_no_local_match_keeps_manifest_order(tmp_path) -> None:
+    """Без локальных совпадений порядок манифеста не меняется."""
+    cfg = make_config(tmp_path, list_target=3)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="A\nB\nC",
+        server_files=["A.ogg", "B.ogg", "C.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert wave.read()[1] == ["A", "B", "C"]
+    assert result["added"] == ["A.ogg", "B.ogg", "C.ogg"]
+
+
+def test_topup_same_sig_keeps_order_and_cursor(tmp_path) -> None:
+    """Неизменный ``sig``: порядок titles и курсор не «прыгают»."""
+    cfg = make_config(tmp_path, list_target=3, stall=120.0)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "On Disk.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Server Only\nOn Disk", server_files=[], request_present=False
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+    _sig, titles1, cursor1, _stall = wave.read()
+    assert titles1 == ["On Disk", "Server Only"]
+    assert cursor1 == 1  # «On Disk» забран первым
+
+    top_up_tick(cfg, wave, fetcher, queue)  # тот же sig
+    _sig, titles2, cursor2, _stall = wave.read()
+    assert titles2 == titles1
+    assert cursor2 == cursor1  # курсор не сбросился и не «прыгнул»
+
+
+def test_later_file_exists_counts_local_names() -> None:
+    """``_later_file_exists`` учитывает совпадения в локальной библиотеке."""
+    titles = ["Promise", "On Disk", "Also Disk"]
+
+    assert _later_file_exists(titles, 0, [], []) is False
+    assert _later_file_exists(titles, 0, [], ["On Disk.ogg"]) is True
+    assert _later_file_exists(titles, 0, ["Also Disk.ogg"], []) is True
+    # пункт ПОСЛЕ курсора: сам курсор не считается
+    assert _later_file_exists(["On Disk"], 0, [], ["On Disk.ogg"]) is False
+
+
+def test_topup_full_queue_keeps_cursor_and_adds_nothing(tmp_path) -> None:
+    """Очередь полна (need<=0): в очередь ничего не добавляем, курсор не двигаем."""
+    cfg = make_config(tmp_path, list_target=1)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="A\nB", server_files=["A.ogg", "B.ogg"], request_present=False
+    )
+    queue = FakeQueue(files=["A.ogg"])  # очередь заполнена до list_target
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == []
+    assert wave.read()[2] == 0  # курсор волны не сдвинулся
+    assert queue.files == ["A.ogg"]
+
+
+def test_wave_payload_hides_track_already_queued(tmp_path) -> None:
+    """Хвост НЕ дублирует пункт, чей файл уже стоит в очереди MPD."""
+    cfg = make_config(tmp_path)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "On Disk.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    wave.set_wave("s", ["On Disk"])
+
+    # Без очереди пункт виден в хвосте (файл есть на диске).
+    assert wave_payload(cfg, wave) == [{"title": "On Disk", "source": "disk"}]
+    # Тот же файл уже в очереди — серая строка «с диска» не нужна.
+    assert wave_payload(cfg, wave, queue_names=["On Disk.ogg"]) == []
 
 
 # --- ручки очереди MPD (RadioController) ---------------------------------

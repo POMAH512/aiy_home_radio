@@ -46,6 +46,7 @@ class StubFetcher:
         self.request_present = request_present
         self.request_empty = request_empty
         self.requests = []
+        self.known = []
         self.closed = 0
 
     def list_remote_media(self):
@@ -58,6 +59,9 @@ class StubFetcher:
         # Пустой (0-байтный) request.txt считается уже «съеденным».
         return bool(self.request_present and not self.request_empty)
 
+    def write_known(self, titles):
+        self.known.append(list(titles))
+
     def write_request(self, seed):
         self.requests.append(seed)
 
@@ -66,17 +70,18 @@ class StubFetcher:
 
 
 class FakeWave:
-    def __init__(self, remaining=None, available=None, cursor=0):
+    def __init__(self, remaining=None, available=None, cursor=0, sig="sig"):
         self._titles = list(remaining or [])
         self._cursor = int(cursor)
         self._available = list(available or [])
+        self._sig = sig
         self.pending = []
 
     def remaining(self):
         return list(self._titles[self._cursor:])
 
     def read(self):
-        return ("sig", list(self._titles), self._cursor, None)
+        return (self._sig, list(self._titles), self._cursor, None)
 
     def available(self):
         return list(self._available)
@@ -94,7 +99,6 @@ def make_cfg(tmp_path, **overrides):
         list_target=3,
         poll_interval=30.0,
         server_refill_at=1,
-        request_margin=1,
         cooldown_seconds=180.0,
         seed_cooldown_seconds=1800.0,
         pending_seconds=300.0,
@@ -104,6 +108,7 @@ def make_cfg(tmp_path, **overrides):
         fallback_station="europa-plus",
     )
     ap.update(overrides)
+    ap.setdefault("request_margin", 0)  # заказ по факту исчерпания хвоста
     return SimpleNamespace(
         paths=SimpleNamespace(
             data_dir=Path(tmp_path) / "data",
@@ -133,9 +138,9 @@ def _playing(controller, title="Kino", artist="Viktor", file="a.ogg"):
 # --- новый запрос-сид -----------------------------------------------------
 
 def test_seed_when_server_empty_and_wave_exhausted(tmp_path) -> None:
-    """Сид уходит, когда на сервере 0 незабранных и волна исчерпана."""
+    """Сид уходит, когда на сервере 0 незабранных и хвост волны исчерпан."""
     cfg = make_cfg(tmp_path)
-    wave = FakeWave(remaining=["only"])
+    wave = FakeWave(remaining=[])  # курсор в конце манифеста
     ctrl = FakeController()
     _playing(ctrl)
     fetcher = StubFetcher(files=[], request_present=False)
@@ -149,7 +154,7 @@ def test_seed_when_server_empty_and_wave_exhausted(tmp_path) -> None:
 def test_no_seed_when_server_has_untaken(tmp_path) -> None:
     """Пока на сервере есть незабранные аудио — новую волну не заказываем."""
     cfg = make_cfg(tmp_path)
-    wave = FakeWave(remaining=["only"])
+    wave = FakeWave(remaining=[])  # хвост исчерпан, но сервер не пуст
     ctrl = FakeController()
     _playing(ctrl)
     fetcher = StubFetcher(files=["new.ogg"], request_present=False)
@@ -159,31 +164,32 @@ def test_no_seed_when_server_has_untaken(tmp_path) -> None:
     assert fetcher.requests == []
 
 
-def test_no_seed_while_playable_reserve_above_margin(tmp_path) -> None:
-    """Резерв (очередь + играбельный хвост) больше margin — новую волну не просим."""
-    cfg = make_cfg(tmp_path, request_margin=1)
+def test_no_order_while_tail_not_exhausted(tmp_path) -> None:
+    """Пока в хвосте есть пункты (2 играбельных), заказа НЕТ."""
+    cfg = make_cfg(tmp_path)
     ctrl = FakeController()
     _playing(ctrl)
-    ctrl.locals = []  # живая очередь пуста
+    ctrl.locals = []  # очередь MPD тут ни при чём
     wave = FakeWave(remaining=["A", "B"], available=["A.ogg", "B.ogg"])
     fetcher = StubFetcher(files=[], request_present=False)
     auto = _auto(cfg, wave, ctrl, fetcher)
 
-    auto._maybe_request()  # reserve = 0 + 2 = 2 > 1
+    auto._maybe_request()  # хвост = 2 пункта — не исчерпан
     assert fetcher.requests == []
 
-    wave._available = []  # файлы хвоста ушли → reserve = 0 <= margin
+    # Оба пункта забраны (курсор в конце) — хвост исчерпан, заказ уходит.
+    wave._titles = []
     auto._maybe_request()
     assert fetcher.requests == ["Viktor Kino"]
 
 
-def test_request_fires_while_last_track_queued(tmp_path) -> None:
-    """Реквест уходит, пока в живой очереди ещё есть трек (резерв == margin)."""
-    cfg = make_cfg(tmp_path, request_margin=1)
+def test_order_fires_when_tail_exhausted_despite_queue(tmp_path) -> None:
+    """Очередь MPD не влияет: хвост исчерпан → заказ, даже если очередь полна."""
+    cfg = make_cfg(tmp_path)
     ctrl = FakeController()
     _playing(ctrl)
-    ctrl.locals = ["Now Playing.ogg"]  # один трек уже занимает очередь
-    wave = FakeWave(remaining=[], available=[])
+    ctrl.locals = ["Now.ogg", "Next.ogg"]  # в очереди ещё играет материал
+    wave = FakeWave(remaining=[])  # хвост исчерпан
     fetcher = StubFetcher(files=[], request_present=False)
 
     _auto(cfg, wave, ctrl, fetcher)._maybe_request()
@@ -191,17 +197,98 @@ def test_request_fires_while_last_track_queued(tmp_path) -> None:
     assert fetcher.requests == ["Viktor Kino"]
 
 
-def test_request_margin_two_requests_earlier(tmp_path) -> None:
-    """margin=2 — заказываем ещё раньше: пока в резерве 2 играбельных трека."""
+def test_no_order_when_playable_tail_has_two(tmp_path) -> None:
+    """В хвосте 2 играбельных пункта (кулдауны истекли) → заказа НЕТ."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    _playing(ctrl)
+    ctrl.locals = []
+    wave = FakeWave(remaining=["Now", "Next"], available=["Now.ogg", "Next.ogg"])
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == []
+
+
+def test_no_order_while_unresolved_promise_remains(tmp_path) -> None:
+    """Нерезолвимый пункт-«обещание» в хвосте → заказа НЕТ (контраст с margin=1)."""
+    cfg = make_cfg(tmp_path, request_margin=1)  # старое правило заказало бы здесь
+    ctrl = FakeController()
+    _playing(ctrl)
+    ctrl.locals = []
+    wave = FakeWave(remaining=["Promise"], available=[])  # файла нигде нет
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == []
+
+
+def test_request_margin_does_not_trigger_early(tmp_path) -> None:
+    """``request_margin`` > 0 больше не заказывает раньше: решает исчерпание хвоста."""
     cfg = make_cfg(tmp_path, request_margin=2)
     ctrl = FakeController()
     _playing(ctrl)
     ctrl.locals = []
     wave = FakeWave(remaining=["A", "B"], available=["A.ogg", "B.ogg"])
     fetcher = StubFetcher(files=[], request_present=False)
+    auto = _auto(cfg, wave, ctrl, fetcher)
 
-    _auto(cfg, wave, ctrl, fetcher)._maybe_request()  # reserve = 2 <= margin
+    auto._maybe_request()  # reserve = 2 <= margin 2, но хвост НЕ исчерпан
+    assert fetcher.requests == []
 
+    wave._titles = []  # хвост исчерпан
+    auto._maybe_request()
+    assert fetcher.requests == ["Viktor Kino"]
+
+
+def test_request_margin_default_is_zero(tmp_path) -> None:
+    """Дефолт ``request_margin`` = 0 (заказ по факту исчерпания хвоста)."""
+    from radio.config import AutoplayConfig
+
+    assert AutoplayConfig().request_margin == 0
+    assert make_cfg(tmp_path).autoplay.request_margin == 0
+
+
+def test_request_pushes_disk_known(tmp_path) -> None:
+    """Перед запросом выкладывается снимок диска (режим A: known.txt = диск)."""
+    cfg = make_cfg(tmp_path)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Kino - Gruppa Krovi.ogg").write_bytes(b"x")
+    ctrl = FakeController()
+    _playing(ctrl)
+    ctrl.locals = []
+    wave = FakeWave(remaining=[])
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == ["Viktor Kino"]
+    assert fetcher.known == [["kino gruppa krovi"]]
+
+
+def test_request_forced_when_untaken_stale(tmp_path) -> None:
+    """Недоставляемый серверный файл висит > request_stale_seconds — заказываем всё равно."""
+    cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
+    ctrl = FakeController()
+    _playing(ctrl)
+    ctrl.locals = []
+    wave = FakeWave(remaining=[])
+    fetcher = StubFetcher(files=["stuck.ogg"], request_present=False)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()  # заметили застой, но (пока) ждём фетчер
+    assert fetcher.requests == []
+
+    clock["t"] += 1799
+    auto._maybe_request()
+    assert fetcher.requests == []
+
+    clock["t"] += 2  # суммарно > request_stale_seconds
+    auto._maybe_request()
     assert fetcher.requests == ["Viktor Kino"]
 
 
@@ -235,6 +322,157 @@ def test_seed_cooldown_honored(tmp_path) -> None:
     assert len(fetcher.requests) == 1
 
     clock["t"] += 2000  # > cooldown и > seed_cooldown
+    auto._maybe_request()
+    assert len(fetcher.requests) == 2
+
+
+# --- окно ожидания снимается по факту наполнения хвоста --------------------
+
+def test_pending_window_cleared_when_wave_fills_tail(tmp_path) -> None:
+    """Волна наполнила хвост → окно ожидания снимается, следующий заказ не ждёт."""
+    cfg = make_cfg(
+        tmp_path,
+        pending_seconds=300.0,
+        cooldown_seconds=180.0,
+        seed_cooldown_seconds=0.0,
+    )
+    ctrl = FakeController()
+    _playing(ctrl)
+    wave = FakeWave(remaining=[], available=[])  # хвост пуст
+    fetcher = StubFetcher(files=[], request_present=False)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()  # первый заказ: хвост пуст
+    assert len(fetcher.requests) == 1
+    assert auto._pending_until == 1300.0  # окно выставлено (now + pending_seconds)
+
+    # Волна приехала и наполнила хвост (2 играбельных пункта) — окно снимаем.
+    wave._titles = ["A", "B"]
+    wave._available = ["A.ogg", "B.ogg"]
+    clock["t"] += 50
+    auto._maybe_request()
+    assert auto._pending_until == 0.0  # окно сброшено по факту наполнения
+    assert len(fetcher.requests) == 1  # хвост ещё не исчерпан — заказ не нужен
+
+    # Хвост снова исчерпан, кулдаун прошёл → заказ уходит, окно не мешает.
+    wave._titles = []
+    wave._available = []
+    clock["t"] += 200  # > cooldown_seconds
+    auto._maybe_request()
+    assert len(fetcher.requests) == 2
+
+
+def test_pending_window_kept_while_server_silent(tmp_path) -> None:
+    """Сервер молчит, хвост пуст → окно держится, повтора до pending_seconds нет."""
+    cfg = make_cfg(
+        tmp_path,
+        pending_seconds=300.0,
+        cooldown_seconds=180.0,
+        seed_cooldown_seconds=0.0,
+    )
+    ctrl = FakeController()
+    _playing(ctrl)
+    wave = FakeWave(remaining=[], available=[])  # хвост так и не наполнился
+    fetcher = StubFetcher(files=[], request_present=False)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()
+    assert len(fetcher.requests) == 1
+    assert auto._pending_until == 1300.0
+
+    clock["t"] += 250  # 1250: кулдаун прошёл, но окно ещё нет
+    auto._maybe_request()
+    assert auto._pending_until == 1300.0  # окно НЕ сброшено
+    assert len(fetcher.requests) == 1
+
+    clock["t"] += 100  # 1350: окно истекло
+    auto._maybe_request()
+    assert len(fetcher.requests) == 2
+
+
+def test_pending_window_not_cleared_by_promise_only(tmp_path) -> None:
+    """Волна принесла только нерезолвимое «обещание» — окно НЕ снимаем."""
+    cfg = make_cfg(
+        tmp_path,
+        pending_seconds=300.0,
+        cooldown_seconds=180.0,
+        seed_cooldown_seconds=0.0,
+    )
+    ctrl = FakeController()
+    _playing(ctrl)
+    wave = FakeWave(remaining=[])
+    fetcher = StubFetcher(files=[], request_present=False)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()
+    assert len(fetcher.requests) == 1
+
+    wave._titles = ["Promise"]  # нерезолвимый пункт — играбельных нет
+    clock["t"] += 50
+    auto._maybe_request()
+    assert auto._pending_until == 1300.0  # окно держится, волна не наполнила хвост
+    assert len(fetcher.requests) == 1
+
+
+def test_pending_window_cleared_when_sig_changes(tmp_path) -> None:
+    """Смена sig (сервер ответил) снимает окно даже при пустом playable-хвосте."""
+    cfg = make_cfg(
+        tmp_path,
+        pending_seconds=300.0,
+        cooldown_seconds=180.0,
+        seed_cooldown_seconds=0.0,
+    )
+    ctrl = FakeController()
+    _playing(ctrl)
+    wave = FakeWave(remaining=[], sig="S1")
+    fetcher = StubFetcher(files=[], request_present=False)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()  # заказ при исчерпанном хвосте
+    assert len(fetcher.requests) == 1
+    assert auto._pending_until == 1300.0
+    assert auto._request_sig == "S1"
+
+    # Сервер ответил: sig S1 -> S2, но playable-хвост пуст (топ-ап уже разобрал).
+    wave._sig = "S2"
+    clock["t"] += 50  # кулдаун 180 ещё не прошёл
+    auto._maybe_request()
+    assert auto._pending_until == 0.0  # окно снято по смене sig
+
+    clock["t"] += 200  # кулдаун истёк, хвост исчерпан
+    auto._maybe_request()
+    assert len(fetcher.requests) == 2
+
+
+def test_pending_window_kept_when_sig_unchanged(tmp_path) -> None:
+    """sig не менялся, сервер молчит → окно сохраняется, повтора нет."""
+    cfg = make_cfg(
+        tmp_path,
+        pending_seconds=300.0,
+        cooldown_seconds=180.0,
+        seed_cooldown_seconds=0.0,
+    )
+    ctrl = FakeController()
+    _playing(ctrl)
+    wave = FakeWave(remaining=[], sig="S1")
+    fetcher = StubFetcher(files=[], request_present=False)
+    clock = {"t": 1000.0}
+    auto = _auto(cfg, wave, ctrl, fetcher, clock=lambda: clock["t"])
+
+    auto._maybe_request()
+    assert len(fetcher.requests) == 1
+    assert auto._pending_until == 1300.0
+
+    clock["t"] += 250  # 1250: кулдаун прошёл, но окно ещё нет
+    auto._maybe_request()
+    assert auto._pending_until == 1300.0  # окно НЕ сброшено (sig не менялся)
+    assert len(fetcher.requests) == 1
+
+    clock["t"] += 100  # 1350: окно истекло
     auto._maybe_request()
     assert len(fetcher.requests) == 2
 
