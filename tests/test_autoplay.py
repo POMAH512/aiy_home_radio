@@ -66,12 +66,20 @@ class StubFetcher:
 
 
 class FakeWave:
-    def __init__(self, remaining=None):
-        self._remaining = list(remaining or [])
+    def __init__(self, remaining=None, available=None, cursor=0):
+        self._titles = list(remaining or [])
+        self._cursor = int(cursor)
+        self._available = list(available or [])
         self.pending = []
 
     def remaining(self):
-        return list(self._remaining)
+        return list(self._titles[self._cursor:])
+
+    def read(self):
+        return ("sig", list(self._titles), self._cursor, None)
+
+    def available(self):
+        return list(self._available)
 
     def is_pending(self):
         return False
@@ -86,6 +94,7 @@ def make_cfg(tmp_path, **overrides):
         list_target=3,
         poll_interval=30.0,
         server_refill_at=1,
+        request_margin=1,
         cooldown_seconds=180.0,
         seed_cooldown_seconds=1800.0,
         pending_seconds=300.0,
@@ -96,7 +105,10 @@ def make_cfg(tmp_path, **overrides):
     )
     ap.update(overrides)
     return SimpleNamespace(
-        paths=SimpleNamespace(data_dir=Path(tmp_path) / "data"),
+        paths=SimpleNamespace(
+            data_dir=Path(tmp_path) / "data",
+            music_dir=Path(tmp_path) / "music",
+        ),
         youtubot=SimpleNamespace(request_filename="request.txt"),
         net=SimpleNamespace(),
         autoplay=SimpleNamespace(**ap),
@@ -147,17 +159,50 @@ def test_no_seed_when_server_has_untaken(tmp_path) -> None:
     assert fetcher.requests == []
 
 
-def test_no_seed_when_wave_not_exhausted(tmp_path) -> None:
-    """Остаток волны больше ``server_refill_at`` — ждём."""
-    cfg = make_cfg(tmp_path, server_refill_at=1)
-    wave = FakeWave(remaining=["a", "b"])
+def test_no_seed_while_playable_reserve_above_margin(tmp_path) -> None:
+    """Резерв (очередь + играбельный хвост) больше margin — новую волну не просим."""
+    cfg = make_cfg(tmp_path, request_margin=1)
     ctrl = FakeController()
     _playing(ctrl)
+    ctrl.locals = []  # живая очередь пуста
+    wave = FakeWave(remaining=["A", "B"], available=["A.ogg", "B.ogg"])
+    fetcher = StubFetcher(files=[], request_present=False)
+    auto = _auto(cfg, wave, ctrl, fetcher)
+
+    auto._maybe_request()  # reserve = 0 + 2 = 2 > 1
+    assert fetcher.requests == []
+
+    wave._available = []  # файлы хвоста ушли → reserve = 0 <= margin
+    auto._maybe_request()
+    assert fetcher.requests == ["Viktor Kino"]
+
+
+def test_request_fires_while_last_track_queued(tmp_path) -> None:
+    """Реквест уходит, пока в живой очереди ещё есть трек (резерв == margin)."""
+    cfg = make_cfg(tmp_path, request_margin=1)
+    ctrl = FakeController()
+    _playing(ctrl)
+    ctrl.locals = ["Now Playing.ogg"]  # один трек уже занимает очередь
+    wave = FakeWave(remaining=[], available=[])
     fetcher = StubFetcher(files=[], request_present=False)
 
     _auto(cfg, wave, ctrl, fetcher)._maybe_request()
 
-    assert fetcher.requests == []
+    assert fetcher.requests == ["Viktor Kino"]
+
+
+def test_request_margin_two_requests_earlier(tmp_path) -> None:
+    """margin=2 — заказываем ещё раньше: пока в резерве 2 играбельных трека."""
+    cfg = make_cfg(tmp_path, request_margin=2)
+    ctrl = FakeController()
+    _playing(ctrl)
+    ctrl.locals = []
+    wave = FakeWave(remaining=["A", "B"], available=["A.ogg", "B.ogg"])
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()  # reserve = 2 <= margin
+
+    assert fetcher.requests == ["Viktor Kino"]
 
 
 def test_no_seed_when_request_pending(tmp_path) -> None:

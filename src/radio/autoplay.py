@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import stations as station_catalog
 from .config import Config
+from .order import local_audio_names, playable_tail
 from .yt_fetcher import YtFetcher, server_request_pending
 
 log = logging.getLogger(__name__)
@@ -249,8 +250,25 @@ class Autoplay:
         if seed is None or not self._seed_allowed(seed, now):
             return
 
-        threshold = max(0, int(cfg.autoplay.server_refill_at))
-        remaining = len(self._wave.remaining())
+        margin = int(
+            getattr(cfg.autoplay, "request_margin", cfg.autoplay.server_refill_at)
+        )
+        # Резерв: сколько треков ещё можно взять прямо сейчас — уже стоящие в
+        # живой очереди MPD плюс играбельный хвост волны. Пока резерва больше
+        # margin, новую волну не заказываем: «реквест вперёд, забор потом».
+        try:
+            queued = len(self._controller.queue_files())
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("autoplay: не удалось прочитать очередь: %s", exc)
+            queued = 0
+        try:
+            local_names = local_audio_names(cfg.paths.music_dir)
+        except Exception as exc:  # noqa: BLE001 - каталог может отсутствовать
+            log.debug("autoplay: не удалось прочитать библиотеку: %s", exc)
+            local_names = []
+        reserve = queued + len(
+            playable_tail(self._wave, self._wave.available(), local_names)
+        )
 
         fetcher = None
         try:
@@ -263,8 +281,10 @@ class Autoplay:
             if untaken > 0:
                 log.debug("autoplay: на сервере ещё %s незабранных — жду фетчер", untaken)
                 return
-            if remaining > threshold:
-                log.debug("autoplay: в волне ещё %s непройденных пунктов — жду", remaining)
+            if reserve > margin:
+                log.debug(
+                    "autoplay: резерв ещё %s треков (> %s) — жду", reserve, margin
+                )
                 return
             if server_request_pending(fetcher, cfg.youtubot.request_filename):
                 if not self._stale_request(fetcher, now):
