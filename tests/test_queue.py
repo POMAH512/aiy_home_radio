@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from pathlib import Path
 
 from radio.config import Config
@@ -156,6 +157,7 @@ def test_next_deletes_left_track(tmp_path) -> None:
 def test_prev_orders_plays_last_and_drops_current(tmp_path) -> None:
     """«Назад»: последний трек буфера переезжает в начало, текущий удаляется."""
     ctrl = _controller(tmp_path, ["A.ogg", "B.ogg", "C.ogg"])
+    ctrl.config.youtubot.remove_played_files = True
     ctrl.mpd = FakeMPD(queue=["A.ogg", "B.ogg", "C.ogg"], playing="A.ogg")
     ctrl.source = SOURCE_PLAYLIST
 
@@ -234,8 +236,9 @@ def test_remove_from_queue_keeps_file(tmp_path) -> None:
 # --- удаление проигранного файла (транзитный буфер) ----------------------
 
 def test_note_current_deletes_left_file(tmp_path) -> None:
-    """Файл, ушедший из очереди (проигран через consume), удаляется."""
+    """Файл, ушедший из очереди (проигран через consume), удаляется при флаге."""
     ctrl = _controller(tmp_path, ["a.ogg", "b.ogg"])
+    ctrl.config.youtubot.remove_played_files = True
     ctrl.mpd = FakeMPD(queue=["a.ogg", "b.ogg"], playing="a.ogg")
     music = ctrl.playlist.music_dir
 
@@ -271,6 +274,44 @@ def test_note_current_ignores_streams(tmp_path) -> None:
     ctrl.note_current({"file": "http://stream"})  # без исключений
 
 
+# --- удаление файлов только по флагу remove_played_files ------------------
+
+def test_unlink_local_keeps_file_by_default(tmp_path, caplog) -> None:
+    """Флаг выключен: файл остаётся, отложенных удалений нет, INFO не пишется."""
+    ctrl = _controller(tmp_path, ["a.ogg"])
+    ctrl.mpd = FakeMPD(queue=[], playing="")
+
+    with caplog.at_level(logging.INFO, logger="radio.control"):
+        ctrl._delete_left_file("a.ogg")
+        ctrl._unlink_local("a.ogg")
+
+    assert (ctrl.playlist.music_dir / "a.ogg").exists()
+    assert ctrl._pending_delete == []
+    assert "Удалён проигранный трек" not in caplog.text
+
+
+def test_unlink_local_deletes_with_flag(tmp_path) -> None:
+    """Флаг включён: файл удаляется, как раньше."""
+    ctrl = _controller(tmp_path, ["a.ogg"])
+    ctrl.config.youtubot.remove_played_files = True
+
+    ctrl._unlink_local("a.ogg")
+
+    assert not (ctrl.playlist.music_dir / "a.ogg").exists()
+
+
+def test_flush_pending_deletes_clears_when_flag_off(tmp_path) -> None:
+    """При выключенном флаге отложенный список всегда пуст."""
+    ctrl = _controller(tmp_path, ["a.ogg"])
+    ctrl.mpd = FakeMPD(queue=["b.ogg"], playing="b.ogg")
+    ctrl._pending_delete = ["a.ogg"]
+
+    ctrl.flush_pending_deletes()
+
+    assert ctrl._pending_delete == []
+    assert (ctrl.playlist.music_dir / "a.ogg").exists()
+
+
 # --- защита текущего/последнего трека буфера -----------------------------
 
 def test_delete_left_never_deletes_current(tmp_path) -> None:
@@ -288,6 +329,7 @@ def test_delete_left_never_deletes_current(tmp_path) -> None:
 def test_delete_left_keeps_last_local_until_replacement(tmp_path) -> None:
     """Последний локальный файл держим, пока в очереди нет замены."""
     ctrl = _controller(tmp_path, ["a.ogg"])
+    ctrl.config.youtubot.remove_played_files = True
     ctrl.mpd = FakeMPD(queue=[], playing="")  # очередь опустела, ничего не загружено
     ctrl._last_marked = "a.ogg"
 
@@ -307,6 +349,7 @@ def test_delete_left_keeps_last_local_until_replacement(tmp_path) -> None:
 def test_delete_left_deletes_when_replacement_exists(tmp_path) -> None:
     """Есть другой локальный трек в очереди — покинутый удаляем сразу."""
     ctrl = _controller(tmp_path, ["a.ogg", "b.ogg"])
+    ctrl.config.youtubot.remove_played_files = True
     ctrl.mpd = FakeMPD(queue=["b.ogg"], playing="b.ogg")
     ctrl._last_marked = "b.ogg"
 

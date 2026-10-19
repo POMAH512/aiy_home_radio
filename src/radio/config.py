@@ -86,6 +86,9 @@ class YoutubotConfig:
     max_local_files: int = 3
     #: Размер локальной библиотеки «Моего плейлиста» (LRU-буфер), треков.
     buffer_size: int = 500
+    #: Удалять проигранный трек с диска; False — оставляем в библиотеке, размер
+    #: держит buffer_size (LRU-вытеснение).
+    remove_played_files: bool = False
     #: Размер волны (контракт сервера: 1 сид + 5 = 6).
     wave_size: int = 6
     #: Сколько треков максимум забирать за один такт фоновой докачки (щадит MPD).
@@ -230,6 +233,9 @@ class AutoplayConfig:
     #: Сколько терпеть «молчащий» сервер (request.txt висит, файлы в канале
     #: не обновляются), сек, прежде чем счесть запрос протухшим и продолжить.
     request_stale_seconds: float = 1800.0
+    #: Добирать буфер из локальной библиотеки, когда манифест и сервер ничего
+    #: не дают.
+    local_refill: bool = True
     #: Если локальная очередь пуста — играть станцию, чтобы не было тишины.
     fallback_enabled: bool = True
     #: id станции из ``stations.py`` для фолбэка.
@@ -337,6 +343,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         operation_timeout=float(yt_data.get("operation_timeout", 60.0)),
         max_local_files=int(yt_data.get("max_local_files", 3)),
         buffer_size=int(yt_data.get("buffer_size", 500)),
+        remove_played_files=_as_bool(yt_data.get("remove_played_files"), False),
         wave_size=int(yt_data.get("wave_size", 6)),
         sync_batch_size=int(yt_data.get("sync_batch_size", 2)),
         sync_batch_sleep=float(yt_data.get("sync_batch_sleep", 0.5)),
@@ -422,6 +429,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         pending_seconds=float(autoplay_data.get("pending_seconds", 300.0)),
         wave_stall_seconds=float(autoplay_data.get("wave_stall_seconds", 120.0)),
         request_stale_seconds=float(autoplay_data.get("request_stale_seconds", 1800.0)),
+        local_refill=_as_bool(autoplay_data.get("local_refill"), True),
         fallback_enabled=_as_bool(autoplay_data.get("fallback_enabled"), True),
         fallback_station=str(autoplay_data.get("fallback_station", "europa-plus")),
     )
@@ -530,6 +538,11 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.youtubot.channel_dir = get("RADIO_YOUTUBOT_CHANNEL_DIR")
     if get("RADIO_YOUTUBOT_BUFFER_SIZE"):
         cfg.youtubot.buffer_size = int(get("RADIO_YOUTUBOT_BUFFER_SIZE"))
+    if get("RADIO_YOUTUBOT_REMOVE_PLAYED_FILES"):
+        cfg.youtubot.remove_played_files = _as_bool(
+            get("RADIO_YOUTUBOT_REMOVE_PLAYED_FILES"),
+            cfg.youtubot.remove_played_files,
+        )
     if get("RADIO_YOUTUBOT_WAVE_SIZE"):
         cfg.youtubot.wave_size = int(get("RADIO_YOUTUBOT_WAVE_SIZE"))
     if get("RADIO_YOUTUBOT_SYNC_BATCH_SIZE"):
@@ -619,6 +632,10 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     if get("RADIO_AUTOPLAY_REQUEST_STALE_SECONDS"):
         cfg.autoplay.request_stale_seconds = float(
             get("RADIO_AUTOPLAY_REQUEST_STALE_SECONDS")
+        )
+    if get("RADIO_AUTOPLAY_LOCAL_REFILL"):
+        cfg.autoplay.local_refill = _as_bool(
+            get("RADIO_AUTOPLAY_LOCAL_REFILL"), cfg.autoplay.local_refill
         )
     if get("RADIO_AUTOPLAY_FALLBACK_ENABLED"):
         cfg.autoplay.fallback_enabled = _as_bool(

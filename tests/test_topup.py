@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from radio.order import (
     _later_file_exists,
     _wave_incoming,
     local_audio_names,
+    local_refill_names,
     top_up_tick,
     wave_payload,
 )
@@ -29,6 +31,7 @@ def make_config(
     list_target=3,
     request_margin=1,
     delete=True,
+    local_refill=True,
 ):
     """Минимальный конфиг (duck-typed) для order.top_up_tick."""
     return SimpleNamespace(
@@ -54,6 +57,7 @@ def make_config(
             request_stale_seconds=stale,
             request_margin=request_margin,
             server_refill_at=1,
+            local_refill=local_refill,
         ),
     )
 
@@ -433,6 +437,80 @@ def test_topup_refills_after_consume(tmp_path) -> None:
 
     assert result["added"] == ["C.ogg"]
     assert queue.files == ["B.ogg", "C.ogg"]
+
+
+# --- добор из локальной библиотеки ----------------------------------------
+
+def test_local_refill_names_lru_order(tmp_path) -> None:
+    """Порядок LRU: без метки — по mtime; старые (малые ts) идут первыми."""
+    music = Path(tmp_path) / "music"
+    music.mkdir(parents=True, exist_ok=True)
+    for name in ("A.ogg", "B.ogg", "C.ogg"):
+        (music / name).write_bytes(b"x")
+    os.utime(music / "C.ogg", (50, 50))
+    history = {"A.ogg": 100.0, "B.ogg": 300.0}
+
+    assert local_refill_names(music, [], history, 10) == ["C.ogg", "A.ogg", "B.ogg"]
+
+
+def test_local_refill_names_excludes_queued_and_respects_limit(tmp_path) -> None:
+    """Уже стоящие в очереди не предлагаем; ``limit`` соблюдается."""
+    music = Path(tmp_path) / "music"
+    music.mkdir(parents=True, exist_ok=True)
+    for name in ("A.ogg", "B.ogg", "C.ogg"):
+        (music / name).write_bytes(b"x")
+    os.utime(music / "A.ogg", (10, 10))
+    os.utime(music / "B.ogg", (20, 20))
+    os.utime(music / "C.ogg", (30, 30))
+
+    assert local_refill_names(music, ["A.ogg"], {}, 10) == ["B.ogg", "C.ogg"]
+    assert local_refill_names(music, [], {}, 2) == ["A.ogg", "B.ogg"]
+
+
+def test_local_refill_names_empty_library(tmp_path) -> None:
+    """Пустая/отсутствующая библиотека → пустой список."""
+    assert local_refill_names(Path(tmp_path) / "missing", [], {}, 3) == []
+    empty = Path(tmp_path) / "empty"
+    empty.mkdir()
+    assert local_refill_names(empty, [], {}, 3) == []
+
+
+def test_topup_refills_from_local_library_when_wave_empty(tmp_path) -> None:
+    """Манифеста и серверных файлов нет — буфер добирается из библиотеки."""
+    cfg = make_config(tmp_path, list_target=3)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    for name in ("A.ogg", "B.ogg", "C.ogg"):
+        (music / name).write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(manifest="", server_files=[], request_present=False)
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert sorted(result["added"]) == ["A.ogg", "B.ogg", "C.ogg"]
+    assert set(queue.files) == {"A.ogg", "B.ogg", "C.ogg"}
+    _sig, titles, cursor, _stall = wave.read()
+    assert titles == []
+    assert cursor == 0  # курсор волны не двигаем
+
+
+def test_topup_local_refill_disabled(tmp_path) -> None:
+    """``local_refill=False``: при пустой волне и сервере ничего не добавляем."""
+    cfg = make_config(tmp_path, list_target=3, local_refill=False)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    for name in ("A.ogg", "B.ogg", "C.ogg"):
+        (music / name).write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(manifest="", server_files=[], request_present=False)
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == []
+    assert queue.files == []
+    assert wave.read()[2] == 0
 
 
 def test_topup_drains_when_queue_full(tmp_path) -> None:
