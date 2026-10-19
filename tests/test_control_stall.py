@@ -36,6 +36,13 @@ class LockLogMPD:
         self.log.append("current")
         return {"file": self.playing} if self.playing else {}
 
+    def queue(self):
+        # Тихо: тест сверяет точный лог вызовов (queue не входит в него).
+        return [
+            {"file": f, "pos": i, "title": "", "artist": ""}
+            for i, f in enumerate(self._queue)
+        ]
+
     def next(self):
         self.log.append("next")
         i = self._queue.index(self.playing)
@@ -203,6 +210,36 @@ def test_next_endpoint_busy_returns_503(tmp_path, monkeypatch) -> None:
     try:
         assert held.wait(timeout=2)
         resp = app.test_client().post("/api/next")
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+    assert resp.status_code == 503
+    body = resp.get_json()
+    assert body["ok"] is False
+    assert "занят" in body["error"]
+
+
+def test_prev_endpoint_busy_returns_503(tmp_path, monkeypatch) -> None:
+    """Долгий захват замка → /api/prev отвечает 503 «занято», не блокируется."""
+    monkeypatch.setattr(webapp_mod, "CONTROL_LOCK_TIMEOUT", 0.05)
+    app = _app(tmp_path)
+    controller = app.extensions["radio"]
+
+    release = threading.Event()
+    held = threading.Event()
+
+    def hold():
+        controller.mpd._lock.acquire()  # имитируем долгий фоновый такт
+        held.set()
+        release.wait(timeout=5)
+        controller.mpd._lock.release()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(timeout=2)
+        resp = app.test_client().post("/api/prev")
     finally:
         release.set()
         thread.join(timeout=5)

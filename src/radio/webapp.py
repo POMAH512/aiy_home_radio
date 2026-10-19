@@ -279,6 +279,7 @@ def _offline_now() -> Dict[str, Any]:
         "subtitle": "",
         "cover": None,
         "has_next": False,
+        "has_prev": False,
     }
 
 
@@ -316,6 +317,7 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
             "subtitle": station_catalog.GENRE_NAMES.get(station.genre, "") if station else "",
             "cover": None,
             "has_next": nav,
+            "has_prev": nav,
         }
 
     # Локальный трек: навигация по локальным записям очереди.
@@ -338,6 +340,9 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
             "subtitle": _tag(current, "Artist", "artist"),
             "cover": None,
             "has_next": any(pos > song_pos for pos in positions),
+            # «Назад» есть только в кольцевом буфере из 2+ локальных записей:
+            # при единственной песне перематывать некуда (кнопка неактивна).
+            "has_prev": len(positions) >= 2,
         }
 
     offline = _offline_now()
@@ -506,6 +511,15 @@ def _register_api(
         try:
             with controller.mpd.locked(timeout=CONTROL_LOCK_TIMEOUT):
                 controller.next()
+        except MPDBusyError:
+            return _error("MPD занят, повторите", 503)
+        return _ok()
+
+    @app.post("/api/prev")
+    def api_prev() -> Any:
+        try:
+            with controller.mpd.locked(timeout=CONTROL_LOCK_TIMEOUT):
+                controller.prev()
         except MPDBusyError:
             return _error("MPD занят, повторите", 503)
         return _ok()
