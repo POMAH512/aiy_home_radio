@@ -21,7 +21,7 @@
   const $ = (id) => document.getElementById(id);
 
   const state = {
-    now: { state: "stop", volume: SAFE_DEFAULT_VOLUME, source: null, station_id: null, title: "", subtitle: "", has_next: false },
+    now: { state: "stop", volume: SAFE_DEFAULT_VOLUME, source: null, station_id: null, file: "", title: "", subtitle: "", has_next: false },
     loaded: { radio: false },
     volumeTimer: null,
     activeTab: "radio",
@@ -31,6 +31,7 @@
     syncTimer: null,
     syncStartedAt: 0,
     controlBusy: false,
+    orderBusy: false,
   };
 
   /* ---------- Сеть ---------- */
@@ -240,6 +241,24 @@
 
   /* ---------- Списки треков (заказы) ---------- */
 
+  function baseName(value) {
+    return String(value || "").replace(/\\/g, "/").split("/").pop() || "";
+  }
+
+  // Играет ли сейчас именно этот элемент списка. Источник — state.now (как у
+  // highlightPlaying), но сравниваем по файлу/id, а не по названию: названия
+  // повторяются. Если пути разные — сравниваем базовые имена файлов.
+  function isCurrentTrack(item) {
+    const now = state.now || {};
+    if (now.source !== "song" || !now.file || !item || !item.id) return false;
+    // Как и бэкенд, считаем «уже включённым» только play/pause: со стопа тап
+    // должен штатно запускать трек.
+    if (now.state !== "play" && now.state !== "pause") return false;
+    if (String(item.id) === String(now.file)) return true;
+    const currentBase = baseName(now.file);
+    return !!currentBase && baseName(item.id) === currentBase;
+  }
+
   function renderTracks(listEl, items, source) {
     listEl.innerHTML = "";
     items.forEach((item, index) => {
@@ -439,6 +458,14 @@
           return;
         }
 
+        // Тап по уже играющему треку — полный no-op: ни запроса, ни тоста,
+        // ни перестановки (иначе бэкенд посчитал бы трек покинутым).
+        if (isCurrentTrack(item)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+
         // Тап по строке: перевести ЭТОТ трек в начало буфера и включить.
         playTrack(source, index, item);
       });
@@ -460,11 +487,28 @@
     }
   }
 
-  function updateOrdersWave(pending) {
+  function syncOrderSubmit() {
+    const submit = $("order-submit");
+    // Пока волна грузится, заказ ПРИНИМАЕМ (отложенно) — кнопку не блокируем.
+    if (submit) submit.disabled = !!state.orderBusy;
+  }
+
+  function updateOrdersWave(pending, deferred) {
     // Ненавязчивая подсказка «Загружаю волну…» — пока список наполняется.
     state.pending = !!pending;
+    const count = deferred || 0;
     const wave = $("orders-wave");
-    if (wave) wave.classList.toggle("hidden", !pending);
+    if (wave) {
+      wave.classList.toggle("hidden", !pending && count <= 0);
+      // Вёрстку не меняем — правим только текст существующего <span>.
+      const label = wave.querySelector("span");
+      if (label) {
+        label.textContent = count > 0
+          ? `Отложенных заказов: ${count} — отправим после загрузки волны`
+          : "Загружаю волну…";
+      }
+    }
+    syncOrderSubmit();
     ensureWaveSync();
   }
 
@@ -483,16 +527,17 @@
       const data = await apiGet("/api/orders");
       const items = data.items || [];
       const pending = !!data.pending;
+      const deferred = Number(data.deferred) || 0;
 
       const isPlayingTitle = state.now.source === "song" ? state.now.title : "";
-      const signature = `${pending}|` + items.map(item => `${item.id}_${item.removable !== false}_${item.title === isPlayingTitle}`).join("|");
+      const signature = `${pending}|${deferred}|` + items.map(item => `${item.id}_${item.removable !== false}_${item.title === isPlayingTitle}`).join("|");
 
       if (silent && state.signatures.orders === signature) {
-        updateOrdersWave(pending);
+        updateOrdersWave(pending, deferred);
         return;
       }
       state.signatures.orders = signature;
-      updateOrdersWave(pending);
+      updateOrdersWave(pending, deferred);
 
       const empty = $("orders-empty");
       const wrap = $("orders-list-container");
@@ -590,11 +635,19 @@
       const submit = $("order-submit");
       const text = $("submit-text");
       const spinner = $("submit-spinner");
+      state.orderBusy = true;
       submit.disabled = true;
       text.classList.add("hidden");
       spinner.classList.remove("hidden");
       try {
         const res = await apiPost("/api/order", { query });
+        // Волна грузится: сервер ПРИНЯЛ заказ и отправит его позже.
+        if (res.deferred) {
+          toast(res.message || "Заказ принят — отправим после загрузки волны", "info");
+          input.value = "";
+          loadOrders();
+          return;
+        }
         const queued = Array.isArray(res.queued) ? res.queued : [];
         if (queued.length) {
           const extra = queued.length > 1 ? ` … и ещё ${queued.length - 1}` : "";
@@ -609,7 +662,9 @@
       } catch (e) {
         toast((e && e.message) || "Не удалось отправить заказ", "error");
       } finally {
-        submit.disabled = false;
+        state.orderBusy = false;
+        // Кнопку больше НЕ блокируем по состоянию волны — заказ принимается отложенно.
+        syncOrderSubmit();
         spinner.classList.add("hidden");
         text.classList.remove("hidden");
       }

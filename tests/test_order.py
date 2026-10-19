@@ -13,6 +13,8 @@ import pytest
 from radio import wave_store
 from radio import order as order_module
 from radio.order import (
+    disk_first_titles,
+    disk_known_titles,
     is_error_manifest,
     local_audio_names,
     manifest_from_text,
@@ -336,6 +338,40 @@ def test_wave_payload_keeps_local_titles(tmp_path) -> None:
     assert wave_payload(cfg, wave) == [{"title": "Alpha", "source": "disk"}]
 
 
+def test_wave_payload_disk_first_and_dedup(tmp_path) -> None:
+    """Хвост диск-первый (порядок titles) и не дублирует трек из очереди."""
+    cfg = make_config(tmp_path)
+    wave = WaveState(tmp_path / "ws.json")
+    wave.set_wave("s", ["On Disk", "Server Only"])  # порядок уже диск-первый
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True)
+    (music / "On Disk.ogg").write_bytes(b"x")
+    wave.set_available(["Server Only.ogg"])
+
+    assert wave_payload(cfg, wave) == [
+        {"title": "On Disk", "source": "disk"},
+        {"title": "Server Only", "source": "server"},
+    ]
+    # Диск-трек уже в очереди — остаётся только серверный пункт.
+    assert wave_payload(cfg, wave, queue_names=["On Disk.ogg"]) == [
+        {"title": "Server Only", "source": "server"}
+    ]
+
+
+def test_disk_first_titles_reorders_locals_first(tmp_path) -> None:
+    """``disk_first_titles``: диск-совпадения впереди, порядок внутри групп сохранён."""
+    titles = ["Srv A", "On Disk", "Srv B", "Also Disk"]
+    local = ["On Disk.ogg", "Also Disk.ogg"]
+
+    assert disk_first_titles(titles, local) == [
+        "On Disk",
+        "Also Disk",
+        "Srv A",
+        "Srv B",
+    ]
+    assert disk_first_titles(titles, []) == titles  # без совпадений порядок цел
+
+
 def test_playable_tail_counts_only_resolvable(tmp_path) -> None:
     """``playable_tail`` считает только пункты, для которых реально есть файл."""
     cfg = make_config(tmp_path)
@@ -362,6 +398,18 @@ def test_playable_tail_respects_cursor(tmp_path) -> None:
 
 
 # --- known.txt (вся библиотека) -------------------------------------------
+
+def test_disk_known_titles_matches_local_files(tmp_path) -> None:
+    """``disk_known_titles`` — нормализованные имена аудио, лежащих на диске."""
+    cfg = make_config(tmp_path)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Kino - Gruppa Krovi (Official Video).ogg").write_bytes(b"x")
+    (music / "Dolphin - Vesna.ogg").write_bytes(b"x")
+    (music / "cover.jpg").write_bytes(b"x")  # не аудио — игнорируется
+
+    assert sorted(disk_known_titles(music)) == ["dolphin vesna", "kino gruppa krovi"]
+
 
 def test_known_titles_cover_whole_library(tmp_path) -> None:
     """known.txt содержит нормализованные имена ВСЕХ локальных треков."""

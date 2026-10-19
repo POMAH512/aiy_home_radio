@@ -32,7 +32,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import amp
 from .control import SOURCE_PLAYLIST
 from .holidays import get_holiday_text
-from .order import top_up_tick
+from .order import flush_pending_orders, top_up_tick
 from .scheduler import Scheduler, parse_schedule, resolve_sound
 from .weather import get_weather_text
 from .yt_fetcher import YtFetcher
@@ -233,6 +233,13 @@ class WaveSyncWorker:
             )
             raw = result.get("added")
             added = list(raw) if isinstance(raw, (list, tuple)) else []
+            # Отложенный заказ пользователя уходит РАНЬШЕ автозаказа: после записи
+            # request.txt autoplay сам увидит pending и не будет мешать. Сбой
+            # отправки не должен ронять такт.
+            try:
+                flush_pending_orders(self._cfg, self._queue, self._wave, fetcher)
+            except Exception as exc:  # noqa: BLE001 - такт не падает
+                log.warning("Отложенный заказ: отправка не удалась: %s", exc)
             if self._autoplay_engine is not None:
                 self._autoplay_engine.tick()
             # Объявления по расписанию — ПОСЛЕ автопродления и ДО страховки

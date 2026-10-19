@@ -43,7 +43,13 @@ from .config import Config, load_config
 from .control import SOURCE_PLAYLIST, SOURCE_RADIO, RadioController
 from .holidays import get_holiday_text
 from .mpdctl import MPDBusyError
-from .order import match_library, submit_order, wave_payload
+from .order import (
+    _wave_incoming,
+    enqueue_pending_order,
+    load_pending_orders,
+    place_order_now,
+    wave_payload,
+)
 from .playlist import PlaylistError
 from .wave import WaveState
 from .wave_worker import WaveSyncWorker
@@ -51,9 +57,6 @@ from .weather import get_weather_text
 from .yt_fetcher import YtFetcher
 
 log = logging.getLogger(__name__)
-
-#: Сколько локальных совпадений максимум ставим в очередь при заказе.
-ORDER_MATCH_LIMIT = 5
 
 #: Сколько секунд ждать освобождения MPD-замка на управляющих запросах
 #: (next/pause/play). Дольше — отвечаем «занято», чтобы запрос не «висел».
@@ -186,6 +189,58 @@ def _local_entries(controller: RadioController) -> List[Dict[str, Any]]:
     ]
 
 
+def _current_playback_file(controller: RadioController) -> str:
+    """Файл текущего локального трека, если плеер в play/pause (иначе ``""``)."""
+    try:
+        state = str(controller.mpd.status().get("state", ""))
+        if state not in ("play", "pause"):
+            return ""
+        current = controller.mpd.current() or {}
+    except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+        log.debug("Не удалось прочитать текущий трек: %s", exc)
+        return ""
+    file = str(current.get("file") or "")
+    if not file or _is_stream(file):
+        return ""
+    return file
+
+
+def _requested_file(
+    controller: RadioController, payload: Dict[str, Any]
+) -> str:
+    """Файл, который просит включить тап по строке (``id``, иначе ``index``)."""
+    ident = payload.get("id")
+    if ident is not None and str(ident):
+        return str(ident)
+    if payload.get("index") is None:
+        return ""
+    entries = _local_entries(controller)
+    if not entries:
+        return ""
+    index = max(0, min(_to_int(payload.get("index"), 0), len(entries) - 1))
+    return str(entries[index].get("file") or "")
+
+
+def _is_current_track_request(
+    controller: RadioController, payload: Dict[str, Any]
+) -> bool:
+    """Запрошен ли в ``payload`` уже играющий (или стоящий на паузе) трек."""
+    try:
+        wanted = _requested_file(controller, payload)
+        if not wanted:
+            return False
+        current = _current_playback_file(controller)
+        if not current:
+            return False
+        if wanted == current:
+            return True
+        base = _basename(wanted)
+        return bool(base) and base == _basename(current)
+    except Exception as exc:  # noqa: BLE001 - не мешаем обычному пути
+        log.debug("Не удалось определить текущий трек: %s", exc)
+        return False
+
+
 def _order_play_pos(
     entries: List[Dict[str, Any]], payload: Dict[str, Any]
 ) -> Optional[int]:
@@ -219,6 +274,7 @@ def _offline_now() -> Dict[str, Any]:
         "volume": -1,
         "source": None,
         "station_id": None,
+        "file": "",
         "title": "",
         "subtitle": "",
         "cover": None,
@@ -255,6 +311,7 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
             "volume": volume,
             "source": "radio",
             "station_id": station.id if station else None,
+            "file": "",
             "title": station.name if station else "Радио",
             "subtitle": station_catalog.GENRE_NAMES.get(station.genre, "") if station else "",
             "cover": None,
@@ -276,6 +333,7 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
             "volume": volume,
             "source": "song",
             "station_id": None,
+            "file": file,
             "title": _display_title(title, _basename(file)),
             "subtitle": _tag(current, "Artist", "artist"),
             "cover": None,
@@ -388,6 +446,10 @@ def _register_api(
         source = payload.get("source")
 
         if source == "orders":
+            # Тап по УЖЕ играющему треку — полный no-op: не трогаем MPD и не
+            # запускаем перестановку/удаление (иначе трек считается покинутым).
+            if _is_current_track_request(controller, payload):
+                return _ok()
             # Тап по треку «Моего плейлиста»: он встаёт в начало списка и играет.
             try:
                 with controller.mpd.locked(timeout=CONTROL_LOCK_TIMEOUT):
@@ -535,7 +597,11 @@ def _register_api(
             )
 
         # «Хвост» списка: названия волны, ещё не ставшие локальными треками.
-        for index, item in enumerate(wave_payload(cfg, wave_state)):
+        # Исключаем «зомби»: треки, уже стоящие в живой очереди MPD.
+        queue_names = [str(entry.get("file") or "") for entry in entries]
+        for index, item in enumerate(
+            wave_payload(cfg, wave_state, queue_names=queue_names)
+        ):
             items.append(
                 {
                     "id": f"wave:{index}",
@@ -548,7 +614,11 @@ def _register_api(
                 }
             )
 
-        return _ok(items=items, pending=wave_state.is_pending())
+        return _ok(
+            items=items,
+            pending=wave_state.is_pending(),
+            deferred=len(load_pending_orders(cfg.paths.data_dir)),
+        )
 
     @app.post("/api/order")
     def api_order() -> Any:
@@ -557,42 +627,34 @@ def _register_api(
         if not query:
             return _error("Пустой запрос")
 
-        # 0) Смена волны: старая не проигранная очередь уходит (играющий и
-        #    следующий за ним остаются «дождаться волны»).
-        try:
-            controller.clear_pending()
-        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-            log.warning("Заказ: не удалось подрезать очередь: %s", exc)
-
-        # 1) Сразу ставим в очередь совпадения из локальной библиотеки.
-        queued: List[str] = []
-        try:
-            names = [path.name for path in controller.playlist.list_tracks()]
-            present = set(controller.queue_files())
-            for name in match_library(query, names, ORDER_MATCH_LIMIT):
-                if name in present:
-                    continue
-                if controller.add_local(name):
-                    queued.append(name)
-                    present.add(name)
-        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-            log.warning("Заказ: не удалось поставить локальные совпадения: %s", exc)
-
-        # 2) Отправляем запрос на внешний сервер (новая волна).
+        # Пока волна грузится (pending или висит request.txt), заказ НЕ отправляем
+        # сразу: clear_pending() подрезал бы живую очередь, а запись request.txt
+        # потерялась бы (сервер снесёт её вместе с текущей волной). Вместо 409
+        # ПРИНИМАЕМ заказ и откладываем — воркер отправит его, когда канал
+        # освободится (flush_pending_orders).
         fetcher = YtFetcher(cfg.youtubot, cfg.net)
         try:
-            submit_order(
-                wave_state,
-                fetcher,
-                controller.playlist,
-                query,
-                cfg.youtubot.pending_seconds,
-            )
-        except ValueError as exc:
-            return _error(str(exc))
-        except Exception as exc:  # noqa: BLE001 - сеть/сервер могут отказать
-            log.warning("Не удалось отправить заказ: %s", exc)
-            return _error("Не удалось отправить заказ на сервер", 502)
+            if _wave_incoming(wave_state, fetcher, cfg):
+                pending_len = enqueue_pending_order(cfg, query)
+                return (
+                    _ok(
+                        deferred=True,
+                        queued=[],
+                        message="Заказ принят — отправим после загрузки волны",
+                        pending=pending_len,
+                    ),
+                    202,
+                )
+
+            # Ядро заказа вынесено в order.place_order_now (его же зовёт воркер
+            # при отправке отложенного заказа).
+            try:
+                queued = place_order_now(cfg, controller, wave_state, fetcher, query)
+            except ValueError as exc:
+                return _error(str(exc))
+            except Exception as exc:  # noqa: BLE001 - сеть/сервер могут отказать
+                log.warning("Не удалось отправить заказ: %s", exc)
+                return _error("Не удалось отправить заказ на сервер", 502)
         finally:
             fetcher.close()
         # Запускаем фоновую докачку волны, не дожидаясь следующего опроса клиента.
@@ -636,10 +698,17 @@ def _register_api(
     @app.get("/api/playlist")
     def api_playlist() -> Any:
         tracks = _queue_tracks(controller)
+        try:
+            queue_names = [
+                str(entry.get("file") or "") for entry in _local_entries(controller)
+            ]
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось прочитать очередь для хвоста: %s", exc)
+            queue_names = []
         return _ok(
             tracks=tracks,
             count=len(tracks),
-            wave=wave_payload(cfg, wave_state),
+            wave=wave_payload(cfg, wave_state, queue_names=queue_names),
             pending=wave_state.is_pending(),
         )
 

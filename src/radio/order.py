@@ -9,9 +9,10 @@
 ``music_dir``) или из уже скачанного локального файла; недоступный пункт ждёт
 ограниченно (``wave_stall_seconds``), затем пропускается — зависнуть нельзя.
 
-Дедуп: персистентный список ``known.json`` (см. :mod:`radio.library`) хранит ВСЕ
-названия, когда-либо скачанные, и выкладывается на сервер как ``known.txt`` — уже
-виденное не качается повторно, даже если файл удалён после проигрывания.
+Режим A «диск = часть хранилища»: на сервер выкладывается СНИМОК локальной
+библиотеки (``disk_known_titles`` → ``known.txt``). Сервер не качает то, что у
+нас лежит прямо сейчас; удаление файла убирает имя из снимка, и сервер снова
+может его прислать.
 
 Все SFTP-вызовы идут через :class:`radio.yt_fetcher.YtFetcher` (retry/timeout из
 :mod:`radio.netutil`), поэтому ни один шаг не может висеть бесконечно.
@@ -20,10 +21,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import library
 from .wave import WaveState
@@ -42,6 +45,13 @@ DEFAULT_MAX_FILES = 2
 
 #: Пауза между скачиваниями внутри такта, сек (только при ограничении).
 BATCH_SLEEP_SECONDS = 0.5
+
+#: Сколько локальных совпадений максимум ставим в очередь при заказе.
+ORDER_MATCH_LIMIT = 5
+
+#: Отложенные заказы (канал занят): сколько хранить и сколько живут, сек.
+PENDING_ORDERS_LIMIT = 5
+PENDING_ORDER_TTL = 1800.0
 
 #: Маркеры ветки ошибки сервера в ``playlist.txt`` (U+1F6AB — символ запрета).
 _ERROR_MARKERS = ("не найдено", "not found", "\U0001F6AB")
@@ -88,6 +98,22 @@ def known_titles(playlist) -> List[str]:
     names: List[str] = []
     for path in playlist.list_tracks():
         title = normalize_title(Path(path).stem)
+        if title:
+            names.append(title)
+    return names
+
+
+def disk_known_titles(music_dir: Path) -> List[str]:
+    """Нормализованные названия аудиофайлов, лежащих на диске ПРЯМО СЕЙЧАС.
+
+    Режим A «диск = часть хранилища»: ``known.txt`` на сервере — это снимок
+    локальной библиотеки. Сервер не качает то, что у нас уже есть; остальное
+    обязан прислать. Удаление файла (см. ``control._unlink_local``) убирает имя
+    из снимка, поэтому оно снова становится «неизвестным» серверу.
+    """
+    names: List[str] = []
+    for name in local_audio_names(music_dir):
+        title = normalize_title(Path(name).stem)
         if title:
             names.append(title)
     return names
@@ -148,6 +174,24 @@ def playable_tail(wave, server_files: List[str], local_names: List[str]) -> List
     ]
 
 
+def disk_first_titles(titles: List[str], local_names: List[str]) -> List[str]:
+    """Переставить пункты НОВОЙ волны: сначала резолвимые из локальной библиотеки.
+
+    Порядок внутри групп «диск» и «остальные» сохраняется. Применять только при
+    новом ``sig`` (курсор при этом всё равно сбрасывается): при неизменном
+    ``sig`` перестановка сдвинула бы курсор. Так диск-совпадения (матч манифеста
+    с локальной библиотекой) стоят в начале хвоста и забираются первыми.
+    """
+    on_disk: List[str] = []
+    rest: List[str] = []
+    for title in titles:
+        if _library_match(title, local_names) is not None:
+            on_disk.append(title)
+        else:
+            rest.append(title)
+    return on_disk + rest
+
+
 def match_library(query: str, names: List[str], limit: int = 0) -> List[str]:
     """Подбирает имена локальных аудиофайлов под текст заказа.
 
@@ -206,6 +250,171 @@ def submit_order(wave: WaveState, fetcher, playlist, query: str, pending_seconds
         raise ValueError("Пустой запрос")
     fetcher.request(query, known_titles=known_titles(playlist))
     wave.set_pending(True, ttl=pending_seconds)
+
+
+def place_order_now(cfg, controller, wave, fetcher, query: str) -> List[str]:
+    """Смена волны + локальные совпадения в очередь + ``request.txt`` на сервер.
+
+    Ядро ``POST /api/order``, вынесено из веб-слоя, чтобы его мог звать и воркер
+    при отправке ОТЛОЖЕННОГО заказа (когда канал освободился).
+
+    :returns: имена, поставленные в очередь из локальной библиотеки.
+    :raises ValueError: пустой запрос;
+    :raises Exception: сетевые сбои пробрасываются (веб-слой → 502).
+    """
+    # 0) Смена волны: старая не проигранная очередь уходит (играющий и
+    #    следующий за ним остаются «дождаться волны»).
+    try:
+        controller.clear_pending()
+    except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+        log.warning("Заказ: не удалось подрезать очередь: %s", exc)
+
+    # 1) Сразу ставим в очередь совпадения из локальной библиотеки.
+    queued: List[str] = []
+    try:
+        names = [path.name for path in controller.playlist.list_tracks()]
+        present = set(controller.queue_files())
+        for name in match_library(query, names, ORDER_MATCH_LIMIT):
+            if name in present:
+                continue
+            if controller.add_local(name):
+                queued.append(name)
+                present.add(name)
+    except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+        log.warning("Заказ: не удалось поставить локальные совпадения: %s", exc)
+
+    # 2) Отправляем запрос на внешний сервер (новая волна).
+    submit_order(wave, fetcher, controller.playlist, query, cfg.youtubot.pending_seconds)
+    return queued
+
+
+# --- отложенные заказы (канал занят) --------------------------------------
+
+def _pending_orders_path(data_dir) -> Path:
+    """Путь к файлу отложенных заказов."""
+    return Path(data_dir) / "pending_orders.json"
+
+
+def _as_ts(value: Any) -> float:
+    """Метка времени из JSON; невалидная/отсутствующая → ``0.0``."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def load_pending_orders(data_dir) -> List[dict]:
+    """Отложенные заказы: ``[{"query": str, "ts": float}]``.
+
+    Битый или отсутствующий файл — пустой список (не падаем).
+    """
+    try:
+        data = json.loads(_pending_orders_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    items: List[dict] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        query = str(entry.get("query") or "").strip()
+        if not query:
+            continue
+        items.append({"query": query, "ts": _as_ts(entry.get("ts"))})
+    return items
+
+
+def save_pending_orders(data_dir, items) -> None:
+    """Атомарно сохраняет отложенные заказы (tmp + ``os.replace``)."""
+    path = _pending_orders_path(data_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(path) + ".tmp")
+        tmp.write_text(json.dumps(list(items), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("Не удалось сохранить отложенные заказы: %s", exc)
+
+
+def _prune_pending_orders(items: List[dict], now: float) -> List[dict]:
+    """Оставляет только не протухшие (моложе ``PENDING_ORDER_TTL``) заказы."""
+    alive: List[dict] = []
+    for entry in items:
+        ts = _as_ts(entry.get("ts"))
+        if now - ts < PENDING_ORDER_TTL:
+            alive.append(entry)
+    return alive
+
+
+def enqueue_pending_order(cfg, query: str, now: Optional[float] = None) -> int:
+    """Добавляет отложенный заказ: дедуп по нормализованному query, prune TTL, cap.
+
+    :returns: длина очереди после добавления.
+    """
+    query = str(query or "").strip()
+    data_dir = cfg.paths.data_dir
+    if not query:
+        return len(_prune_pending_orders(load_pending_orders(data_dir), time.time()))
+    now = time.time() if now is None else float(now)
+    items = _prune_pending_orders(load_pending_orders(data_dir), now)
+    key = normalize_title(query)
+    if any(normalize_title(entry["query"]) == key for entry in items):
+        save_pending_orders(data_dir, items)  # дубль: только фиксируем prune
+        return len(items)
+    items.append({"query": query, "ts": now})
+    if len(items) > PENDING_ORDERS_LIMIT:
+        items = items[-PENDING_ORDERS_LIMIT:]  # старые вон
+    save_pending_orders(data_dir, items)
+    return len(items)
+
+
+def pop_pending_order(cfg, now: Optional[float] = None) -> Optional[str]:
+    """Снимает ПЕРВЫЙ отложенный заказ (с prune TTL), сохраняет файл."""
+    now = time.time() if now is None else float(now)
+    data_dir = cfg.paths.data_dir
+    items = _prune_pending_orders(load_pending_orders(data_dir), now)
+    if not items:
+        save_pending_orders(data_dir, [])
+        return None
+    first = items.pop(0)
+    save_pending_orders(data_dir, items)
+    return str(first.get("query") or "").strip() or None
+
+
+def push_back_pending_order(cfg, query: str) -> None:
+    """Возвращает заказ в НАЧАЛО очереди (неудачная отправка)."""
+    query = str(query or "").strip()
+    if not query:
+        return
+    items = load_pending_orders(cfg.paths.data_dir)
+    items.insert(0, {"query": query, "ts": time.time()})
+    save_pending_orders(cfg.paths.data_dir, items)
+
+
+def flush_pending_orders(cfg, controller, wave, fetcher) -> Optional[str]:
+    """Если канал свободен — отправляет первый отложенный заказ.
+
+    :returns: отправленный ``query`` или ``None`` (канал занят / очередь пуста /
+        отправка не удалась — тогда заказ возвращается в начало очереди).
+    """
+    if _wave_incoming(wave, fetcher, cfg):
+        return None
+    query = pop_pending_order(cfg)
+    if not query:
+        return None
+    try:
+        queued = place_order_now(cfg, controller, wave, fetcher, query)
+    except Exception as exc:  # noqa: BLE001 - сервер/MPD могут отказать
+        log.warning("Отложенный заказ %r не отправлен: %s", query, exc)
+        push_back_pending_order(cfg, query)
+        return None
+    log.info(
+        "Заказ из формы отправлен отложенно: %r (локально в очередь: %s)",
+        query,
+        len(queued),
+    )
+    return query
 
 
 def _replenish(
@@ -352,22 +561,28 @@ def sync_tick(
     return {"added": added, "new_wave": new_wave, "pending": wave.is_pending()}
 
 
-def wave_payload(config, wave: WaveState) -> List[Dict[str, str]]:
+def wave_payload(
+    config, wave: WaveState, queue_names: Optional[List[str]] = None
+) -> List[Dict[str, str]]:
     """Хвост волны для UI: только пункты, для которых реально есть файл.
 
     Пункт попадает в список, только если его файл существует локально или в
     серверном листинге последнего такта (``wave.available()``). Пункты-обещания
-    без файла не показываем.
+    без файла не показываем. Дополнительно исключаем «зомби»: пункт, чей
+    разрешённый файл уже стоит в живой очереди MPD (``queue_names``).
     """
     _sig, titles, cursor, _stall = wave.read()
     local_names = local_audio_names(config.paths.music_dir)
     server_audio = wave.available()
+    queued = {Path(str(n)).name for n in (queue_names or []) if str(n).strip()}
     out: List[Dict[str, str]] = []
     for title in titles[cursor:]:
         resolved = resolve_title(title, server_audio, local_names)
         if resolved is None:
             continue
-        kind, _name = resolved
+        kind, name = resolved
+        if Path(name).name in queued:
+            continue  # уже в очереди — не дублируем серой строкой «с диска»
         out.append({"title": title, "source": kind})
     return out
 
@@ -375,12 +590,17 @@ def wave_payload(config, wave: WaveState) -> List[Dict[str, str]]:
 # --- топ-ап ЖИВОЙ ОЧЕРЕДИ (порт rpi wave_fetcher._replenish) ---------------
 
 def _later_file_exists(
-    titles_list: List[str], cursor: int, server_files: List[str]
+    titles_list: List[str],
+    cursor: int,
+    server_files: List[str],
+    local_names: List[str],
 ) -> bool:
-    """Есть ли на сервере файл ЛЮБОГО пункта волны после текущего.
+    """Есть ли ПОСЛЕ текущего пункт с реальным файлом (сервер ИЛИ диск).
 
-    Сервер качает отобранные треки по порядку манифеста, поэтому такой файл
-    означает: текущий пункт он пропустил (неизвестен/сбой) — ждать бессмысленно.
+    Сервер качает отобранные треки по порядку манифеста, а локальная библиотека
+    уже лежит на диске. Поэтому файл любого следующего пункта означает: текущий
+    пункт пропущен (неизвестен/сбой) — ждать его бессмысленно. В режиме A сервер
+    обычно пуст, и именно диск-совпадение разблокирует хвост.
     """
     for title in titles_list[cursor + 1:]:
         want = normalize_title(title)
@@ -389,6 +609,8 @@ def _later_file_exists(
         for name in server_files:
             if want in normalize_title(Path(name).stem):
                 return True
+        if _library_match(title, local_names) is not None:
+            return True
     return False
 
 
@@ -404,45 +626,30 @@ def _wave_incoming(wave: WaveState, fetcher, config) -> bool:
     return server_request_pending(fetcher, config.youtubot.request_filename)
 
 
-def _known_set(config) -> set:
-    """Персистентный набор «известных» (нормализованных) названий."""
-    try:
-        return set(library.load_known(library.known_path(config.paths.data_dir)))
-    except Exception:  # noqa: BLE001 - дедуп не критичен
-        return set()
-
-
-def _title_is_known(known: set, title: str) -> bool:
-    """Есть ли название волны в персистентном ``known`` (сервер его не отдаст)."""
-    want = normalize_title(title)
-    return bool(want) and want in known
+#: Последний выложенный снимок диска по ``data_dir`` (в памяти процесса).
+_KNOWN_PUSHED: Dict[str, List[str]] = {}
 
 
 def _push_known(config, fetcher) -> None:
-    """Выкладывает на сервер ПЕРСИСТЕНТНЫЙ ``known.txt`` (все виденные названия).
+    """Выкладывает на сервер ``known.txt`` — СНИМОК диска прямо сейчас.
 
-    Список переживает удаление файлов (см. :func:`radio.library.add_known`), поэтому
-    сервер не скачивает заново уже проигранное. Сбой выкладки не ломает добор.
+    Пишем только когда снимок изменился (в т.ч. при удалении файлов): иначе
+    каждый такт дёргали бы SFTP впустую. Пустой диск выкладывает ПУСТОЙ
+    ``known.txt`` (удаления обязаны доезжать до сервера). Сбой выкладки не
+    ломает добор.
     """
     writer = getattr(fetcher, "write_known", None)
     if writer is None:
         return
     try:
-        names = library.load_known(library.known_path(config.paths.data_dir))
-        if names:
-            writer(names)
+        names = disk_known_titles(config.paths.music_dir)
+        key = str(Path(config.paths.data_dir))
+        if _KNOWN_PUSHED.get(key) == names:
+            return
+        writer(names)
+        _KNOWN_PUSHED[key] = list(names)
     except Exception:  # noqa: BLE001 - служебный файл не критичен
         log.debug("Не удалось обновить known.txt", exc_info=True)
-
-
-def _remember_known(config, name: str) -> None:
-    """Добавляет название в персистентный «известный» список (для ``known.txt``)."""
-    try:
-        title = normalize_title(Path(name).stem)
-        if title:
-            library.add_known(library.known_path(config.paths.data_dir), title)
-    except Exception:  # noqa: BLE001 - дедуп не критичен для добора
-        log.debug("Не удалось запомнить %r", name, exc_info=True)
 
 
 def _download_to_library(
@@ -464,7 +671,6 @@ def _download_to_library(
             log.debug("Не удалось удалить %r на сервере", name, exc_info=True)
     if path.name not in local_names:
         local_names.append(path.name)
-    _remember_known(config, path.name)
     return path.name
 
 
@@ -531,14 +737,13 @@ def top_up_tick(
     ``list_target`` строго в порядке манифеста. Для пункта волны:
 
     - есть на сервере → качаем в библиотеку (``mpd.update``), ставим в очередь;
-    - есть в библиотеке («известен» серверу) → подставляем оттуда;
+    - есть на диске → подставляем оттуда;
     - нет нигде → ждём волну, но не дольше ``wave_stall_seconds``; если сервер
       уже перешагнул пункт (есть файл следующего) — пропускаем сразу.
 
     Когда очередь полна — ``_drain_when_full`` сохраняет готовые файлы сервера в
-    библиотеку, чтобы новый заказ их не стёр. Скачанные названия попадают в
-    персистентный ``known.json`` (дедуп на сервере), а файлы удаляются после
-    проигрывания вне этого модуля.
+    библиотеку, чтобы новый заказ их не стёр. На сервер выкладывается СНИМОК
+    диска (``known.txt``, режим A) — сервер не качает то, что у нас уже есть.
 
     ``queue`` — адаптер с методами ``queue_files()`` (имена непотоковых треков
     очереди), ``add_local(name)`` (дописать в конец) и ``after_download()``
@@ -556,8 +761,14 @@ def top_up_tick(
     # на сервере) — сохраняем серверный листинг последнего такта.
     wave.set_available(server_audio)
 
+    local_names = local_audio_names(music_dir)
     text = fetcher.read_playlist_raw() or ""
     sig, titles = manifest_from_text(text, int(config.youtubot.wave_size))
+    # НОВАЯ волна: диск-совпадения (матч манифеста с локальной библиотекой) — в
+    # начало хвоста, чтобы забрать их первыми. При смене ``sig`` курсор и так
+    # сбрасывается. При НЕизменном ``sig`` порядок НЕ трогаем (иначе поедет курсор).
+    if sig != wave.read()[0]:
+        titles = disk_first_titles(titles, local_names)
     new_wave = wave.set_wave(sig, titles)
 
     target_raw = list_target
@@ -578,8 +789,9 @@ def top_up_tick(
         ),
     )
 
-    local_names = local_audio_names(music_dir)
-    known = _known_set(config)
+    # Режим A: серверу выкладываем снимок диска (пишем только при отличии).
+    # Так до сервера доходят УДАЛЕНИЯ из control._unlink_local/flush_pending_deletes.
+    _push_known(config, fetcher)
     _sig, titles_list, cursor, stall_since = wave.read()
     queue_names = [Path(n).name for n in queue.queue_files()]
     present = set(queue_names)
@@ -635,19 +847,9 @@ def top_up_tick(
         resolved = resolve_title(title, server_audio, local_names)
 
         if resolved is None:
-            if _title_is_known(known, title):
-                # Пункт уже был скачан ранее (дедуп известен серверу) — повторно
-                # он не приедет: ждать бесполезно, пропускаем сразу, чтобы волна
-                # дошла до конца и автопродление запросило новую.
-                log.info("Пункт волны пропущен (уже известен серверу): %r", title)
-                if _floor_blocked():
-                    _hold()
-                    break
-                _advance()
-                continue
-            if _later_file_exists(titles_list, cursor, server_audio):
-                # Файл следующего пункта уже приехал — текущий сервер пропустил.
-                log.info("Пункт волны пропущен (сервер его не качал): %r", title)
+            if _later_file_exists(titles_list, cursor, server_audio, local_names):
+                # Файл следующего пункта уже есть (сервер/диск) — текущий пропущен.
+                log.info("Пункт волны пропущен (файла текущего нет): %r", title)
                 if _floor_blocked():
                     _hold()
                     break

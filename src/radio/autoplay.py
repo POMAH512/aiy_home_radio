@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import stations as station_catalog
 from .config import Config
-from .order import local_audio_names, playable_tail
+from .order import disk_known_titles, local_audio_names, playable_tail
 from .yt_fetcher import YtFetcher, server_request_pending
 
 log = logging.getLogger(__name__)
@@ -123,6 +123,11 @@ class Autoplay:
         self._fallback_active = False
         self._last_channel_mtime: Optional[float] = None
         self._last_progress_at = 0.0
+        #: Когда впервые заметили незабранные серверные файлы (для форс-запроса).
+        self._last_untaken_at: Optional[float] = None
+        #: ``sig`` волны на момент последнего отправленного запроса (``None`` —
+        #: запроса ещё не было). Смена sig = сервер ответил, окно снимаем.
+        self._request_sig: Optional[str] = None
         self._load_state()
 
     # --- одна проверка ----------------------------------------------------
@@ -241,6 +246,28 @@ class Autoplay:
         """Отправляет ``request.txt`` с сидом, когда волна/сервер исчерпаны."""
         cfg = self._cfg
         now = self._clock()
+
+        # Хвост считаем ДО проверок окна ожидания и кулдауна. Если волна принесла
+        # играбельные пункты (``playable`` непусто) — значит она ПРИШЛА, снимаем
+        # окно ``_pending_until`` сразу, иначе следующий заказ запаздывает на
+        # ``pending_seconds``. Если сервер молчит и хвост не наполняется — окно
+        # остаётся (повтор не раньше ``pending_seconds``, не по таймеру).
+        try:
+            local_names = local_audio_names(cfg.paths.music_dir)
+        except Exception as exc:  # noqa: BLE001 - каталог может отсутствовать
+            log.debug("autoplay: не удалось прочитать библиотеку: %s", exc)
+            local_names = []
+        playable = playable_tail(self._wave, self._wave.available(), local_names)
+        remaining = self._wave.remaining()
+        cur_sig = self._wave.read()[0]
+        if playable:
+            # Волна пришла и принесла играбельные пункты — окно больше не нужно.
+            self._pending_until = 0.0
+        if self._request_sig is not None and cur_sig != self._request_sig:
+            # Сервер ответил: манифест сменился (``sig`` другой), даже если топ-ап
+            # уже разобрал хвост в очередь (``playable`` пуст) — окно снимаем.
+            self._pending_until = 0.0
+
         if now < self._pending_until:
             return
         if now - self._last_request_at < cfg.autoplay.cooldown_seconds:
@@ -250,25 +277,15 @@ class Autoplay:
         if seed is None or not self._seed_allowed(seed, now):
             return
 
-        margin = int(
-            getattr(cfg.autoplay, "request_margin", cfg.autoplay.server_refill_at)
-        )
-        # Резерв: сколько треков ещё можно взять прямо сейчас — уже стоящие в
-        # живой очереди MPD плюс играбельный хвост волны. Пока резерва больше
-        # margin, новую волну не заказываем: «реквест вперёд, забор потом».
-        try:
-            queued = len(self._controller.queue_files())
-        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-            log.debug("autoplay: не удалось прочитать очередь: %s", exc)
-            queued = 0
-        try:
-            local_names = local_audio_names(cfg.paths.music_dir)
-        except Exception as exc:  # noqa: BLE001 - каталог может отсутствовать
-            log.debug("autoplay: не удалось прочитать библиотеку: %s", exc)
-            local_names = []
-        reserve = queued + len(
-            playable_tail(self._wave, self._wave.available(), local_names)
-        )
+        # Легаси-правило: заказываем ТОЛЬКО когда хвост исчерпан — от курсора не
+        # осталось ни одного пункта манифеста (в т.ч. нерезолвимых «обещаний»).
+        # Пока в хвосте хоть что-то есть — не сжигаем его новым заказом (буфер
+        # может опустеть и заиграет fallback — это ожидаемо).
+        if remaining:
+            log.debug(
+                "autoplay: хвост ещё не исчерпан (%s пунктов) — жду", len(remaining)
+            )
+            return
 
         fetcher = None
         try:
@@ -277,20 +294,31 @@ class Autoplay:
             untaken = sum(
                 1 for n in files if Path(n).suffix.lower() in _SERVER_AUDIO_EXTS
             )
-            # сервер при новой пачке СТИРАЕТ обменную папку — ждём, пока разберут.
+            # сервер при новой пачке СТИРАЕТ обменную папку — обычно ждём, пока
+            # разберут незабранный остаток. Но если он недоставляемый и висит
+            # дольше ``request_stale_seconds`` — заказываем всё равно, иначе один
+            # файл блокирует продление навсегда.
             if untaken > 0:
-                log.debug("autoplay: на сервере ещё %s незабранных — жду фетчер", untaken)
-                return
-            if reserve > margin:
-                log.debug(
-                    "autoplay: резерв ещё %s треков (> %s) — жду", reserve, margin
+                if self._last_untaken_at is None:
+                    self._last_untaken_at = now
+                if now - self._last_untaken_at < cfg.autoplay.request_stale_seconds:
+                    log.debug(
+                        "autoplay: на сервере ещё %s незабранных — жду фетчер", untaken
+                    )
+                    return
+                log.warning(
+                    "autoplay: незабранные висят > %.0f c — заказываю всё равно",
+                    cfg.autoplay.request_stale_seconds,
                 )
-                return
+            else:
+                self._last_untaken_at = None
             if server_request_pending(fetcher, cfg.youtubot.request_filename):
                 if not self._stale_request(fetcher, now):
                     log.debug("autoplay: request.txt уже висит — не мешаю")
                     return
                 log.warning("autoplay: request.txt протух — повторяю запрос")
+            # Режим A: вместе с запросом обновляем снимок диска (known.txt).
+            fetcher.write_known(disk_known_titles(cfg.paths.music_dir))
             fetcher.write_request(seed)
         except Exception as exc:  # noqa: BLE001 - сервер внешний
             log.debug("autoplay: запрос пропущен: %s", exc)
@@ -304,6 +332,7 @@ class Autoplay:
 
         self._last_request_at = now
         self._pending_until = now + cfg.autoplay.pending_seconds
+        self._request_sig = cur_sig
         self._seeds[seed] = now
         self._save_state()
         self._wave.set_pending(True, ttl=cfg.autoplay.pending_seconds)

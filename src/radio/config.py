@@ -214,9 +214,11 @@ class AutoplayConfig:
     poll_interval: float = 30.0
     #: Запросить новую пачку, когда в обменной папке осталось <= N незабранных аудио.
     server_refill_at: int = 1
-    #: Заказывать новую волну, пока играбельного материала остаётся не больше
-    #: этого числа треков («реквест вперёд, забор потом»; legacy default 1).
-    request_margin: int = 1
+    #: Заказ уходит ТОЛЬКО когда хвост исчерпан: от курсора не осталось ни
+    #: одного пункта манифеста (включая нерезолвимые «обещания»). Строгое
+    #: легаси-правило, буфер MPD не учитывается. Ручка оставлена для
+    #: совместимости конфигурации; ``0`` = заказ по факту исчерпания хвоста.
+    request_margin: int = 0
     #: Не чаще одного автозапроса за N секунд.
     cooldown_seconds: float = 180.0
     #: Не повторять один и тот же сид чаще, чем раз в N секунд.
@@ -412,9 +414,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         list_target=int(autoplay_data.get("list_target", 3)),
         poll_interval=float(autoplay_data.get("poll_interval", 30.0)),
         server_refill_at=int(autoplay_data.get("server_refill_at", 1)),
-        request_margin=int(
-            autoplay_data.get("request_margin", int(autoplay_data.get("server_refill_at", 1)))
-        ),
+        request_margin=int(autoplay_data.get("request_margin", 0)),
         cooldown_seconds=float(autoplay_data.get("cooldown_seconds", 180.0)),
         seed_cooldown_seconds=float(
             autoplay_data.get("seed_cooldown_seconds", 1800.0)
