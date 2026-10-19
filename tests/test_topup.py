@@ -21,6 +21,7 @@ def make_config(
     stall=120.0,
     stale=1800.0,
     list_target=3,
+    request_margin=1,
     delete=True,
 ):
     """Минимальный конфиг (duck-typed) для order.top_up_tick."""
@@ -45,6 +46,8 @@ def make_config(
             poll_interval=30.0,
             wave_stall_seconds=stall,
             request_stale_seconds=stale,
+            request_margin=request_margin,
+            server_refill_at=1,
         ),
     )
 
@@ -196,7 +199,7 @@ def test_topup_skips_item_when_later_server_file_exists(tmp_path) -> None:
 
 
 def test_topup_stall_then_skips_remainder(tmp_path) -> None:
-    """Нет файлов сервера: ждём окно, затем пропускаем весь остаток манифеста."""
+    """Нет файлов сервера: ждём окно, затем пропускаем, но хвост не вычищаем."""
     cfg = make_config(tmp_path, list_target=3, stall=120.0)
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(
@@ -213,7 +216,9 @@ def test_topup_stall_then_skips_remainder(tmp_path) -> None:
     wave.set_stall(time.time() - 999)  # имитируем истечение окна
     second = top_up_tick(cfg, wave, fetcher, queue)
     assert second["added"] == []
-    assert wave.read()[2] == 2  # остаток пропущен разом, без зависания
+    # «Пол»: без входящей волны последний пункт остаётся в хвосте (курсор len-1).
+    assert wave.read()[2] == 1
+    assert len(wave.remaining()) == 1
 
 
 def test_topup_incoming_waits_within_stale_window(tmp_path) -> None:
@@ -235,7 +240,7 @@ def test_topup_incoming_waits_within_stale_window(tmp_path) -> None:
 
 
 def test_topup_stale_request_unblocks_and_skips(tmp_path) -> None:
-    """Сервер молчит дольше request_stale_seconds — не виснем, пропускаем остаток."""
+    """Сервер молчит дольше request_stale_seconds — не виснем, двигаем по одному."""
     cfg = make_config(tmp_path, list_target=3, stale=1800.0)
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(
@@ -251,7 +256,8 @@ def test_topup_stale_request_unblocks_and_skips(tmp_path) -> None:
 
     assert result["added"] == []
     _sig, titles, cursor, _stall = wave.read()
-    assert cursor == len(titles)  # остаток пропущен, бесконечного ожидания нет
+    # Входящая волна снимает пол: протухший остаток досчитывается до конца.
+    assert cursor == len(titles)
     assert wave.remaining() == []
 
 
@@ -291,6 +297,64 @@ def test_topup_stale_request_partial_files_picked_up(tmp_path) -> None:
 
     # Файл доехал позже — страховочный путь забирает его вне манифеста.
     fetcher.server.append("Late.ogg")
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Late.ogg"]
+    assert queue.files == ["Late.ogg"]
+
+
+def test_topup_holds_last_item_without_request(tmp_path) -> None:
+    """Без входящей волны последний (недоступный) пункт НЕ пропускается навсегда."""
+    cfg = make_config(tmp_path, list_target=3, stall=120.0)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Only", server_files=[], request_present=False
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+    wave.set_stall(time.time() - 999)  # окно истекло
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == []
+    # Пол: единственный пункт остаётся в хвосте, курсор не доходит до конца.
+    assert wave.read()[2] == 0
+    assert wave.remaining() == ["Only"]
+
+
+def test_topup_floor_lifted_when_wave_incoming(tmp_path) -> None:
+    """Входящая волна снимает пол — последний пункт уходит (курсор в конце)."""
+    cfg = make_config(tmp_path, list_target=3, stale=1800.0)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Only", server_files=[], request_present=True
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)  # открывает окно (stall)
+    wave.set_stall(time.time() - 3600)  # протухло
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == []
+    assert wave.read()[2] == 1  # len(titles) == 1 — пол снят входящей волной
+    assert wave.remaining() == []
+
+
+def test_topup_late_server_file_still_picked_up_with_floor(tmp_path) -> None:
+    """Даже с удержанным хвостом поздно приехавший серверный файл забирается."""
+    cfg = make_config(tmp_path, list_target=3, stall=120.0)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Missing One\nMissing Two", server_files=[], request_present=False
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+    wave.set_stall(time.time() - 999)
+    top_up_tick(cfg, wave, fetcher, queue)
+    assert wave.read()[2] == 1  # пол держит последний пункт
+
+    fetcher.server.append("Late.ogg")  # файл доехал после скипа
     result = top_up_tick(cfg, wave, fetcher, queue)
 
     assert result["added"] == ["Late.ogg"]

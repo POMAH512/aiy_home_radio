@@ -133,6 +133,21 @@ def resolve_title(
     return None
 
 
+def playable_tail(wave, server_files: List[str], local_names: List[str]) -> List[str]:
+    """Незабранные пункты волны, для которых реально есть играбельный файл.
+
+    В отличие от :meth:`WaveState.remaining` считает ТОЛЬКО пункты, которые
+    можно взять прямо сейчас (локально или с сервера). Это «резерв»
+    автопродления: пока он не исчерпан, новую волну не заказываем.
+    """
+    _sig, titles, cursor, _stall = wave.read()
+    return [
+        title
+        for title in titles[cursor:]
+        if resolve_title(title, server_files, local_names) is not None
+    ]
+
+
 def match_library(query: str, names: List[str], limit: int = 0) -> List[str]:
     """Подбирает имена локальных аудиофайлов под текст заказа.
 
@@ -585,6 +600,36 @@ def top_up_tick(
             "drained": drained,
         }
 
+    incoming_cache: Optional[bool] = None
+
+    def _incoming() -> bool:
+        """Дешёвая проверка «волна едет» с кэшем на такт (SFTP не дёргаем зря)."""
+        nonlocal incoming_cache
+        if incoming_cache is None:
+            incoming_cache = _wave_incoming(wave, fetcher, config)
+        return incoming_cache
+
+    def _floor_blocked(n: int = 1) -> bool:
+        """«Пол»: сдвиг опустошил бы хвост, а волна не едет (нет request/pending).
+
+        Последний пункт манифеста держим в хвосте — это «приглашение»
+        автопродлению заказать новую волну. Входящая волна пол снимает.
+        """
+        return cursor + n >= len(titles_list) and not _incoming()
+
+    def _hold() -> None:
+        """Отмечает момент «упёрлись в пол» (если ещё не отмечен)."""
+        if stall_since is None:
+            wave.set_stall(now)
+
+    def _advance(n: int = 1, reset_stall: bool = True) -> None:
+        """Безусловно двигает курсор на ``n`` (вызывать, только если пол не мешает)."""
+        nonlocal cursor, stall_since
+        cursor += n
+        wave.advance(n)
+        if reset_stall:
+            stall_since = None
+
     while need > 0 and cursor < len(titles_list):
         title = titles_list[cursor]
         resolved = resolve_title(title, server_audio, local_names)
@@ -595,18 +640,20 @@ def top_up_tick(
                 # он не приедет: ждать бесполезно, пропускаем сразу, чтобы волна
                 # дошла до конца и автопродление запросило новую.
                 log.info("Пункт волны пропущен (уже известен серверу): %r", title)
-                cursor += 1
-                wave.advance(1)
-                stall_since = None
+                if _floor_blocked():
+                    _hold()
+                    break
+                _advance()
                 continue
             if _later_file_exists(titles_list, cursor, server_audio):
                 # Файл следующего пункта уже приехал — текущий сервер пропустил.
                 log.info("Пункт волны пропущен (сервер его не качал): %r", title)
-                cursor += 1
-                wave.advance(1)
-                stall_since = None
+                if _floor_blocked():
+                    _hold()
+                    break
+                _advance()
                 continue
-            if _wave_incoming(wave, fetcher, config):
+            if _incoming():
                 # Волна «едет» (pending или висит request.txt) — ждём, но не
                 # бесконечно: сервер, молчащий дольше stale_limit (например
                 # «ничего не скачал; keeping request for retry»), считаем
@@ -622,18 +669,19 @@ def top_up_tick(
                 # fall through (без continue): ниже сработает ветка stall/пропуска,
                 # где stall_since уже стар и окно истекло немедленно.
             if not server_audio:
-                # Файлов сервера нет: ждём окно, затем пропускаем весь остаток.
+                # Файлов сервера нет: ждём окно, затем пропускаем ПО ОДНОМУ
+                # пункту (весь остаток разом не вычищаем — волна не опустеет).
                 if stall_since is None:
                     wave.set_stall(now)
                     break
                 if now - stall_since < stall_limit:
                     break
-                remaining = len(titles_list) - cursor
-                if remaining > 0:
-                    wave.advance(remaining)
-                cursor = len(titles_list)
-                wave.set_stall(None)
-                stall_since = None
+                if _floor_blocked():
+                    _hold()
+                    break
+                # stall_since НЕ сбрасываем: если волна едет — за такт дойдём до
+                # конца манифеста; если нет — пол удержит последний пункт.
+                _advance(reset_stall=False)
                 continue
             if stall_since is None:
                 wave.set_stall(now)
@@ -641,18 +689,17 @@ def top_up_tick(
             if now - stall_since < stall_limit:
                 break
             log.info("Пункт волны пропущен (нет нигде): %r", title)
-            cursor += 1
-            wave.advance(1)
-            stall_since = None
+            if _floor_blocked():
+                _hold()
+                break
+            _advance(reset_stall=False)
             continue
 
         kind, name = resolved
         local_name = Path(name).name
         if local_name in present or name in present:
-            # Уже стоит в очереди — добавлять нечего.
-            cursor += 1
-            wave.advance(1)
-            stall_since = None
+            # Уже стоит в очереди — добавлять нечего. Пункт забран: пол не мешает.
+            _advance()
             continue
 
         if kind == "disk":
@@ -675,9 +722,7 @@ def top_up_tick(
         if not ok:
             if local_name in [Path(n).name for n in queue.queue_files()]:
                 present.add(local_name)  # трек уже в очереди — не сбой
-                cursor += 1
-                wave.advance(1)
-                stall_since = None
+                _advance()
                 continue
             wave.set_stall(now)
             break
@@ -685,12 +730,11 @@ def top_up_tick(
         present.add(local_name)
         added.append(local_name)
         need -= 1
-        cursor += 1
-        wave.advance(1)
-        stall_since = None
+        _advance()
 
-    # Страховка: манифест кончился, а на сервере остались готовые файлы — забираем.
-    if need > 0 and cursor >= len(titles_list):
+    # Страховка: на сервере остались готовые файлы, а очередь не полна — забираем
+    # (в т.ч. когда хвост удержан «полом» и курсор не дошёл до конца манифеста).
+    if need > 0 and (cursor >= len(titles_list) or server_audio):
         for name in sorted(server_audio):
             if need <= 0:
                 break

@@ -14,7 +14,9 @@ from radio import wave_store
 from radio import order as order_module
 from radio.order import (
     is_error_manifest,
+    local_audio_names,
     manifest_from_text,
+    playable_tail,
     submit_order,
     sync_tick,
     top_up_tick,
@@ -332,6 +334,31 @@ def test_wave_payload_keeps_local_titles(tmp_path) -> None:
     (music / "Alpha.ogg").write_bytes(b"x")
 
     assert wave_payload(cfg, wave) == [{"title": "Alpha", "source": "disk"}]
+
+
+def test_playable_tail_counts_only_resolvable(tmp_path) -> None:
+    """``playable_tail`` считает только пункты, для которых реально есть файл."""
+    cfg = make_config(tmp_path)
+    wave = WaveState(tmp_path / "ws.json")
+    wave.set_wave("s", ["Alpha", "Beta", "Gamma"])
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True)
+    (music / "Beta.ogg").write_bytes(b"x")
+
+    tail = playable_tail(wave, ["Alpha.ogg"], local_audio_names(music))
+
+    # Alpha — с сервера, Beta — с диска; Gamma — обещание без файла (не считается).
+    assert tail == ["Alpha", "Beta"]
+
+
+def test_playable_tail_respects_cursor(tmp_path) -> None:
+    """``playable_tail`` смотрит от текущего курсора, а не с начала волны."""
+    cfg = make_config(tmp_path)
+    wave = WaveState(tmp_path / "ws.json")
+    wave.set_wave("s", ["Alpha", "Beta"])
+    wave.advance(1)
+
+    assert playable_tail(wave, ["Alpha.ogg", "Beta.ogg"], []) == ["Beta"]
 
 
 # --- known.txt (вся библиотека) -------------------------------------------

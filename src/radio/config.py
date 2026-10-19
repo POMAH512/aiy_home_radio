@@ -214,6 +214,9 @@ class AutoplayConfig:
     poll_interval: float = 30.0
     #: Запросить новую пачку, когда в обменной папке осталось <= N незабранных аудио.
     server_refill_at: int = 1
+    #: Заказывать новую волну, пока играбельного материала остаётся не больше
+    #: этого числа треков («реквест вперёд, забор потом»; legacy default 1).
+    request_margin: int = 1
     #: Не чаще одного автозапроса за N секунд.
     cooldown_seconds: float = 180.0
     #: Не повторять один и тот же сид чаще, чем раз в N секунд.
@@ -409,6 +412,9 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         list_target=int(autoplay_data.get("list_target", 3)),
         poll_interval=float(autoplay_data.get("poll_interval", 30.0)),
         server_refill_at=int(autoplay_data.get("server_refill_at", 1)),
+        request_margin=int(
+            autoplay_data.get("request_margin", int(autoplay_data.get("server_refill_at", 1)))
+        ),
         cooldown_seconds=float(autoplay_data.get("cooldown_seconds", 180.0)),
         seed_cooldown_seconds=float(
             autoplay_data.get("seed_cooldown_seconds", 1800.0)
@@ -598,6 +604,8 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.autoplay.poll_interval = float(get("RADIO_AUTOPLAY_POLL_INTERVAL"))
     if get("RADIO_AUTOPLAY_SERVER_REFILL_AT"):
         cfg.autoplay.server_refill_at = int(get("RADIO_AUTOPLAY_SERVER_REFILL_AT"))
+    if get("RADIO_AUTOPLAY_REQUEST_MARGIN"):
+        cfg.autoplay.request_margin = int(get("RADIO_AUTOPLAY_REQUEST_MARGIN"))
     if get("RADIO_AUTOPLAY_COOLDOWN_SECONDS"):
         cfg.autoplay.cooldown_seconds = float(get("RADIO_AUTOPLAY_COOLDOWN_SECONDS"))
     if get("RADIO_AUTOPLAY_SEED_COOLDOWN_SECONDS"):
