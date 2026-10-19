@@ -49,6 +49,10 @@ class Controller(ABC):
         """Следующий трек/станция."""
 
     @abstractmethod
+    def prev(self) -> None:
+        """Предыдущий трек/станция."""
+
+    @abstractmethod
     def toggle_source(self) -> None:
         """Переключить источник радио/плейлист."""
 
@@ -164,6 +168,10 @@ class RadioController(Controller):
         """Следующая станция по кругу (плоский порядок каталога)."""
         self._cycle_station(1)
 
+    def prev_station(self) -> None:
+        """Предыдущая станция по кругу (плоский порядок каталога)."""
+        self._cycle_station(-1)
+
     def play_playlist(self, name: Optional[str] = None) -> None:
         """Возврат к «Моему плейлисту»: снять потоки и играть локальные треки.
 
@@ -265,12 +273,67 @@ class RadioController(Controller):
         под одним замком, чтобы параллельный фоновый такт не вклинился между ними.
         """
         with self.mpd.locked():
+            if not self.mpd.queue():
+                # Очередь пуста (consume доел последний трек): MPD на ``next``
+                # без плейлиста отвечает ошибкой — выходим тихо, топ-ап наполнит
+                # очередь в следующем такте.
+                return
             left = self._current_basename()
             self.mpd.next()
             if not left:
                 return
             if left != self._current_basename():
                 self.mpd.delete_file(left)
+
+    def prev(self) -> None:
+        """Предыдущий трек (плейлист) или станция (радио)."""
+        if self.source == SOURCE_PLAYLIST:
+            self._rewind_playlist()
+        else:
+            self.prev_station()
+
+    def _rewind_playlist(self) -> None:
+        """«Назад» в плейлисте: последний трек буфера переезжает в начало.
+
+        Буфер кольцевой, поэтому «предыдущий» — последняя локальная запись после
+        играющей. Прежний играющий трек убираем (файл исчезает сразу), как при
+        переходе вперёд. Если позади играющей записи нет (в буфере одна песня) —
+        ничего не делаем: кнопка «назад» в этом состоянии неактивна. Всё — под
+        одним замком, без MPD-команды ``previous``.
+        """
+        with self.mpd.locked():
+            entries = self.playlist_queue()
+            playing_index = next(
+                (i for i, entry in enumerate(entries) if entry.get("playing")),
+                None,
+            )
+            if playing_index is None:
+                return
+            after = entries[playing_index + 1 :]
+            if not after:
+                # В буфере одна песня: перематывать некуда, ничего не трогаем
+                # (иначе при consume=1 MPD удалит её из очереди).
+                return
+            target = after[-1]
+            target_file = target["file"]
+            target_pos = next(
+                (
+                    item.get("pos")
+                    for item in self.mpd.queue()
+                    if str(item.get("file") or "") == target_file
+                    and item.get("pos") is not None
+                ),
+                None,
+            )
+            if target_pos is None:
+                return
+            prev = self._current_basename()
+            self.mpd.move(int(target_pos), 0)
+            self.mpd.play_pos(0)
+            if prev and prev != self._current_basename():
+                self.mpd.delete_file(prev)
+                self._unlink_local(prev)
+                log.info("Назад: играет последний трек буфера: %s", target["name"])
 
     def _current_basename(self) -> str:
         """Имя файла текущего трека MPD (поток тоже; ``""`` если неизвестно)."""

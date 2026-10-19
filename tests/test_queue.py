@@ -18,6 +18,7 @@ class FakeMPD:
         self._playing = playing if playing is not None else (self._queue[0] if self._queue else None)
         self.consume_enabled = None
         self.deleted = []
+        self.ops = []
 
     # lifecycle
     def locked(self):
@@ -38,10 +39,12 @@ class FakeMPD:
     def move(self, from_pos, to_pos):
         item = self._queue.pop(from_pos)
         self._queue.insert(to_pos, item)
+        self.ops.append(("move", from_pos, to_pos))
 
     def play_pos(self, pos):
         if 0 <= pos < len(self._queue):
             self._playing = self._queue[pos]
+        self.ops.append(("play_pos", pos))
 
     def purge_streams(self):
         kept = [f for f in self._queue if not f.startswith(("http://", "https://"))]
@@ -90,6 +93,7 @@ class FakeMPD:
         self._queue = kept
         if removed:
             self.deleted.append(name)
+            self.ops.append(("delete_file", name))
         return removed
 
 
@@ -147,6 +151,55 @@ def test_next_deletes_left_track(tmp_path) -> None:
 
     assert ctrl.mpd.current()["file"] == "b.ogg"
     assert [e["file"] for e in ctrl.mpd.queue()] == ["b.ogg", "c.ogg"]
+
+
+def test_prev_orders_plays_last_and_drops_current(tmp_path) -> None:
+    """«Назад»: последний трек буфера переезжает в начало, текущий удаляется."""
+    ctrl = _controller(tmp_path, ["A.ogg", "B.ogg", "C.ogg"])
+    ctrl.mpd = FakeMPD(queue=["A.ogg", "B.ogg", "C.ogg"], playing="A.ogg")
+    ctrl.source = SOURCE_PLAYLIST
+
+    ctrl.prev()
+
+    assert ("move", 2, 0) in ctrl.mpd.ops
+    assert ("play_pos", 0) in ctrl.mpd.ops
+    assert ("delete_file", "A.ogg") in ctrl.mpd.ops
+    assert ctrl.mpd.current()["file"] == "C.ogg"
+    assert [e["file"] for e in ctrl.mpd.queue()] == ["C.ogg", "B.ogg"]
+
+    music = ctrl.playlist.music_dir
+    assert not (music / "A.ogg").exists()  # прежний играющий удалён
+    assert (music / "B.ogg").exists()
+    assert (music / "C.ogg").exists()
+
+
+def test_prev_orders_single_track_is_noop(tmp_path) -> None:
+    """Единственный трек буфера: «назад» ничего не делает (ни команд, ни удалений)."""
+    ctrl = _controller(tmp_path, ["A.ogg"])
+    ctrl.mpd = FakeMPD(queue=["A.ogg"], playing="A.ogg")
+    ctrl.source = SOURCE_PLAYLIST
+
+    ctrl.prev()
+
+    assert ctrl.mpd.ops == []
+    assert ctrl.mpd.deleted == []
+    assert ctrl.mpd.current()["file"] == "A.ogg"
+    assert [e["file"] for e in ctrl.mpd.queue()] == ["A.ogg"]
+    assert (ctrl.playlist.music_dir / "A.ogg").exists()
+
+
+def test_next_on_empty_queue_is_noop(tmp_path) -> None:
+    """Пустая очередь: «вперёд» тихо ничего не делает (MPD на пустом плейлисте падает)."""
+    ctrl = _controller(tmp_path, ["a.ogg"])
+    ctrl.mpd = FakeMPD(queue=[], playing=None)
+    ctrl.source = SOURCE_PLAYLIST
+    called = []
+    ctrl.mpd.next = lambda: called.append(True)  # type: ignore[method-assign]
+
+    ctrl.next()
+
+    assert called == []
+    assert ctrl.mpd.queue() == []
 
 
 def test_queue_order_and_playing_flag(tmp_path) -> None:

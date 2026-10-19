@@ -488,3 +488,32 @@ def test_api_orders_reports_deferred_count(tmp_path) -> None:
     assert payload["deferred"] == 1
     assert "items" in payload  # структуру items не трогали
 
+
+# --- /api/now: доступность «назад» ---------------------------------------
+
+def test_now_single_local_has_no_prev(tmp_path) -> None:
+    """Одна песня в буфере: «назад» недоступен, «вперёд» тоже."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg"], playing="A.ogg")
+    # Текущий индекс известен (song=0), как в реальном MPD.
+    controller.mpd.status = lambda: {"state": "play", "song": 0, "volume": "40"}
+
+    now = app.test_client().get("/api/now").get_json()
+
+    assert now["source"] == "song"
+    assert now["has_prev"] is False
+    assert now["has_next"] is False
+
+
+def test_now_two_locals_have_prev(tmp_path) -> None:
+    """Две локальные записи: «назад» в кольцевом буфере доступен."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD(queue=["A.ogg", "B.ogg"], playing="A.ogg")
+    controller.mpd.status = lambda: {"state": "play", "song": 0, "volume": "40"}
+
+    now = app.test_client().get("/api/now").get_json()
+
+    assert now["source"] == "song"
+    assert now["has_prev"] is True
+    assert now["has_next"] is True
+

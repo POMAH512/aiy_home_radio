@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from radio import control as control_mod
+from radio import stations as station_catalog
 from radio.config import Config
 from radio.control import SOURCE_PLAYLIST, SOURCE_RADIO, RadioController
 from radio.tts import TTSError
@@ -235,6 +236,21 @@ def test_next_in_radio_plays_station() -> None:
     )
     assert ctrl.mpd.consumed and ctrl.mpd.consumed[0] is True
     assert False not in ctrl.mpd.consumed
+
+
+def test_prev_orders_radio_is_prev_station() -> None:
+    """«Назад» на радио переключает на предыдущую станцию каталога."""
+    assert station_catalog.STATIONS  # каталог не пуст
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.station_id = station_catalog.STATIONS[0].id
+
+    ctrl.prev()
+
+    assert ctrl.station_id == station_catalog.STATIONS[-1].id
+    assert any(
+        isinstance(op, tuple) and op[0] == "play_stream" for op in ctrl.mpd.ops
+    )
 
 
 def test_begin_playlist_sets_source_and_enables_consume() -> None:

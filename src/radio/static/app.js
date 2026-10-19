@@ -21,7 +21,7 @@
   const $ = (id) => document.getElementById(id);
 
   const state = {
-    now: { state: "stop", volume: SAFE_DEFAULT_VOLUME, source: null, station_id: null, file: "", title: "", subtitle: "", has_next: false },
+    now: { state: "stop", volume: SAFE_DEFAULT_VOLUME, source: null, station_id: null, file: "", title: "", subtitle: "", has_next: false, has_prev: false },
     loaded: { radio: false },
     volumeTimer: null,
     activeTab: "radio",
@@ -136,6 +136,8 @@
     // Пока запрос управления в полёте — не трогаем disabled (см. setControlsBusy).
     if (!state.controlBusy) {
       $("btn-next").disabled = !now.has_next;
+      const prevBtn = $("btn-prev");
+      if (prevBtn) prevBtn.disabled = !now.has_prev;
     }
 
     if (!state.volumeTimer && typeof now.volume === "number" && now.volume >= 0) {
@@ -693,6 +695,7 @@
 
   function initControls() {
     $("btn-play-pause").addEventListener("click", togglePlayPause);
+    $("btn-prev").addEventListener("click", () => control("/api/prev"));
     $("btn-next").addEventListener("click", () => control("/api/next"));
     $("btn-weather").addEventListener("click", () => announce("weather"));
     $("btn-holidays").addEventListener("click", () => announce("holidays"));
@@ -703,12 +706,15 @@
   function setControlsBusy(busy) {
     state.controlBusy = busy;
     const next = $("btn-next");
+    const prev = $("btn-prev");
     const playPause = $("btn-play-pause");
     if (busy) {
       if (next) next.disabled = true;
+      if (prev) prev.disabled = true;
       if (playPause) playPause.disabled = true;
     } else {
       if (next) next.disabled = !state.now.has_next;
+      if (prev) prev.disabled = !state.now.has_prev;
       if (playPause) playPause.disabled = false;
     }
   }
