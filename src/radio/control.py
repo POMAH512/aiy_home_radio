@@ -809,6 +809,8 @@ class RadioController(Controller):
         или если это ПОСЛЕДНИЙ локальный трек (буфер нельзя оставить пустым): такой
         файл откладываем до появления замены (``_pending_delete``).
         """
+        if not getattr(self.config.youtubot, "remove_played_files", False):
+            return  # файлы остаются в библиотеке (размер держит LRU-вытеснение)
         base = Path(str(name)).name
         if not base or base.startswith(("http://", "https://")):
             return
@@ -835,6 +837,9 @@ class RadioController(Controller):
         только в очереди снова есть локальный трек — их можно удалить. Если трек
         вернулся в очередь или снова стал текущим — перестаём за ним следить.
         """
+        if not getattr(self.config.youtubot, "remove_played_files", False):
+            self._pending_delete = []
+            return
         if not self._pending_delete:
             return
         try:
@@ -857,6 +862,9 @@ class RadioController(Controller):
         """Удаляет файл локального трека из каталога (транзитный буфер)."""
         base = Path(str(name)).name
         if not base or base.startswith(("http://", "https://")):
+            return
+        if not getattr(self.config.youtubot, "remove_played_files", False):
+            log.debug("Проигранное оставлено на диске: %s", base)
             return
         target = Path(self.playlist.music_dir) / base
         try:

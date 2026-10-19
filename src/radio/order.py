@@ -26,7 +26,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import library
 from .wave import WaveState
@@ -91,6 +91,40 @@ def local_audio_names(music_dir: Path) -> List[str]:
         for path in music_dir.iterdir()
         if path.is_file() and path.suffix.lower() in AUDIO_EXTS
     )
+
+
+def local_refill_names(
+    music_dir: Path,
+    queued: Iterable[str],
+    history: Dict[str, float],
+    limit: int,
+) -> List[str]:
+    """Файлы библиотеки для добора в буфер: сначала самые «забытые» (LRU).
+
+    ``queued`` — имена, которые уже стоят в очереди MPD (их не предлагаем),
+    ``history`` — {имя: ts} из play_history.json; при отсутствии метки берём mtime.
+    """
+    if limit <= 0:
+        return []
+    queued_names = {Path(str(name)).name for name in queued}
+    names = [
+        name
+        for name in local_audio_names(music_dir)
+        if Path(str(name)).name not in queued_names
+    ]
+
+    def sort_key(name: str) -> Tuple[float, str]:
+        base = Path(str(name)).name
+        ts = history.get(base)
+        if ts is None:
+            try:
+                ts = (Path(music_dir) / base).stat().st_mtime
+            except OSError:
+                ts = 0.0
+        return (float(ts), base)
+
+    names.sort(key=sort_key)
+    return names[: int(limit)]
 
 
 def known_titles(playlist) -> List[str]:
@@ -950,6 +984,30 @@ def top_up_tick(
                 added.append(saved)
                 need -= 1
                 _push_known(config, fetcher)
+
+    # Третий приоритет: манифест исчерпан и сервер молчит — добираем буфер из
+    # локальной библиотеки (самые «забытые» первыми). Курсор волны не двигаем.
+    if need > 0 and getattr(
+        getattr(config, "autoplay", None), "local_refill", True
+    ):
+        history = library.load_play_history(
+            library.history_path(config.paths.data_dir)
+        )
+        picks = local_refill_names(
+            music_dir, set(present) | set(added), history, need
+        )
+        for name in picks:
+            try:
+                queue.add_local(name)
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "Добор из библиотеки: не удалось добавить %r: %s", name, exc
+                )
+                break
+            present.add(name)
+            added.append(name)
+            need -= 1
+            log.info("Добор из библиотеки: %s", name)
 
     _finish_pending(wave, fetcher, config, added, new_wave)
     return {
