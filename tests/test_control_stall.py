@@ -65,6 +65,7 @@ def test_skip_playlist_is_atomic(tmp_path) -> None:
     ctrl.next()
 
     assert ctrl.mpd.log == [
+        "current",  # sync_source до входа в замок: сверяем флаг с фактом MPD
         "enter", "current", "next", "current", "delete_file", "exit",
     ]
     assert ctrl.mpd.playing == "b.ogg"

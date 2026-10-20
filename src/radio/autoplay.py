@@ -143,15 +143,34 @@ class Autoplay:
     # --- не оставляем тишину при непустой очереди -------------------------
 
     def _maybe_resume(self) -> None:
-        """Очередь не пуста, а плеер стоит — запустить первый трек.
+        """Плеер стоит — вернуть звук, не меняя выбранный пользователем источник.
 
         Не срабатывает, если пользователь сам нажал «стоп»/«пауза»
-        (``user_paused``), иначе автоматика спорила бы с человеком.
+        (``user_paused``), иначе автоматика спорила бы с человеком. Для радио
+        переподключаем ту же станцию (поток мог умереть из-за сети), для
+        плейлиста — возобновляем непустую очередь.
         """
+        sync = getattr(self._controller, "sync_source", None)
+        if callable(sync):
+            try:
+                sync()
+            except Exception as exc:  # noqa: BLE001 - фейки/MPD могут не уметь
+                log.debug("autoplay: синхронизация источника: %s", exc)
         if is_user_paused(self._cfg.paths.data_dir):
             return
         try:
             if self._controller.mpd.status().get("state") != "stop":
+                return
+            # Локальный импорт: control сам импортирует autoplay (нет цикла на старте).
+            from .control import SOURCE_RADIO
+
+            if getattr(self._controller, "source", None) == SOURCE_RADIO:
+                station_id = getattr(self._controller, "station_id", None)
+                if station_id is None:
+                    self._controller.play_station()
+                else:
+                    self._controller.play_station(station_id)
+                log.info("autoplay: радио стояло — переподключаю станцию")
                 return
             if not self._controller.queue_files():
                 return
@@ -383,6 +402,15 @@ class Autoplay:
         return False
 
     # --- состояние --------------------------------------------------------
+
+    def note_manual_source(self) -> None:
+        """Пользователь сам сменил источник — снимаем флаг fallback.
+
+        Иначе, когда в плейлисте появятся локальные треки, ``_maybe_fallback``
+        вернул бы воспроизведение к списку вопреки ручному выбору радио.
+        """
+        self._fallback_active = False
+        self._save_state()
 
     def _load_state(self) -> None:
         data = _read_state(self._path)

@@ -6,6 +6,8 @@ import contextlib
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from radio import control as control_mod
 from radio import stations as station_catalog
 from radio.config import Config
@@ -179,9 +181,18 @@ def test_speak_volume_is_current_plus_headroom() -> None:
     assert ctrl.tts.spoken == [("Погода", True, 60)]
 
 
-def test_speak_volume_clamped_to_100() -> None:
-    """Слишком высокая громкость MPD не даёт объявлению превысить 100%."""
+def test_speak_volume_clamped_to_announce_max() -> None:
+    """Громкость объявления не превышает ``announce_max`` (дефолт 60)."""
     ctrl = _controller()
+    ctrl.mpd._volume = 100
+    ctrl.speak("Праздник")
+    assert ctrl.tts.spoken == [("Праздник", True, 60)]
+
+
+def test_speak_volume_announce_max_configurable() -> None:
+    """``announce_max`` поднимает потолок громкости объявления."""
+    ctrl = _controller()
+    ctrl.config.audio.announce_max = 100
     ctrl.mpd._volume = 95
     ctrl.speak("Праздник")
     assert ctrl.tts.spoken == [("Праздник", True, 100)]
@@ -196,12 +207,13 @@ def test_speak_volume_headroom_configurable() -> None:
     assert ctrl.tts.spoken == [("Погода", True, 45)]
 
 
-def test_speak_volume_none_when_mpd_volume_unknown() -> None:
-    """MPD отдаёт -1 (нет микшера) — громкость объявления не задаём."""
+def test_speak_volume_safe_default_when_mpd_volume_unknown() -> None:
+    """MPD отдаёт -1 — безопасный дефолт 40 (``_safe_announce_volume``)."""
     ctrl = _controller()
     ctrl.mpd._volume = -1
     ctrl.speak("Погода")
-    assert ctrl.tts.spoken == [("Погода", True, None)]
+    assert ctrl.tts.spoken == [("Погода", True, 40)]
+    assert ctrl._safe_announce_volume() == 40
 
 
 # --- consume всегда включён (rpi держит его ON) ---------------------------
@@ -428,6 +440,186 @@ def test_is_announcing_true_during_play_sample(tmp_path) -> None:
 
     assert seen == [True]
     assert ctrl.is_announcing() is False
+
+
+def test_play_sample_uses_sample_volume_not_announce(tmp_path) -> None:
+    """Сэмпл расписания играет с ``audio.sample_volume`` (40), а не announce-громкостью."""
+    ctrl = _controller()
+    ctrl.mpd._volume = 90  # _announce_volume дал бы 60
+    sample = tmp_path / "ding.mp3"
+    sample.write_bytes(b"x")
+
+    ctrl.play_sample(sample)
+
+    assert ctrl.tts.spoken == [(None, True, 40)]
+
+
+def test_play_sample_volume_configurable_and_clamped(tmp_path) -> None:
+    """``sample_volume`` настраивается и клампится в 0..100."""
+    ctrl = _controller()
+    ctrl.config.audio.sample_volume = 75
+    sample = tmp_path / "ding.mp3"
+    sample.write_bytes(b"x")
+    ctrl.play_sample(sample)
+    assert ctrl.tts.spoken[-1][2] == 75
+
+    ctrl.config.audio.sample_volume = 250
+    ctrl.play_sample(sample)
+    assert ctrl.tts.spoken[-1][2] == 100
+
+
+def test_actual_source_syncs_radio_flag_to_local_file() -> None:
+    """Флаг radio, но MPD играет локальный файл → sync_source даёт playlist."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.mpd._current = "local.ogg"
+
+    assert ctrl.sync_source() == SOURCE_PLAYLIST
+    assert ctrl.source == SOURCE_PLAYLIST
+
+
+def test_toggle_after_sync_switches_radio_not_playlist() -> None:
+    """После sync ложный radio-флаг не уводит toggle_source в плейлист."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.mpd._current = "local.ogg"
+
+    ctrl.toggle_source()
+
+    assert any(
+        isinstance(op, tuple) and op[0] == "play_stream" for op in ctrl.mpd.ops
+    )
+    assert ctrl.source == SOURCE_RADIO
+
+
+def test_actual_source_syncs_playlist_flag_to_stream() -> None:
+    """Флаг playlist, но MPD играет поток → sync_source даёт radio."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.mpd._current = "https://stream.example/radio"
+
+    assert ctrl.sync_source() == SOURCE_RADIO
+    assert ctrl.source == SOURCE_RADIO
+
+
+def test_source_target_label_syncs_before_choice(monkeypatch) -> None:
+    """Плейлист играет, флаг radio → цель всё равно «Радио <станция>»."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.mpd._current = "local.ogg"
+    ctrl.station_id = station_catalog.STATIONS[1].id
+
+    assert ctrl.source_target_label() == (
+        "Радио %s" % station_catalog.STATIONS[1].name
+    )
+    assert ctrl.source == SOURCE_PLAYLIST
+
+
+def test_speak_current_syncs_before_speaking(monkeypatch) -> None:
+    """Поток играет, флаг playlist → speak_current говорит «Радио …»."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.mpd._current = "https://stream.example/radio"
+    ctrl.station_id = station_catalog.STATIONS[0].id
+    spoken = []
+    monkeypatch.setattr(ctrl, "speak", spoken.append)
+
+    ctrl.speak_current()
+
+    assert spoken == ["Радио %s" % station_catalog.STATIONS[0].name]
+    assert ctrl.source == SOURCE_RADIO
+
+
+def test_play_station_failure_restores_factual_source() -> None:
+    """play_stream упал → исключение наружу, source возвращён к playlist."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.mpd._current = "local.ogg"
+    ctrl.station_id = station_catalog.STATIONS[0].id
+
+    def boom(_url):
+        raise RuntimeError("Could not resolve host")
+
+    ctrl.mpd.play_stream = boom  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError):
+        ctrl.play_station(station_catalog.STATIONS[0].id)
+
+    assert ctrl.source == SOURCE_PLAYLIST
+    assert ctrl.mpd.current()["file"] == "local.ogg"
+
+
+def test_actual_source_returns_flag_when_mpd_current_fails() -> None:
+    """MPD недоступен — actual_source возвращает исходный флаг, не падает."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+
+    def boom():
+        raise RuntimeError("MPD недоступен")
+
+    ctrl.mpd.current = boom  # type: ignore[method-assign]
+
+    assert ctrl.actual_source() == SOURCE_RADIO
+
+
+def test_source_target_label_from_radio_is_playlist() -> None:
+    """Из радио toggle_source включит «Мой плейлист»."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    assert ctrl.source_target_label() == "Мой плейлист"
+
+
+def test_source_target_label_from_playlist_names_current_station() -> None:
+    """Из плейлиста — имя станции, которую реально выберет play_station()."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.station_id = station_catalog.STATIONS[1].id
+    assert ctrl.source_target_label() == (
+        "Радио %s" % station_catalog.STATIONS[1].name
+    )
+
+
+def test_source_target_label_playlist_falls_back_to_first_station() -> None:
+    """Без валидного id play_station() берёт первую станцию — её и называем."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.station_id = None
+    assert ctrl.source_target_label() == (
+        "Радио %s" % station_catalog.STATIONS[0].name
+    )
+    assert ctrl.station_id == station_catalog.STATIONS[0].id
+
+
+def test_speak_current_radio_names_station(monkeypatch) -> None:
+    """На радио speak_current говорит «Радио <название станции>»."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    ctrl.station_id = station_catalog.STATIONS[0].id
+    spoken = []
+    monkeypatch.setattr(ctrl, "speak", spoken.append)
+    ctrl.speak_current()
+    assert spoken == ["Радио %s" % station_catalog.STATIONS[0].name]
+
+
+def test_speak_current_playlist_says_playlist(monkeypatch) -> None:
+    """На плейлисте speak_current говорит «Плейлист»."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    spoken = []
+    monkeypatch.setattr(ctrl, "speak", spoken.append)
+    ctrl.speak_current()
+    assert spoken == ["Плейлист"]
+
+
+def test_speak_current_radio_without_station_says_radio(monkeypatch) -> None:
+    """Станция не определена — короткое «Радио» без имени."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_RADIO
+    monkeypatch.setattr(ctrl, "current_station", lambda: None)
+    spoken = []
+    monkeypatch.setattr(ctrl, "speak", spoken.append)
+    ctrl.speak_current()
+    assert spoken == ["Радио"]
 
 
 def test_play_sample_missing_file_is_not_announcing(tmp_path) -> None:

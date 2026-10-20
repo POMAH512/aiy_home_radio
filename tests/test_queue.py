@@ -190,6 +190,22 @@ def test_prev_orders_single_track_is_noop(tmp_path) -> None:
     assert (ctrl.playlist.music_dir / "A.ogg").exists()
 
 
+def test_next_single_local_track_is_noop(tmp_path) -> None:
+    """Одна локальная запись в буфере: «вперёд» ничего не удаляет и не меняет."""
+    ctrl = _controller(tmp_path, ["A.ogg"])
+    ctrl.mpd = FakeMPD(queue=["A.ogg"], playing="A.ogg")
+    ctrl.source = SOURCE_PLAYLIST
+
+    ctrl.next()
+
+    assert ctrl.mpd.ops == []
+    assert ctrl.mpd.deleted == []
+    assert ctrl.mpd.current()["file"] == "A.ogg"
+    assert [e["file"] for e in ctrl.mpd.queue()] == ["A.ogg"]
+    assert ctrl.source == SOURCE_PLAYLIST
+    assert (ctrl.playlist.music_dir / "A.ogg").exists()
+
+
 def test_next_on_empty_queue_is_noop(tmp_path) -> None:
     """Пустая очередь: «вперёд» тихо ничего не делает (MPD на пустом плейлисте падает)."""
     ctrl = _controller(tmp_path, ["a.ogg"])

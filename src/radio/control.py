@@ -99,12 +99,40 @@ class RadioController(Controller):
     # --- источники -------------------------------------------------------
 
     def current_station(self) -> Optional["station_catalog.Station"]:
-        """Текущая станция каталога (или первая, если id потерялся)."""
+        """Текущая станция каталога (или первая, если id неизвестен)."""
         station = station_catalog.by_id(self.station_id) if self.station_id else None
         if station is None and station_catalog.STATIONS:
             station = station_catalog.STATIONS[0]
             self.station_id = station.id
         return station
+
+    def actual_source(self) -> str:
+        """Источник по факту MPD: поток → radio, локальный файл → playlist.
+
+        ``self.source`` — это лишь последнее НАМЕРЕНИЕ (его выставляет UI/жесты),
+        а после сбоя ``play_stream`` оно может разойтись с реальностью. При
+        пустом/недоступном ``current()`` возвращаем текущий флаг, ничего не ломая.
+        """
+        try:
+            current = self.mpd.current() or {}
+            file = str(current.get("file") or "")
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось определить фактический источник: %s", exc)
+            return self.source
+        if not file:
+            return self.source
+        if file.startswith(("http://", "https://")):
+            return SOURCE_RADIO
+        return SOURCE_PLAYLIST
+
+    def sync_source(self) -> str:
+        """Приводит ``self.source`` к фактическому источнику MPD."""
+        actual = self.actual_source()
+        if actual != self.source:
+            log.info("Источник приведён к факту: %s → %s", self.source, actual)
+            self.source = actual
+        return self.source
+
 
     def _apply_consume(self) -> None:
         """Включает MPD ``consume`` (идемпотентно): проигранное само уходит.
@@ -144,7 +172,17 @@ class RadioController(Controller):
         # Станция ДОПИСЫВАЕТСЯ в очередь, НЕ стирая локальные треки «Моего
         # плейлиста» (rpi ``queue_ops.play_station``): прежние потоки уходят,
         # локальные остаются и продолжатся после станции.
-        self.mpd.play_stream(station.url)
+        # Станция переключается в эфире, но очередь очищаем «Мой
+        # плейлист» (rpi ``queue_ops.play_station``): удалять поток
+        # бессмысленно, а текущий трек останется в очереди до топ-апа.
+        try:
+            self.mpd.play_stream(station.url)
+        except Exception:
+            # play_stream не сработал (сеть/хост): флаг radio больше не
+            # соответствует факту — возвращаем его к тому, что реально играет,
+            # и пробрасываем ошибку вызывающей стороне.
+            self.sync_source()
+            raise
         self._set_user_paused(False)
         log.info("Играет станция: %s", station.name)
 
@@ -237,10 +275,26 @@ class RadioController(Controller):
 
     def toggle_source(self) -> None:
         """Переключает источник: radio <-> playlist."""
+        self.sync_source()
         if self.source == SOURCE_RADIO:
             self.play_playlist()
         else:
             self.play_station()
+
+    def source_target_label(self) -> str:
+        """Что заиграет после :meth:`toggle_source`, словами для озвучки.
+
+        Из радио переключаемся на «Мой плейлист», из плейлиста — на станцию,
+        которую выберет ``play_station()`` (``current_station()``: текущий id
+        либо первая станция каталога). Выбор не меняет состояние, кроме той же
+        нормализации ``station_id``, что делает и сам ``play_station()``.
+        """
+        self.sync_source()
+        if self.source == SOURCE_RADIO:
+            return "Мой плейлист"
+        station = self.current_station()
+        name = getattr(station, "name", None) if station is not None else None
+        return f"Радио {name}" if name else "Радио"
 
     # --- базовое управление ---------------------------------------------
 
@@ -261,6 +315,7 @@ class RadioController(Controller):
         очереди покинутый трек (как ``next_local`` в rpi-radio); файл в кэше
         остаётся.
         """
+        self.sync_source()
         if self.source == SOURCE_PLAYLIST:
             self._skip_playlist()
         else:
@@ -273,10 +328,16 @@ class RadioController(Controller):
         под одним замком, чтобы параллельный фоновый такт не вклинился между ними.
         """
         with self.mpd.locked():
-            if not self.mpd.queue():
-                # Очередь пуста (consume доел последний трек): MPD на ``next``
-                # без плейлиста отвечает ошибкой — выходим тихо, топ-ап наполнит
-                # очередь в следующем такте.
+            local = [
+                str(item.get("file") or "")
+                for item in self.mpd.queue()
+                if str(item.get("file") or "")
+                and not str(item.get("file") or "").startswith(("http://", "https://"))
+            ]
+            if len(local) < 2:
+                # В буфере меньше двух локальных записей: «вперёд» некуда —
+                # ничего не удаляем и источник не трогаем (иначе последняя
+                # песня пропадала бы из очереди).
                 return
             left = self._current_basename()
             self.mpd.next()
@@ -565,6 +626,16 @@ class RadioController(Controller):
         """Озвучивает текущую громкость (после длинного нажатия)."""
         self.speak(f"Громкость {self.mpd.volume()}")
 
+    def speak_current(self) -> None:
+        """Озвучивает источник: «Радио <станция>» или «Плейлист»."""
+        self.sync_source()
+        if self.source == SOURCE_RADIO:
+            station = self.current_station()
+            name = getattr(station, "name", None) if station is not None else None
+            self.speak(f"Радио {name}" if name else "Радио")
+        else:
+            self.speak("Плейлист")
+
     def beep(self) -> None:
         """Звуковой сигнал нажатия (без паузы MPD; ошибки не критичны).
 
@@ -649,17 +720,25 @@ class RadioController(Controller):
     def play_sample(self, path: Path) -> None:
         """Проигрывает звуковой образец как объявление (для расписания).
 
-        Использует тот же путь, что и :meth:`speak`: громкость объявления
-        (:meth:`_announce_volume`) + ducking/пауза (:meth:`_with_pause`). Никогда
-        не поднимает исключений — сбой только логируется, чтобы фоновая нить не
-        падала.
+        Громкость — ``audio.sample_volume`` (по умолчанию 40%), а НЕ громкость
+        объявления: образцы (джинглы/звуки) не должны бить по ушам. Голосовые
+        объявления по-прежнему идут через :meth:`_announce_volume`
+        (MPD + ``announce_headroom``, потолок ``announce_max``). Ducking/пауза —
+        :meth:`_with_pause`. Никогда не поднимает исключений — сбой только
+        логируется, чтобы фоновая нить не падала.
         """
         target = Path(path)
         if not target.is_file():
             log.debug("Образец объявления не найден: %s", target)
             return
         with self._announcing():
-            volume = self._announce_volume()
+            volume = max(
+                0,
+                min(
+                    100,
+                    int(getattr(self.config.audio, "sample_volume", 40) or 0),
+                ),
+            )
 
             def play() -> None:
                 try:
@@ -677,18 +756,25 @@ class RadioController(Controller):
     def _announce_volume(self) -> Optional[int]:
         """Громкость объявления: текущая громкость MPD + headroom (0..100).
 
-        ``None`` — если громкость MPD недоступна (тогда играем на дефолтной
-        ``audio.player_volume``).
+        Верхний предел — ``audio.announce_max`` (дефолт 60): даже на громкости 100
+        объявление не бьёт в ухо. Если громкость MPD недоступна — безопасный
+        дефолт, а НЕ полная шкала (``None`` превращался в плеер без усиления).
         """
         try:
             base = int(self.mpd.volume())
         except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
             log.debug("Не удалось узнать громкость MPD: %s", exc)
-            return None
+            return self._safe_announce_volume()
         if base < 0:  # MPD отдаёт -1, когда микшер недоступен
-            return None
+            return self._safe_announce_volume()
         headroom = int(getattr(self.config.audio, "announce_headroom", 10) or 0)
-        return max(0, min(100, base + headroom))
+        limit = int(getattr(self.config.audio, "announce_max", 60) or 100)
+        return max(0, min(limit, base + headroom))
+
+    def _safe_announce_volume(self) -> int:
+        """Громкость объявления, когда громкость MPD прочитать нельзя."""
+        limit = int(getattr(self.config.audio, "announce_max", 60) or 60)
+        return max(0, min(100, min(limit, 40)))
 
     def _with_pause(self, fn: Callable[[], Any]) -> Any:
         """Ставит MPD на паузу на время ``fn`` ТОЛЬКО для локального плейлиста.

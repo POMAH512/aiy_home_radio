@@ -105,7 +105,7 @@ def create_app(config: Optional[Config] = None) -> Flask:
     sync_worker.start()
 
     _register_pages(app, controller, cfg)
-    _register_api(app, controller, cfg, wave_state)
+    _register_api(app, controller, cfg, wave_state, autoplay)
     return app
 
 
@@ -392,6 +392,7 @@ def _register_api(
     controller: RadioController,
     cfg: Config,
     wave_state: WaveState,
+    autoplay: Autoplay,
 ) -> None:
     """REST API."""
 
@@ -443,6 +444,7 @@ def _register_api(
                 controller.play_station(station_id)
         except MPDBusyError:
             return _error("MPD занят, повторите", 503)
+        autoplay.note_manual_source()
         return _ok(status=controller.status())
 
     @app.post("/api/play")
@@ -550,6 +552,8 @@ def _register_api(
             controller.play_playlist()
         else:
             return _error("Неизвестный источник")
+        # Ручной выбор источника: fallback не должен возвращать список сам.
+        autoplay.note_manual_source()
         _set_user_paused(cfg, False)
         return _ok(status=controller.status())
 
