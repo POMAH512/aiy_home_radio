@@ -225,7 +225,7 @@ class GPIOConfig:
     #: Легаси-писк короткого нажатия (``gpio.beep_enabled``).
     beep_enabled: bool = True
     #: Удержание, на котором меняется источник, сек.
-    source_hold_seconds: float = 3.0
+    source_hold_seconds: float = 2.0
     #: Удержание, на котором звучит предупреждение о выключении, сек.
     poweroff_warn_seconds: float = 20.0
     #: Шаг громкости для жестов 3/4 клика.
@@ -556,7 +556,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         ),
         tone_enabled=_as_bool(gpio_data.get("tone_enabled"), True),
         beep_enabled=_as_bool(gpio_data.get("beep_enabled"), True),
-        source_hold_seconds=float(gpio_data.get("source_hold_seconds", 3.0)),
+        source_hold_seconds=float(gpio_data.get("source_hold_seconds", 2.0)),
         poweroff_warn_seconds=float(
             gpio_data.get("poweroff_warn_seconds", 20.0)
         ),

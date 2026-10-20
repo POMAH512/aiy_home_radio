@@ -487,7 +487,7 @@ def test_config_hold_milestones_defaults_yaml_and_env(tmp_path, monkeypatch) -> 
     from radio.config import load_config
 
     cfg = _build_config({}, PROJECT_ROOT)
-    assert cfg.gpio.source_hold_seconds == 3.0
+    assert cfg.gpio.source_hold_seconds == 2.0
     assert cfg.gpio.poweroff_warn_seconds == 20.0
     assert cfg.gpio.volume_click_step == 5
 
