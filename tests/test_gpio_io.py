@@ -380,9 +380,9 @@ def test_two_clicks_apart_form_separate_series(monkeypatch) -> None:
 
 # --- писк короткого нажатия ----------------------------------------------
 
-@pytest.mark.parametrize("volume, expected", [(40, 60), (90, 100)])
+@pytest.mark.parametrize("volume, expected", [(40, 80), (90, 100)])
 def test_short_release_plays_beep_once_with_boost(volume, expected) -> None:
-    """Отпускание короткого нажатия: один писк, громкость +20 с клампом."""
+    """Отпускание короткого нажатия: один писк, громкость +40 с клампом."""
     controller = FakeController()
     controller.volume = volume
     fake_beep = FakeTone()
@@ -406,11 +406,11 @@ def test_two_short_presses_beep_twice() -> None:
     try:
         gesture._on_press()
         gesture._on_release()
-        assert _wait_until(lambda: fake_beep.started == [60])
+        assert _wait_until(lambda: fake_beep.started == [80])
 
         gesture._on_press()
         gesture._on_release()
-        assert _wait_until(lambda: fake_beep.started == [60, 60])
+        assert _wait_until(lambda: fake_beep.started == [80, 80])
         assert len(fake_beep.started) == 2
     finally:
         gesture.close()
