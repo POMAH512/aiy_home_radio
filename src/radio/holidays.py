@@ -1,16 +1,20 @@
-"""Праздники и дни рождения в legacy-форматах.
+"""Праздники и дни рождения.
 
 ``holidays.txt`` (по умолчанию ``data/schedule/holidays.txt``)
     - фиксированные даты: ``DD:MM Название`` (например ``07:01 Рождество``);
     - плавающие: ``M:W:D Название``, где ``M`` — месяц (1-12), ``W`` — неделя
       (1-5, либо ``0`` = последняя), ``D`` — день недели (0=Пн … 6=Вс);
-    - строки, начинающиеся с ``#``, игнорируются.
+    - строки, начинающиеся с ``#``, игнорируются;
+    - секции файла: государственные, церковные, профессиональные и народные
+      праздники. Это просто комментарии, парсер их не различает.
 
 ``birthdays.txt`` (по умолчанию ``data/schedule/birthdays.txt``)
     - строки вида ``Имя<TAB>DD.MM.YYYY`` (разделителем может быть таб или
       пробелы; дата — последний токен).
 
 Дополнительно вычисляется православная Пасха и связанные с ней праздники.
+Календарь рассчитан на 1900–2099: поправка юлианского календаря +13
+действует до 2099 года, после чего она станет +14.
 """
 
 from __future__ import annotations
@@ -21,11 +25,13 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
 _DATE_RE = re.compile(r"^\d{1,2}\.\d{1,2}\.\d{4}$")
+
+#: Последний год, для которого поправка юлианского календаря +13 верна.
+EASTER_LAST_YEAR = 2099
 
 
 @dataclass(frozen=True)
@@ -46,8 +52,20 @@ class Birthday:
     date: date
 
 
+@dataclass(frozen=True)
+class BirthdayMention:
+    """Именинник на конкретную дату."""
+
+    name: str
+    age: int
+
+
 def calculate_easter(year: int) -> date:
-    """Дата православной Пасхи (алгоритм Гаусса, сразу в григорианском стиле)."""
+    """Дата православной Пасхи (алгоритм Гаусса, сразу в григорианском стиле).
+
+    Поправка юлианского календаря +13 верна до :data:`EASTER_LAST_YEAR`
+    (2099) включительно.
+    """
     a = year % 19
     b = year % 4
     c = year % 7
@@ -59,18 +77,20 @@ def calculate_easter(year: int) -> date:
     return date(year, 5, f - 26)
 
 
-def orthodox_floating(year: int) -> Dict[str, date]:
+def orthodox_floating(year: int) -> dict[str, date]:
     """Православные праздники, зависящие от даты Пасхи, для заданного года."""
     easter = calculate_easter(year)
     return {
         "Пасха": easter,
+        "Красная горка": easter + timedelta(days=7),
+        "Радоница": easter + timedelta(days=9),
         "Вербное воскресенье": easter - timedelta(days=7),
         "Вознесение Господне": easter + timedelta(days=39),
         "День Святой Троицы": easter + timedelta(days=49),
         "День Святого Духа": easter + timedelta(days=50),
         "Начало Великого поста": easter - timedelta(days=48),
         "Прощёное воскресенье": easter - timedelta(days=49),
-        "Масленица": easter - timedelta(days=56),
+        "Масленица": easter - timedelta(days=55),
     }
 
 
@@ -94,22 +114,19 @@ def calculate_floating_date(year: int, month: int, week: int, weekday: int) -> d
 
 def parse_holiday_file(
     path: Path,
-) -> Tuple[Dict[Tuple[int, int], List[str]], List[FloatingHoliday]]:
+) -> tuple[dict[tuple[int, int], list[str]], list[FloatingHoliday]]:
     """Разбирает ``holidays.txt``.
 
     :returns: кортеж ``(фиксированные, плавающие)``, где фиксированные — словарь
         ``(месяц, день) -> [названия]``.
     """
-    fixed: Dict[Tuple[int, int], List[str]] = {}
-    floating: List[FloatingHoliday] = []
+    fixed: dict[tuple[int, int], list[str]] = {}
+    floating: list[FloatingHoliday] = []
 
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8-sig") as handle:
             lines = handle.readlines()
-    except FileNotFoundError:
-        log.warning("Файл праздников не найден: %s", path)
-        return fixed, floating
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         log.warning("Файл праздников не прочитан (%s): %s", path, exc)
         return fixed, floating
 
@@ -117,7 +134,7 @@ def parse_holiday_file(
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split(" ", 1)
+        parts = line.split(None, 1)
         if len(parts) < 2:
             continue
         date_part, name = parts[0].strip(), parts[1].strip()
@@ -142,16 +159,13 @@ def parse_holiday_file(
     return fixed, floating
 
 
-def parse_birthday_file(path: Path) -> List[Birthday]:
+def parse_birthday_file(path: Path) -> list[Birthday]:
     """Разбирает ``birthdays.txt`` в список :class:`Birthday`."""
-    result: List[Birthday] = []
+    result: list[Birthday] = []
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8-sig") as handle:
             lines = handle.readlines()
-    except FileNotFoundError:
-        log.warning("Файл дней рождения не найден: %s", path)
-        return result
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         log.warning("Файл дней рождения не прочитан (%s): %s", path, exc)
         return result
 
@@ -175,7 +189,7 @@ def parse_birthday_file(path: Path) -> List[Birthday]:
     return result
 
 
-def holidays_for_date(target: date, holiday_file: Path) -> List[str]:
+def holidays_for_date(target: date, holiday_file: Path) -> list[str]:
     """Названия праздников на дату (фиксированные + плавающие + православные)."""
     fixed, floating = parse_holiday_file(holiday_file)
     names = list(fixed.get((target.month, target.day), []))
@@ -194,20 +208,43 @@ def holidays_for_date(target: date, holiday_file: Path) -> List[str]:
 
     for name, when in orthodox_floating(target.year).items():
         if when == target:
-            names.append(f"{name} (православный)")
+            names.append(name)
 
     return names
 
 
-def birthdays_for_date(target: date, birthday_file: Path) -> List[str]:
-    """Строки вида «N лет отмечает Имя» для именинников на дату."""
-    result = []
+def _birthday_mentions_for_date(
+    target: date, birthday_file: Path
+) -> list[BirthdayMention]:
+    """Именинники на дату с возрастом, в порядке файла."""
+    mentions: list[BirthdayMention] = []
     for birthday in parse_birthday_file(birthday_file):
-        if (birthday.date.month, birthday.date.day) != (target.month, target.day):
+        if birthday.date > target:
+            continue
+        matches_exact = (birthday.date.month, birthday.date.day) == (
+            target.month,
+            target.day,
+        )
+        matches_feb29 = (
+            (birthday.date.month, birthday.date.day) == (2, 29)
+            and (target.month, target.day) == (2, 28)
+            and not calendar.isleap(target.year)
+        )
+        if not (matches_exact or matches_feb29):
             continue
         age = target.year - birthday.date.year
-        result.append(f"{age} {_age_suffix(age)} отмечает {birthday.name}")
-    return result
+        if age < 0:
+            continue
+        mentions.append(BirthdayMention(name=birthday.name, age=age))
+    return mentions
+
+
+def birthdays_for_date(target: date, birthday_file: Path) -> list[str]:
+    """Строки вида «N лет отмечает Имя» для именинников на дату."""
+    return [
+        f"{mention.age} {_age_suffix(mention.age)} отмечает {mention.name}"
+        for mention in _birthday_mentions_for_date(target, birthday_file)
+    ]
 
 
 def _age_suffix(age: int) -> str:
@@ -223,17 +260,61 @@ def _age_suffix(age: int) -> str:
     return "лет"
 
 
-def _join_names(items: List[str]) -> str:
+def _join_names(items: list[str]) -> str:
     """Склеивает имена через запятую и «и» перед последним."""
+    if not items:
+        return ""
     if len(items) == 1:
         return items[0]
     return ", ".join(items[:-1]) + " и " + items[-1]
 
 
+def _format_holidays(prefix: str, names: list[str]) -> str | None:
+    """Фраза о праздниках: единственное или множественное число."""
+    unique: list[str] = []
+    for name in names:
+        if name not in unique:
+            unique.append(name)
+    if not unique:
+        return None
+    word = "праздник" if len(unique) == 1 else "праздники"
+    return f"{prefix} {word}: {_join_names(unique)}."
+
+
+def _format_birthday_clause(mentions: list[BirthdayMention]) -> str | None:
+    """Фраза о днях рождения без завершающей точки."""
+    if not mentions:
+        return None
+    described = [
+        f"{mention.name} — {mention.age} {_age_suffix(mention.age)}"
+        for mention in mentions
+    ]
+    if len(described) == 1:
+        return f"день рождения отмечает {described[0]}"
+    return f"дни рождения отмечают {_join_names(described)}"
+
+
+def _format_day(
+    prefix: str,
+    holidays: list[str],
+    birthdays: list[BirthdayMention],
+) -> str | None:
+    """Фраза о праздниках и днях рождения на один день."""
+    holiday_sentence = _format_holidays(prefix, holidays)
+    birthday_clause = _format_birthday_clause(birthdays)
+    if holiday_sentence and birthday_clause:
+        return f"{holiday_sentence} Также {birthday_clause}."
+    if holiday_sentence:
+        return holiday_sentence
+    if birthday_clause:
+        return f"{prefix} {birthday_clause}."
+    return None
+
+
 def get_holiday_text(
     holiday_file: Path,
     birthday_file: Path,
-    now: Optional[datetime] = None,
+    now: datetime | None = None,
     cutoff_hour: int = 12,
 ) -> str:
     """Готовая фраза о праздниках/днях рождения на сегодня или завтра.
@@ -241,23 +322,37 @@ def get_holiday_text(
     До ``cutoff_hour`` говорим про сегодняшний день, после — про завтрашний.
     """
     now = now or datetime.now()
-    if now.hour < cutoff_hour:
-        target = now.date()
-        day_prefix = "Сегодня"
-    else:
-        target = (now + timedelta(days=1)).date()
-        day_prefix = "Завтра"
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
 
-    holidays = holidays_for_date(target, holiday_file)
-    birthdays = birthdays_for_date(target, birthday_file)
-
-    if holidays and birthdays:
-        return (
-            f"{day_prefix} праздник: {', '.join(holidays)}. "
-            f"Также {_join_names(birthdays)}."
+    if not holiday_file.is_file() and not birthday_file.is_file():
+        log.warning(
+            "Файлы праздников и дней рождения не найдены: %s, %s",
+            holiday_file,
+            birthday_file,
         )
-    if holidays:
-        return f"{day_prefix} праздник: {', '.join(holidays)}."
-    if birthdays:
-        return f"{day_prefix} {_join_names(birthdays)}."
-    return f"{day_prefix} праздников и дней рождения нет."
+        return ""
+
+    today_holidays = holidays_for_date(today, holiday_file)
+    today_birthdays = _birthday_mentions_for_date(today, birthday_file)
+    tomorrow_holidays = holidays_for_date(tomorrow, holiday_file)
+    tomorrow_birthdays = _birthday_mentions_for_date(tomorrow, birthday_file)
+
+    if now.hour < cutoff_hour:
+        text = _format_day("Сегодня", today_holidays, today_birthdays)
+        if text is None:
+            return "Сегодня праздников и дней рождения нет."
+        return text
+
+    tomorrow_text = _format_day("Завтра", tomorrow_holidays, tomorrow_birthdays)
+    if tomorrow_text:
+        if today_birthdays:
+            today_clause = _format_birthday_clause(today_birthdays)
+            return f"Сегодня {today_clause}. {tomorrow_text}"
+        return tomorrow_text
+
+    today_text = _format_day("Сегодня", today_holidays, today_birthdays)
+    if today_text is not None:
+        return today_text
+
+    return "Завтра праздников и дней рождения нет."
