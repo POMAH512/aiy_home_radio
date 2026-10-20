@@ -1,0 +1,11 @@
+# Локальный secret-scan перед коммитом. Требует gitleaks в PATH:
+#   winget install gitleaks   (или бинарник с https://github.com/gitleaks/gitleaks/releases)
+repos:
+  - repo: local
+    hooks:
+      - id: gitleaks
+        name: gitleaks (full history)
+        entry: gitleaks git --no-banner --redact .
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
