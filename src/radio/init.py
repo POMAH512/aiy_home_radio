@@ -387,9 +387,9 @@ def greeting_text(address: str, hour: Optional[int] = None) -> str:
         hour = datetime.now().hour
     if 5 <= hour < 12:
         welcome = "Доброе утро!"
-    elif 12 <= hour < 18:
+    elif 12 <= hour < 17:
         welcome = "Добрый день!"
-    elif 18 <= hour < 23:
+    elif 17 <= hour < 23:
         welcome = "Добрый вечер!"
     else:
         welcome = "Доброй ночи!"
