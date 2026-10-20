@@ -184,12 +184,11 @@ def test_resolve_player_explicit_override(monkeypatch) -> None:
 # --- команды проигрывания ------------------------------------------------
 
 def test_build_play_command_ffmpeg_no_volume() -> None:
-    """ffmpeg без громкости: aresample → fade-out (по длительности) → apad.
+    """ffmpeg без громкости: aresample → реверс-fade → apad.
 
     Цепочка ``-af``: ``aresample=48000`` (детерминированная длина пада),
-    ``apad=pad_len=57600`` (1200 мс × 48 кГц — страховка от обрезки).
-    Без известной длительности fade-out не добавляется. ``areverse`` больше не
-    используется (он заставлял декодировать весь файл до первого звука).
+    ``areverse,afade=t=in:st=0:d=0.040,areverse`` (короткий хвост гасится без
+    опоры на длительность), ``apad=pad_len=57600`` (страховка от обрезки).
     Вывод — сырой PCM в stdout (``-``), а не ``-f pulse``: его читает pacat.
     """
     path = Path("/tmp/a.mp3")
@@ -197,29 +196,33 @@ def test_build_play_command_ffmpeg_no_volume() -> None:
     assert command == [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
         "-i", str(path), "-af",
-        "aresample=48000,apad=pad_len=57600",
+        "aresample=48000,areverse,afade=t=in:st=0:d=0.040,areverse,"
+        "apad=pad_len=57600",
         "-f", "s16le", "-ac", "2", "-ar", "48000", "-",
     ]
 
 
 def test_build_play_command_ffmpeg_with_volume() -> None:
-    """Громкость 60 → ``volume=0.60,aresample=48000,apad=pad_len=57600``."""
+    """Громкость 60 → volume → aresample → реверс-fade → apad."""
     path = Path("/tmp/a.mp3")
     command = build_play_command("ffmpeg", path, volume=60)
     assert command == [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
         "-i", str(path), "-af",
-        "volume=0.60,aresample=48000,apad=pad_len=57600",
+        "volume=0.60,aresample=48000,areverse,afade=t=in:st=0:d=0.040,"
+        "areverse,apad=pad_len=57600",
         "-f", "s16le", "-ac", "2", "-ar", "48000", "-",
     ]
     # Кламп 0..100 → 0.00..1.00 (с сохранением пада).
     idx = build_play_command("ffmpeg", path, volume=250).index("-af")
     assert build_play_command("ffmpeg", path, volume=250)[idx + 1] == (
-        "volume=1.00,aresample=48000,apad=pad_len=57600"
+        "volume=1.00,aresample=48000,areverse,afade=t=in:st=0:d=0.040,"
+        "areverse,apad=pad_len=57600"
     )
     idx = build_play_command("ffmpeg", path, volume=-5).index("-af")
     assert build_play_command("ffmpeg", path, volume=-5)[idx + 1] == (
-        "volume=0.00,aresample=48000,apad=pad_len=57600"
+        "volume=0.00,aresample=48000,areverse,afade=t=in:st=0:d=0.040,"
+        "areverse,apad=pad_len=57600"
     )
 
 
@@ -252,37 +255,45 @@ def test_build_play_command_ffmpeg_fade_disabled() -> None:
     assert "afade" not in " ".join(with_vol)
 
 
-def test_build_play_command_ffmpeg_fade_out_by_duration() -> None:
-    """Fade-out ставится по известной длительности: ``st=duration−fade``."""
+def test_build_play_command_ffmpeg_fade_long_by_duration() -> None:
+    """Длинный файл (>3 с): ровно один ``afade=t=out:st=duration−fade``, без реверса."""
     path = Path("/tmp/a.mp3")
-    idx = build_play_command("ffmpeg", path, fade_ms=100, duration=2.0).index("-af")
-    assert build_play_command("ffmpeg", path, fade_ms=100, duration=2.0)[idx + 1] == (
-        "aresample=48000,afade=t=out:st=1.900:d=0.100,apad=pad_len=57600"
+    idx = build_play_command("ffmpeg", path, fade_ms=40, duration=30.0).index("-af")
+    chain = build_play_command("ffmpeg", path, fade_ms=40, duration=30.0)[idx + 1]
+    assert chain == (
+        "aresample=48000,afade=t=out:st=29.960:d=0.040,apad=pad_len=57600"
     )
-    # Без известной длительности позицию fade-out задать нельзя — его нет.
-    idx = build_play_command("ffmpeg", path, fade_ms=100).index("-af")
-    assert build_play_command("ffmpeg", path, fade_ms=100)[idx + 1] == (
-        "aresample=48000,apad=pad_len=57600"
-    )
-    # Файл короче fade — afade не добавляется.
-    idx = build_play_command("ffmpeg", path, fade_ms=100, duration=0.05).index("-af")
-    assert build_play_command("ffmpeg", path, fade_ms=100, duration=0.05)[idx + 1] == (
-        "aresample=48000,apad=pad_len=57600"
-    )
-    # Отрицательное значение обнуляется → fade выключен.
-    assert build_play_command(
-        "ffmpeg", path, fade_ms=-50, duration=2.0
-    )[idx + 1] == "aresample=48000,apad=pad_len=57600"
+    assert chain.count("afade=t=out") == 1
+    assert "areverse" not in chain
 
 
-def test_build_play_command_has_no_areverse() -> None:
-    """``areverse`` полностью убран: он декодирует весь файл до первого звука."""
+def test_build_play_command_ffmpeg_fade_short_uses_reverse() -> None:
+    """Короткий файл / неизвестная длительность: хвост гасится реверсом.
+
+    У mp3 заголовок может врать (r2d2.mp3: заявлено 1.2016 с, реально 0.993 с),
+    поэтому ``st=duration-fade`` для коротких сэмплов не используется.
+    """
+    path = Path("/tmp/r2d2.mp3")
+    for duration in (1.2, 0.05, None):
+        command = build_play_command(
+            "ffmpeg", path, fade_ms=40, duration=duration
+        )
+        chain = command[command.index("-af") + 1]
+        assert chain == (
+            "aresample=48000,areverse,afade=t=in:st=0:d=0.040,areverse,"
+            "apad=pad_len=57600"
+        ), duration
+        assert chain.count("areverse") == 2
+        assert "afade=t=out:st" not in chain
+
+
+def test_build_play_command_has_no_areverse_for_long() -> None:
+    """Для длинных файлов ``areverse`` не добавляется (нет лишнего декодирования)."""
     path = Path("/tmp/a.mp3")
-    for command in (
-        build_play_command("ffmpeg", path),
-        build_play_command("ffmpeg", path, volume=60, duration=3.0),
-        build_play_command("ffmpeg", path, fade_ms=100, duration=3.0),
-    ):
+    for duration in (3.1, 30.0, 180.0):
+        command = build_play_command(
+            "ffmpeg", path, volume=60, fade_ms=40, duration=duration
+        )
         assert "areverse" not in " ".join(command)
 
 
@@ -295,27 +306,34 @@ def test_build_play_command_start_delay() -> None:
         return command[command.index("-af") + 1].split(",")
 
     assert chain(start_delay_ms=150) == [
-        "aresample=48000", "adelay=150|150", "apad=pad_len=57600",
+        "aresample=48000", "adelay=150|150", "areverse",
+        "afade=t=in:st=0:d=0.040", "areverse", "apad=pad_len=57600",
     ]
-    assert chain(start_delay_ms=150, volume=60, duration=3.0) == [
+    assert chain(start_delay_ms=150, volume=60, duration=30.0) == [
         "volume=0.60", "aresample=48000", "adelay=150|150",
-        "afade=t=out:st=2.960:d=0.040", "apad=pad_len=57600",
+        "afade=t=out:st=29.960:d=0.040", "apad=pad_len=57600",
     ]
-    assert chain(start_delay_ms=0) == ["aresample=48000", "apad=pad_len=57600"]
-    assert chain(start_delay_ms=None) == ["aresample=48000", "apad=pad_len=57600"]
+    assert chain(start_delay_ms=0, fade_ms=0) == [
+        "aresample=48000", "apad=pad_len=57600",
+    ]
+    assert chain(start_delay_ms=None, fade_ms=0) == [
+        "aresample=48000", "apad=pad_len=57600",
+    ]
     # Отрицательное значение не даёт adelay.
-    assert chain(start_delay_ms=-40) == ["aresample=48000", "apad=pad_len=57600"]
+    assert chain(start_delay_ms=-40, fade_ms=0) == [
+        "aresample=48000", "apad=pad_len=57600",
+    ]
 
 
 def test_build_play_command_ffmpeg_pad_len_scales_with_pad_ms() -> None:
     """``pad_ms`` задаёт длину пада в сэмплах при 48 кГц (0 → pad_len=0)."""
     path = Path("/tmp/a.mp3")
-    idx = build_play_command("ffmpeg", path, pad_ms=0).index("-af")
-    assert build_play_command("ffmpeg", path, pad_ms=0)[idx + 1] == (
+    idx = build_play_command("ffmpeg", path, pad_ms=0, fade_ms=0).index("-af")
+    assert build_play_command("ffmpeg", path, pad_ms=0, fade_ms=0)[idx + 1] == (
         "aresample=48000,apad=pad_len=0"
     )
-    idx = build_play_command("ffmpeg", path, pad_ms=2000).index("-af")
-    assert build_play_command("ffmpeg", path, pad_ms=2000)[idx + 1] == (
+    idx = build_play_command("ffmpeg", path, pad_ms=2000, fade_ms=0).index("-af")
+    assert build_play_command("ffmpeg", path, pad_ms=2000, fade_ms=0)[idx + 1] == (
         "aresample=48000,apad=pad_len=96000"
     )
 
