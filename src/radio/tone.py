@@ -15,9 +15,9 @@ from __future__ import annotations
 import array
 import logging
 import math
+import os
 import shutil
 import subprocess
-import tempfile
 import threading
 import wave
 from pathlib import Path
@@ -38,6 +38,16 @@ BEEP_FREQ = 3748.0
 BEEP_SECONDS = 0.104
 BEEP_AMPLITUDE = 0.177
 BEEP_FILENAME = "radio_beep.wav"
+
+
+def default_cache_dir() -> Path:
+    """Постоянный каталог для сгенерированных WAV (вместо ``/tmp``).
+
+    ``/tmp`` — tmpfs: файл исчезает при перезагрузке и при чистке ``/tmp``,
+    из-за чего писк пропадал. XDG-кэш переживает и то, и другое.
+    """
+    base = os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
+    return Path(base) / "aiy-radio"
 
 
 def write_tone_wav(
@@ -102,7 +112,7 @@ def make_beep(directory=None) -> Optional["Tone"]:
     player = find_player()
     if player is None:
         return None
-    base = Path(directory) if directory is not None else Path(tempfile.gettempdir())
+    base = Path(directory) if directory is not None else default_cache_dir()
     return Tone(
         path=base / BEEP_FILENAME,
         player=player,
@@ -132,7 +142,7 @@ class Tone:
         rate: int = TONE_RATE,
     ) -> None:
         if path is None:
-            base = Path(directory) if directory is not None else Path(tempfile.gettempdir())
+            base = Path(directory) if directory is not None else default_cache_dir()
             path = base / TONE_FILENAME
         self.path = str(path)
         self.player = find_player() if player is None else player

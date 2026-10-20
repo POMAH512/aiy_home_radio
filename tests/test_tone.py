@@ -140,6 +140,11 @@ def test_make_beep_without_player_is_none(monkeypatch):
     assert tone_mod.make_beep() is None
 
 
+def test_default_cache_dir_is_persistent(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    assert tone_mod.default_cache_dir() == tmp_path / "aiy-radio"
+
+
 def test_wav_is_recreated_if_deleted(tmp_path, monkeypatch):
     fake = FakePopen()
     monkeypatch.setattr(tone_mod.subprocess, "Popen", fake)
