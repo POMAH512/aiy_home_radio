@@ -1,4 +1,4 @@
-"""Тесты чистого ядра tools/button_test.py: классификация и счётчики."""
+"""Тесты чистого ядра tools/button_test.py: классификация, счётчики и жесты."""
 
 import sys
 import wave
@@ -106,12 +106,24 @@ def test_parse_mpc_state():
     assert button_test.parse_mpc_state("volume: 3%") is None
 
 
-def test_gesture_path():
+def test_gesture_action_layout():
+    """1 — следующий, 2 — пауза/играть, 3 — +5 (вверх), 4 — −5 (вниз)."""
+    assert button_test.gesture_action(1, "playing") == (
+        "следующий", "/api/next", None)
+    assert button_test.gesture_action(1, "paused") == (
+        "следующий", "/api/next", None)
+    assert button_test.gesture_action(2, "playing") == ("пауза", "/api/pause", None)
+    assert button_test.gesture_action(2, "paused") == ("играть", "/api/play", None)
+    assert button_test.gesture_action(2, None) == ("играть", "/api/play", None)
+    assert button_test.gesture_action(3, "playing") == (
+        "громкость +5", "/api/volume", {"delta": 5})
+    assert button_test.gesture_action(4, "playing") == (
+        "громкость −5", "/api/volume", {"delta": -5})
+    assert button_test.gesture_action(0, "playing") == (None, None, None)
+    assert button_test.gesture_action(5, "playing") == (None, None, None)
+
+
+def test_gesture_path_compatibility():
     assert button_test.gesture_path(1, "playing") == ("следующий", "/api/next")
-    assert button_test.gesture_path(1, "paused") == ("следующий", "/api/next")
-    assert button_test.gesture_path(2, "playing") == ("пауза", "/api/pause")
-    assert button_test.gesture_path(2, "paused") == ("играть", "/api/play")
-    assert button_test.gesture_path(2, None) == ("играть", "/api/play")
-    assert button_test.gesture_path(3, "playing") == ("смена источника", "/api/source")
-    assert button_test.gesture_path(0, "playing") == (None, None)
-    assert button_test.gesture_path(4, "playing") == (None, None)
+    assert button_test.gesture_path(3, "playing") == ("громкость +5", "/api/volume")
+    assert button_test.gesture_path(5, "playing") == (None, None)

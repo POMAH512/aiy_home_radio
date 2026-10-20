@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,15 @@ from typing import Any, Dict, List, Optional
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_CONFIG_NAME = "config.yaml"
+
+log = logging.getLogger(__name__)
+
+#: Трёхфазная кривая разгона громкости:
+#: ``(длительность фазы, шаг, интервал)``. ``None`` в длительности — «до конца»
+#: (допустим только в последней фазе).
+RAMP_PHASES = ((3.0, 1, 0.40), (3.0, 3, 0.30), (None, 5, 0.25))
+#: Максимальная длительность разгона громкости (сек) — страховка от залипания.
+DEFAULT_RAMP_MAX_SECONDS = 30.0
 
 
 @dataclass
@@ -144,22 +154,40 @@ class AudioConfig:
     player: str = "auto"
     #: Громкость для ffplay (``-volume`` 0..100); ``None`` — не задавать.
     player_volume: Optional[int] = None
+    #: Движок сэмплов: ``vlc`` (libvlc, реальный конец по событию) либо
+    #: ``ffmpeg`` (внешний плеер + дренаж PulseAudio + пад).
+    sample_player: str = "vlc"
+    #: Явная тишина после сэмпла в VLC-пути, мс (пад в ffmpeg-пути — play_pad_ms).
+    sample_tail_ms: int = 250
+    #: Громкость сэмплов расписания (звуковые образцы), 0..100.
+    sample_volume: int = 40
+    #: Буфер ``pacat`` для ffmpeg-пути сэмплов, мс (``--latency-msec``).
+    #: 500 мс — как у текущего sink; ``0``/``None`` — не передавать параметр.
+    sample_latency_ms: Optional[int] = 500
     #: Насколько громче ТЕКУЩЕЙ громкости MPD играть объявления (погода,
     #: праздники), в процентных пунктах. 10 = «текущая + 10%». Кап 0..100.
     announce_headroom: int = 10
+    #: Жёсткий предел громкости объявлений (0..100). Даже при громкости MPD 100
+    #: объявление не играет громче этого значения — бережёт уши ночью.
+    announce_max: int = 60
     #: Предохранитель проигрывания, сек (для НЕИЗВЕСТНОЙ длительности; известная
     #: длительность не урезается — см. ``tts.playback_timeout``).
     play_timeout: float = 30.0
-    #: Хвостовой пад, мс: дописываем тишину после аудио, чтобы PulseAudio,
-    #: сбрасывающий при закрытии потока ещё не отданный буфер (до ~1.9 с), терял
-    #: тишину, а не последние слова. 3000 мс = 144000 сэмплов при 48 кГц.
-    play_pad_ms: int = 3000
+    #: Страховочный пад, мс: ГАРАНТИЯ против сброса буфера PulseAudio при
+    #: закрытии потока (PA выбрасывает недоигранное до ~1.9 с). Пад — нижняя
+    #: граница ожидания: досыпается даже после успешного дренажа sink-input.
+    #: 1200 мс — компромисс «слышно целиком / не слишком долго».
+    play_pad_ms: int = 1200
     #: Затухание в конце аудио, мс: короткий fade-out убирает щелчок на резком
     #: конце джингла/бипа. 0 — выключить. Отрицательные значения обнуляются.
     play_fade_ms: int = 40
+    #: Тишина в начале потока, мс: PulseAudio должен успеть открыть sink-input
+    #: до первых сэмплов, иначе начало фразы «съедается». 0 — выключить.
+    start_delay_ms: int = 150
     #: Целевая громкость voiceHAT-sink (0..100): выставляется при загрузке, чтобы
-    #: не было двойного затухания (PA-sink × MPD-software).
-    sink_volume: int = 100
+    #: не было двойного затухания (PA-sink × MPD-software). По умолчанию 60, а не
+    #: 100: полная шкала на voiceHAT слишком громкая.
+    sink_volume: int = 60
     #: Громкость MPD при загрузке (0..100); ``None`` — не трогать сохранённую.
     boot_volume: Optional[int] = None
     mixer: str = "pactl"
@@ -187,7 +215,21 @@ class GPIOConfig:
     hold_time: float = 0.7
     bounce_time: float = 0.05
     poweroff_hold: float = 30.0
-    click_window: float = 0.3
+    click_window: float = 0.7
+    #: Фазы разгона ``(секунды|null, шаг, интервал)``; см. :data:`RAMP_PHASES`.
+    ramp_phases: tuple = RAMP_PHASES
+    #: Предел длительности разгона, сек.
+    ramp_max_seconds: float = DEFAULT_RAMP_MAX_SECONDS
+    #: Устарело: тон 882 Гц больше не используется (оставлено для совместимости).
+    tone_enabled: bool = True
+    #: Легаси-писк короткого нажатия (``gpio.beep_enabled``).
+    beep_enabled: bool = True
+    #: Удержание, на котором меняется источник, сек.
+    source_hold_seconds: float = 3.0
+    #: Удержание, на котором звучит предупреждение о выключении, сек.
+    poweroff_warn_seconds: float = 20.0
+    #: Шаг громкости для жестов 3/4 клика.
+    volume_click_step: int = 5
 
 
 @dataclass
@@ -282,6 +324,102 @@ def _as_optional_str(value: Any) -> Optional[str]:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _parse_ramp_phases(value: Any) -> tuple:
+    """Разбирает ``gpio.ramp_phases``; при мусоре возвращает дефолт.
+
+    Формат элемента: ``[seconds|null, step, interval]``. Допускается list или
+    tuple ровно из трёх чисел: ``step``/``interval`` > 0, длительность > 0 либо
+    ``null`` (только в последней фазе).
+    """
+    if value is None:
+        return RAMP_PHASES
+    try:
+        items = list(value)
+    except TypeError:
+        log.warning("config: gpio.ramp_phases — не список, беру дефолт")
+        return RAMP_PHASES
+    if not items:
+        log.warning("config: gpio.ramp_phases пуст, беру дефолт")
+        return RAMP_PHASES
+
+    phases = []
+    for index, item in enumerate(items):
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            log.warning(
+                "config: gpio.ramp_phases[%d] должен быть "
+                "[секунды|null, шаг, интервал] — беру дефолт",
+                index,
+            )
+            return RAMP_PHASES
+        raw_duration, raw_step, raw_interval = item
+        if raw_duration is None:
+            duration: Optional[float] = None
+        else:
+            try:
+                duration = float(raw_duration)
+            except (TypeError, ValueError):
+                log.warning(
+                    "config: gpio.ramp_phases[%d] — длительность не число, "
+                    "беру дефолт",
+                    index,
+                )
+                return RAMP_PHASES
+            if duration <= 0:
+                log.warning(
+                    "config: gpio.ramp_phases[%d] — длительность должна быть "
+                    "> 0 или null, беру дефолт",
+                    index,
+                )
+                return RAMP_PHASES
+        try:
+            step = int(raw_step)
+            interval = float(raw_interval)
+        except (TypeError, ValueError):
+            log.warning(
+                "config: gpio.ramp_phases[%d] — шаг/интервал не числа, "
+                "беру дефолт",
+                index,
+            )
+            return RAMP_PHASES
+        if step <= 0 or interval <= 0:
+            log.warning(
+                "config: gpio.ramp_phases[%d] — шаг и интервал должны быть > 0, "
+                "беру дефолт",
+                index,
+            )
+            return RAMP_PHASES
+        phases.append((duration, step, interval))
+
+    for index, (duration, _step, _interval) in enumerate(phases[:-1]):
+        if duration is None:
+            log.warning(
+                "config: gpio.ramp_phases[%d] — null-длительность допустима "
+                "только в последней фазе, беру дефолт",
+                index,
+            )
+            return RAMP_PHASES
+    return tuple(phases)
+
+
+def _as_positive_float(value: Any, default: float) -> float:
+    """Приводит значение к положительному float; иначе пишет warning и дефолт."""
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        log.warning(
+            "config: ожидалось положительное число, беру %.1f", default
+        )
+        return default
+    if parsed <= 0:
+        log.warning(
+            "config: значение должно быть > 0, беру %.1f", default
+        )
+        return default
+    return parsed
 
 
 def _build_config(data: Dict[str, Any], root: Path) -> Config:
@@ -383,10 +521,19 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         volume_step=int(audio_data.get("volume_step", 5)),
         player=str(audio_data.get("player", "auto")),
         player_volume=_to_int_or_none(audio_data.get("player_volume")),
+        sample_player=str(audio_data.get("sample_player", "vlc")).strip().lower()
+        or "vlc",
+        sample_tail_ms=max(0, int(audio_data.get("sample_tail_ms", 250))),
+        sample_volume=max(0, min(100, int(audio_data.get("sample_volume", 40)))),
+        sample_latency_ms=_to_non_negative_int_or_none(
+            audio_data.get("sample_latency_ms", 500)
+        ),
         announce_headroom=int(audio_data.get("announce_headroom", 10)),
+        announce_max=max(0, min(100, int(audio_data.get("announce_max", 60)))),
         play_timeout=float(audio_data.get("play_timeout", 30.0)),
-        play_pad_ms=int(audio_data.get("play_pad_ms", 3000)),
+        play_pad_ms=int(audio_data.get("play_pad_ms", 1200)),
         play_fade_ms=max(0, int(audio_data.get("play_fade_ms", 40))),
+        start_delay_ms=max(0, int(audio_data.get("start_delay_ms", 150))),
         sink_volume=max(0, min(100, int(audio_data.get("sink_volume", 100)))),
         boot_volume=_to_int_or_none(audio_data.get("boot_volume")),
         mixer=str(audio_data.get("mixer", "pactl")),
@@ -402,7 +549,18 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         hold_time=float(gpio_data.get("hold_time", 0.7)),
         bounce_time=float(gpio_data.get("bounce_time", 0.05)),
         poweroff_hold=float(gpio_data.get("poweroff_hold", 30.0)),
-        click_window=float(gpio_data.get("click_window", 0.3)),
+        click_window=float(gpio_data.get("click_window", 0.7)),
+        ramp_phases=_parse_ramp_phases(gpio_data.get("ramp_phases")),
+        ramp_max_seconds=_as_positive_float(
+            gpio_data.get("ramp_max_seconds"), DEFAULT_RAMP_MAX_SECONDS
+        ),
+        tone_enabled=_as_bool(gpio_data.get("tone_enabled"), True),
+        beep_enabled=_as_bool(gpio_data.get("beep_enabled"), True),
+        source_hold_seconds=float(gpio_data.get("source_hold_seconds", 3.0)),
+        poweroff_warn_seconds=float(
+            gpio_data.get("poweroff_warn_seconds", 20.0)
+        ),
+        volume_click_step=int(gpio_data.get("volume_click_step", 5)),
     )
 
     boot_data = data.get("boot") or {}
@@ -461,6 +619,18 @@ def _to_int_or_none(value: Any) -> Optional[int]:
     if not text:
         return None
     return int(float(text))
+
+
+def _to_non_negative_int_or_none(value: Any) -> Optional[int]:
+    """Как :func:`_to_int_or_none`, но отрицательные значения → ``0``.
+
+    Нужен для ``audio.sample_latency_ms``: ``None``/пусто → ``None``
+    (не передавать ``--latency-msec``), отрицательное → ``0``.
+    """
+    parsed = _to_int_or_none(value)
+    if parsed is None:
+        return None
+    return max(0, parsed)
 
 
 def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None:
@@ -575,6 +745,20 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.audio.player = get("RADIO_AUDIO_PLAYER")
     if get("RADIO_AUDIO_PLAYER_VOLUME"):
         cfg.audio.player_volume = int(get("RADIO_AUDIO_PLAYER_VOLUME"))
+    if get("RADIO_AUDIO_SAMPLE_PLAYER"):
+        cfg.audio.sample_player = get("RADIO_AUDIO_SAMPLE_PLAYER").strip().lower()
+    if get("RADIO_AUDIO_SAMPLE_TAIL_MS"):
+        cfg.audio.sample_tail_ms = max(
+            0, int(get("RADIO_AUDIO_SAMPLE_TAIL_MS"))
+        )
+    if get("RADIO_AUDIO_SAMPLE_VOLUME"):
+        cfg.audio.sample_volume = max(
+            0, min(100, int(get("RADIO_AUDIO_SAMPLE_VOLUME")))
+        )
+    if get("RADIO_AUDIO_SAMPLE_LATENCY_MS"):
+        cfg.audio.sample_latency_ms = max(
+            0, int(get("RADIO_AUDIO_SAMPLE_LATENCY_MS"))
+        )
     if get("RADIO_AUDIO_ANNOUNCE_HEADROOM"):
         cfg.audio.announce_headroom = int(get("RADIO_AUDIO_ANNOUNCE_HEADROOM"))
     if get("RADIO_AUDIO_PLAY_TIMEOUT"):
@@ -583,6 +767,8 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.audio.play_pad_ms = int(get("RADIO_AUDIO_PLAY_PAD_MS"))
     if get("RADIO_AUDIO_PLAY_FADE_MS"):
         cfg.audio.play_fade_ms = max(0, int(get("RADIO_AUDIO_PLAY_FADE_MS")))
+    if get("RADIO_AUDIO_START_DELAY_MS"):
+        cfg.audio.start_delay_ms = max(0, int(get("RADIO_AUDIO_START_DELAY_MS")))
     if get("RADIO_AUDIO_SINK_VOLUME"):
         cfg.audio.sink_volume = max(
             0, min(100, int(get("RADIO_AUDIO_SINK_VOLUME")))
@@ -590,9 +776,23 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     if get("RADIO_AUDIO_BOOT_VOLUME"):
         cfg.audio.boot_volume = int(get("RADIO_AUDIO_BOOT_VOLUME"))
 
-    # GPIO: пин усилителя voiceHAT
+    # GPIO: пин усилителя voiceHAT, тон при удержании на паузе
     if get("RADIO_GPIO_AMP_PIN"):
         cfg.gpio.amp_pin = int(get("RADIO_GPIO_AMP_PIN"))
+    if get("RADIO_GPIO_TONE"):
+        cfg.gpio.tone_enabled = _as_bool(
+            get("RADIO_GPIO_TONE"), cfg.gpio.tone_enabled
+        )
+    if get("RADIO_GPIO_BEEP"):
+        cfg.gpio.beep_enabled = _as_bool(
+            get("RADIO_GPIO_BEEP"), cfg.gpio.beep_enabled
+        )
+    if get("RADIO_GPIO_SOURCE_HOLD"):
+        cfg.gpio.source_hold_seconds = float(get("RADIO_GPIO_SOURCE_HOLD"))
+    if get("RADIO_GPIO_POWEROFF_WARN"):
+        cfg.gpio.poweroff_warn_seconds = float(get("RADIO_GPIO_POWEROFF_WARN"))
+    if get("RADIO_GPIO_VOLUME_STEP"):
+        cfg.gpio.volume_click_step = int(get("RADIO_GPIO_VOLUME_STEP"))
 
     # Приветствие при загрузке
     if get("RADIO_BOOT_ENABLED"):

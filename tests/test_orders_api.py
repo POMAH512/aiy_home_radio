@@ -505,6 +505,34 @@ def test_now_single_local_has_no_prev(tmp_path) -> None:
     assert now["has_next"] is False
 
 
+def test_api_source_marks_manual_choice(tmp_path) -> None:
+    """Ручная смена источника через API снимает fallback автоплея."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD()
+    calls = []
+    app.extensions["autoplay"].note_manual_source = lambda: calls.append(True)
+    controller.toggle_source = lambda: None
+
+    resp = app.test_client().post("/api/source", json={})
+
+    assert resp.status_code == 200
+    assert calls == [True]
+
+
+def test_api_play_station_marks_manual_choice(tmp_path) -> None:
+    """Ручной выбор станции через API тоже снимает fallback."""
+    app, controller = _app(tmp_path)
+    controller.mpd = FakeMPD()
+    calls = []
+    app.extensions["autoplay"].note_manual_source = lambda: calls.append(True)
+    controller.play_station = lambda *a, **k: None
+
+    resp = app.test_client().post("/api/play/station/europa-plus")
+
+    assert resp.status_code == 200
+    assert calls == [True]
+
+
 def test_now_two_locals_have_prev(tmp_path) -> None:
     """Две локальные записи: «назад» в кольцевом буфере доступен."""
     app, controller = _app(tmp_path)

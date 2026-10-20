@@ -5,8 +5,9 @@
 (см. :mod:`radio.netutil`).
 
 Воспроизведение файлов (озвучка, джинглы, бипы) идёт через единый robust-плеер:
-по умолчанию ``ffmpeg`` (вывод в PulseAudio с ``pa_stream_drain`` при закрытии —
-хвост не обрезается), затем ``ffplay``, затем ``paplay``, затем ``aplay``. Каждый
+по умолчанию ``ffmpeg``, который отдаёт сырой PCM в ``pacat`` (нативный клиент
+libpulse дренит буфер при EOF — хвост не обрезается и нет провалов на
+voiceHAT), затем ``ffplay``, затем ``paplay``, затем ``aplay``. Каждый
 запуск ограничен таймаутом, поэтому проигрывание не может «зависнуть». На время
 объявления приглушается sink-ВХОД MPD (его ``application.name``) через
 ``pactl set-sink-input-volume`` и восстанавливается после; глобальный sink не
@@ -28,6 +29,8 @@ from typing import Callable, List, Optional, Set
 
 from . import netutil
 from .config import AudioConfig, NetConfig
+from .tone import parse_sink_input
+from .vlc_player import VlcSamplePlayer
 
 log = logging.getLogger(__name__)
 
@@ -35,8 +38,15 @@ log = logging.getLogger(__name__)
 _SAFE_TEXT_RE = re.compile(r"\s+")
 
 #: Плееры в порядке предпочтения для режима ``auto``.
-#: ``ffmpeg`` первым: его pulse-вывод сливает буфер при закрытии (хвост не режется).
+#: ``ffmpeg`` первым: он отдаёт PCM в ``pacat`` (libpulse дренит буфер при EOF).
 _PLAYER_CANDIDATES = ("ffmpeg", "ffplay", "paplay", "aplay")
+
+#: Параметры PCM-потока ``ffmpeg -> pacat``: частота, каналы, формат.
+#: Частота фиксирована 48000 (как у ``aresample``), чтобы длина пада в сэмплах
+#: и ``--latency-msec`` совпадали с реальным потоком.
+_PCM_RATE = 48000
+_PCM_CHANNELS = 2
+_PCM_FORMAT = "s16le"
 
 #: Предохранительный потолок проигрывания, сек (когда длительность неизвестна).
 #: Щедрый: длинные фразы (погода и т.п.) не должны обрываться по таймауту.
@@ -48,18 +58,25 @@ _PLAY_TIMEOUT_MIN = 5.0
 #: Запас к длительности файла при расчёте лимита, сек.
 _PLAY_TIMEOUT_MARGIN = 5.0
 
-#: Хвостовой «пад», мс: дописываем в выход ffmpeg тишину ПОСЛЕ конца аудио, чтобы
-#: PulseAudio, сбрасывающий ещё не отданный буфер при закрытии потока, терял
-#: тишину, а не речь. Измеренный сброс PA достигает ~1.9 с, поэтому 3000 мс
-#: (= 144000 сэмплов при 48 кГц — вариант, подтверждённый на слух на Pi).
+#: Хвостовой «пад» (тишина после конца аудио), мс — ГАРАНТИЯ против сброса
+#: буфера PulseAudio: при закрытии потока PA выбрасывает ещё не отданный буфер
+#: (до ~1.9 с). Пад в аудиопотоке теряется вместо последних сэмплов/слов.
+#: 1200 мс — компромисс «слышно целиком / не слишком долго». Пад — нижняя
+#: граница ожидания и после успешного дренажа (см. :meth:`TTS._wait_after_player`).
 #: Заменяется ``audio.play_pad_ms`` (env ``RADIO_AUDIO_PLAY_PAD_MS``).
-_PLAY_PAD_MS = 3000
+_PLAY_PAD_MS = 1200
+#: Как часто опрашивать исчезновение sink-input при дренаже PA, сек.
+_DRAIN_POLL = 0.05
+#: Верхний предел ожидания дренажа PA, сек.
+_DRAIN_MAX = 3.0
+#: Плееры, которые выводят звук через PulseAudio (sink-input ищется по pid).
+_PULSE_PLAYERS = ("ffmpeg", "ffplay", "paplay", "parec")
 
 #: Затухание в конце ИСХОДНОГО аудио, мс: короткий fade-out убирает резкий шаг
-#: последнего сэмпла (щелчок) у коротких джинглов/бипов, не заканчивающихся
-#: тишиной. Реализовано через ``areverse,afade=t=in,areverse`` (см.
-#: :func:`build_play_command`) — не требует точной длительности. ``0`` выключает.
-#: Заменяется ``audio.play_fade_ms`` (env ``RADIO_AUDIO_PLAY_FADE_MS``).
+#: последнего сэмпла (щелчок) у коротких джинглов/бипов. Реализовано через
+#: ``afade=t=out:st=<duration-fade>:d=<fade>`` — требует ИЗВЕСТНОЙ длительности
+#: (см. :func:`build_play_command`); без неё затухание не применяется. ``0``
+#: выключает. Заменяется ``audio.play_fade_ms`` (env ``RADIO_AUDIO_PLAY_FADE_MS``).
 _PLAY_FADE_MS = 40
 
 #: Таймаут вызова ffprobe, сек.
@@ -211,31 +228,40 @@ def build_play_command(
     device: Optional[str] = None,
     pad_ms: Optional[int] = None,
     fade_ms: Optional[int] = None,
+    duration: Optional[float] = None,
+    start_delay_ms: Optional[int] = None,
 ) -> List[str]:
     """Собирает команду проигрывания для выбранного плеера.
 
-    ``ffmpeg`` (авто-выбор) пишет в PulseAudio: ``ffmpeg -hide_banner -loglevel
-    error -nostdin -i <file> -af <chain> -f pulse <device>``. Цепочка ``-af``
-    строится В ЭТОМ порядке:
+    ``ffmpeg`` (авто-выбор) НЕ пишет в PulseAudio напрямую (muxer ``-f pulse``
+    теряет звук на voiceHAT): он отдаёт сырой PCM в stdout
+    (``-f s16le -ac 2 -ar 48000 -``), а вызывающий код соединяет его с
+    ``pacat`` (см. :func:`build_pacat_command` и
+    :meth:`TTS._run_pipeline`). Цепочка ``-af`` строится В ЭТОМ порядке:
 
     1. ``volume=<factor>`` — только если задана громкость (0..100 → 0.00..1.00);
     2. ``aresample=48000`` — детерминированная частота, чтобы длина пада была
        ровно ``48000 * pad_s`` сэмплов;
-    3. затухание в конце ИСХОДНОГО аудио (только если ``fade_ms`` > 0):
-       ``areverse,afade=t=in:st=0:d=<fade_s>,areverse`` — разворот, короткий
-       fade-in от нуля на развёрнутом сигнале (= fade-out на реальном конце),
-       обратный разворот. Трюк с ``areverse`` не требует точной длительности:
-       декодер режет LAME-паддинг, поэтому ``afade=t=out:st=<duration>`` стоял бы
-       ЗА настоящим концом и щелчок не убрал бы. Убирает резкий шаг последнего
-       сэмпла (напр. −23851 → 0) в конце джингла;
-    4. ``apad=pad_len=<N>`` — тишина после конца аудио. PulseAudio при закрытии
-       потока сбрасывает ещё не отданный буфер (~до 1.9 с); дописав тишину, мы
-       теряем её, а не последние слова. Используется ТОЛЬКО ``pad_len``: у ffmpeg
-       4.1.6 на устройстве нет ``pad_dur``/``whole_dur`` (падение при запуске).
+    3. ``adelay=<d>|<d>`` — короткая тишина в начале (только если ``d`` > 0),
+       чтобы PulseAudio успел открыть поток до первых сэмплов речи: иначе
+       начало фразы «съедается» на старте sink-input;
+    4. ``afade=t=out:st=<duration-fade>:d=<fade>`` — затухание в конце
+       ИСХОДНОГО аудио, убирает резкий шаг последнего сэмпла (щелчок). Только
+       если ``fade_ms`` > 0 И известна ``duration`` И ``duration > fade_s``.
+       ``areverse``-трюк убран: он заставлял ffmpeg декодировать ВЕСЬ файл до
+       первого звука (для минутных джинглов — секунды задержки);
+    5. ``apad=pad_len=<N>`` — тишина после конца аудио. ``pacat`` дренит буфер
+       при EOF, поэтому пад здесь — страховка от обрезки последних сэмплов.
+       Используется ТОЛЬКО ``pad_len``: у ffmpeg 4.1.6 на устройстве нет
+       ``pad_dur``/``whole_dur`` (падение при запуске).
 
     ``pad_ms`` — длина пада в мс (``None`` → :data:`_PLAY_PAD_MS`);
     ``fade_ms`` — длина затухания в мс (``None`` → :data:`_PLAY_FADE_MS`, ``0``
-    выключает затухание). Для ``ffplay``/``paplay``/``aplay`` команда прежняя.
+    выключает затухание); ``duration`` — длительность файла, сек (нужна для
+    позиции fade-out); ``start_delay_ms`` — тишина в начале, мс (``None``/``0`` —
+    без задержки); ``device`` — оставлен для совместимости вызовов и в
+    ffmpeg-пути игнорируется (устройство задаёт ``pacat``/дефолт PulseAudio).
+    Для ``ffplay``/``paplay``/``aplay`` команда прежняя.
     """
     target = str(path)
     if player == "ffmpeg":
@@ -251,15 +277,27 @@ def build_play_command(
         filters: List[str] = []
         if volume is not None:
             filters.append(f"volume={max(0, min(100, int(volume))) / 100:.2f}")
-        filters.append("aresample=48000")
+        filters.append(f"aresample={_PCM_RATE}")
+        delay_ms = max(0, int(start_delay_ms)) if start_delay_ms is not None else 0
+        if delay_ms > 0:
+            filters.append(f"adelay={delay_ms}|{delay_ms}")
         fade_s = _play_fade_seconds(fade_ms)
-        if fade_s > 0:
-            filters.append("areverse")
-            filters.append(f"afade=t=in:st=0:d={fade_s:.3f}")
-            filters.append("areverse")
-        pad_len = int(48000 * _play_pad_seconds(pad_ms))
+        if fade_s > 0 and duration is not None and duration > fade_s:
+            start = max(0.0, float(duration) - fade_s)
+            filters.append(f"afade=t=out:st={start:.3f}:d={fade_s:.3f}")
+        pad_len = int(_PCM_RATE * _play_pad_seconds(pad_ms))
         filters.append(f"apad=pad_len={pad_len}")
-        command += ["-af", ",".join(filters), "-f", "pulse", _pulse_device(device)]
+        command += [
+            "-af",
+            ",".join(filters),
+            "-f",
+            _PCM_FORMAT,
+            "-ac",
+            str(_PCM_CHANNELS),
+            "-ar",
+            str(_PCM_RATE),
+            "-",
+        ]
         return command
     if player == "ffplay":
         command = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]
@@ -272,6 +310,59 @@ def build_play_command(
     if player == "aplay":
         return ["aplay", "-q", target]
     return [player, target]
+
+
+def build_pacat_command(latency_ms: Optional[int] = None) -> List[str]:
+    """Команда ``pacat``: приём сырого PCM из stdin и вывод в PulseAudio.
+
+    Нативный клиент libpulse дренит буфер при EOF (в отличие от muxer
+    ``-f pulse`` в ffmpeg и aout libvlc, которые на voiceHAT теряют звук).
+    ``latency_ms`` > 0 добавляет ``--latency-msec N``; ``0``/``None`` — не
+    передаём (дефолт PulseAudio).
+    """
+    command = [
+        "pacat",
+        "--playback",
+        "--raw",
+        f"--format={_PCM_FORMAT}",
+        f"--rate={_PCM_RATE}",
+        f"--channels={_PCM_CHANNELS}",
+    ]
+    if latency_ms is not None:
+        try:
+            value = int(latency_ms)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            command += ["--latency-msec", str(value)]
+    return command
+
+
+def build_sample_pipeline(
+    path: Path,
+    volume: Optional[int] = None,
+    pad_ms: Optional[int] = None,
+    fade_ms: Optional[int] = None,
+    duration: Optional[float] = None,
+    start_delay_ms: Optional[int] = None,
+    latency_ms: Optional[int] = None,
+) -> tuple:
+    """Пара команд ``(ffmpeg, pacat)`` для проигрывания сэмпла.
+
+    ``ffmpeg`` декодирует файл, применяет фильтры и пишет PCM в stdout;
+    ``pacat`` читает этот поток из stdin (см. :meth:`TTS._run_pipeline`).
+    Перенаправление ``ffmpeg.stdout -> pacat.stdin`` делает вызывающий код.
+    """
+    ffmpeg_command = build_play_command(
+        "ffmpeg",
+        path,
+        volume=volume,
+        pad_ms=pad_ms,
+        fade_ms=fade_ms,
+        duration=duration,
+        start_delay_ms=start_delay_ms,
+    )
+    return ffmpeg_command, build_pacat_command(latency_ms)
 
 
 def _ffprobe_duration(path: Path) -> Optional[float]:
@@ -303,6 +394,26 @@ def _ffprobe_duration(path: Path) -> Optional[float]:
     return value if value > 0 else None
 
 
+def _playback_limit(
+    duration: Optional[float],
+    cap: float = _PLAY_TIMEOUT_CAP,
+    pad_ms: Optional[int] = None,
+) -> float:
+    """Лимит проигрывания по УЖЕ известной длительности (без ffprobe).
+
+    ``duration is None`` — длительность неизвестна: возвращаем ``cap``
+    (минимум :data:`_PLAY_TIMEOUT_MIN`). Иначе — ``duration + margin + pad``,
+    не урезая сверху ``cap``: длинные фразы (погода) не должны обрываться.
+    """
+    if duration is None:
+        base = float(cap) if cap and float(cap) > 0 else _PLAY_TIMEOUT_CAP
+        return max(_PLAY_TIMEOUT_MIN, base)
+    return max(
+        _PLAY_TIMEOUT_MIN,
+        float(duration) + _PLAY_TIMEOUT_MARGIN + _play_pad_seconds(pad_ms),
+    )
+
+
 def playback_timeout(
     path: Path,
     cap: float = _PLAY_TIMEOUT_CAP,
@@ -315,15 +426,12 @@ def playback_timeout(
     ``duration + margin + pad``. ``audio.play_timeout`` — явный потолок для
     СЛУЧАЯ НЕИЗВЕСТНОЙ длительности (ffprobe не дал ответа), по умолчанию
     щедрый :data:`_PLAY_TIMEOUT_CAP`. Ниже :data:`_PLAY_TIMEOUT_MIN` не опускаемся.
+
+    Если длительность уже известна вызывающему (``play_file``), используйте
+    :func:`_playback_limit`: это избавляет от повторного запуска ffprobe
+    (~0.5 с на Pi) перед каждым сэмплом.
     """
-    duration = _ffprobe_duration(path)
-    if duration is None:
-        base = float(cap) if cap and float(cap) > 0 else _PLAY_TIMEOUT_CAP
-        return max(_PLAY_TIMEOUT_MIN, base)
-    return max(
-        _PLAY_TIMEOUT_MIN,
-        duration + _PLAY_TIMEOUT_MARGIN + _play_pad_seconds(pad_ms),
-    )
+    return _playback_limit(_ffprobe_duration(path), cap, pad_ms)
 
 
 class TTS:
@@ -340,6 +448,31 @@ class TTS:
         self.net = net or NetConfig()
         #: Временные файлы длинных (некешируемых) фраз: удаляются после проигрывания.
         self._transient: Set[Path] = set()
+        #: Диагностика последнего синтеза: ``(секунды, кеш?, текст)``.
+        self._last_synth: Optional[tuple] = None
+        #: libvlc-плеер сэмплов: только при ``audio.sample_player == "vlc"`` и
+        #: доступном libvlc. ``None`` → прежний ffmpeg-путь (дренаж PA + пад).
+        self._vlc: Optional[VlcSamplePlayer] = self._make_vlc_player()
+
+    def _make_vlc_player(self) -> Optional[VlcSamplePlayer]:
+        """Создаёт VLC-плеер, если он выбран в конфиге и реально доступен."""
+        choice = str(getattr(self.audio, "sample_player", "vlc") or "").strip().lower()
+        if choice != "vlc":
+            log.debug("TTS: движок сэмплов %r — VLC не используется", choice)
+            return None
+        try:
+            player = VlcSamplePlayer()
+        except Exception as exc:  # noqa: BLE001 - без libvlc живём на ffmpeg
+            log.warning("TTS: VLC недоступен (%s) — фолбэк на ffmpeg", exc)
+            return None
+        if not player.available():
+            log.warning(
+                "TTS: VLC недоступен (%s) — фолбэк на ffmpeg",
+                getattr(player, "error", None) or "нет libvlc",
+            )
+            return None
+        log.info("TTS: сэмплы играет libvlc (audio.sample_player=vlc)")
+        return player
 
     # --- синтез ----------------------------------------------------------
 
@@ -365,8 +498,10 @@ class TTS:
         if not text:
             raise TTSError("Пустой текст для озвучки")
 
+        started = time.monotonic()
         cached = self.cache_path(text)
         if should_cache(text) and cached.is_file() and cached.stat().st_size > 0:
+            self._remember_synthesis(started, True, text)
             return cached
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -406,9 +541,35 @@ class TTS:
 
         if target is None:
             self._transient.add(tmp_path)
+            self._remember_synthesis(started, False, text)
             return tmp_path
         tmp_path.replace(target)
+        self._remember_synthesis(started, False, text)
         return target
+
+    def _remember_synthesis(
+        self, started: float, cache_hit: bool, text: str
+    ) -> None:
+        """Запоминает длительность синтеза для сводного DEBUG-лога в play_file."""
+        self._last_synth = (time.monotonic() - started, cache_hit, text)
+
+    def _log_playback_timing(self, play_elapsed: float) -> None:
+        """Пишет фазы «синтез + проигрыш» и INFO при суммарно > 2 с."""
+        synth = self._last_synth
+        self._last_synth = None
+        if synth is None:
+            log.debug("TTS: проигрыш %.2f с", play_elapsed)
+            return
+        synth_elapsed, cache_hit, text = synth
+        log.debug(
+            "TTS: синтез %.2f с (%s), проигрыш %.2f с",
+            synth_elapsed,
+            "кеш" if cache_hit else "gTTS",
+            play_elapsed,
+        )
+        total = synth_elapsed + play_elapsed
+        if total > 2.0:
+            log.info("TTS: медленная озвучка %.2f с (%r)", total, text)
 
     def _synthesize_attempt(self, text: str, lang: str, tmp_path: Path) -> None:
         """Одна попытка синтеза с ограничением сокета по умолчанию."""
@@ -452,6 +613,27 @@ class TTS:
         path = self.synthesize(text)
         self.play_file(path, duck=duck, volume=volume, wait_pad=wait_pad)
 
+    def prepare(self, text: str) -> Optional[Path]:
+        """Готовит фразу в кеше БЕЗ проигрывания (``None`` при сбое синтеза).
+
+        Нужно для фраз, которые должны звучать мгновенно по событию (например,
+        предупреждение и «Выключение» при удержании кнопки): gTTS вызывается
+        заранее, а на месте играется уже готовый файл через
+        :meth:`play_prepared`.
+        """
+        try:
+            path = self.synthesize(text)
+        except TTSError as exc:
+            log.warning("Не удалось подготовить фразу %r: %s", text, exc)
+            return None
+        # prepare — только прогрев кеша: не приписываем его время следующему play_file.
+        self._last_synth = None
+        return path
+
+    def play_prepared(self, path, duck: bool = True) -> None:
+        """Играет заранее подготовленный файл (без синтеза gTTS)."""
+        self.play_file(Path(path), duck=duck)
+
     def play_file(
         self,
         path: Path,
@@ -460,29 +642,109 @@ class TTS:
         wait_pad: bool = True,
         pad_ms: Optional[int] = None,
     ) -> None:
-        """Проигрывает аудиофайл (mp3/ogg/wav) через robust-плеер.
+        """Проигрывает аудиофайл (mp3/ogg/wav) через выбранный движок.
 
-        Используется для озвучки, джинглов и бипов — все они проходят через
-        один и тот же декодирующий плеер с ограничением времени (по умолчанию
-        ``ffmpeg`` → PulseAudio). Метод НЕ возвращается раньше реального конца
-        аудио: ffmpeg выходит, как только исчерпан ВХОД, не дожидаясь, пока PA
-        доиграет выходной буфер, поэтому после плеера дожидаемся измеренной
-        длительности (+ хвостовой запас ``audio.play_pad_ms``). Иначе
-        ``control._with_pause`` снимает паузу MPD, а ``_DuckContext`` возвращает
-        громкость музыки раньше времени — и последние слова затираются. Временный
-        файл некешируемой (длинной) фразы удаляется после проигрывания.
+        Движок выбирает ``audio.sample_player``:
 
-        ``pad_ms`` переопределяет ``audio.play_pad_ms`` для ЭТОГО вызова (пад
-        остаётся в аудиопотоке). ``wait_pad=False`` оставляет пад в потоке, но
-        ждёт только измеренную длительность: следующая часть (например, второй
-        джингл приветствия) стартует, пока тишина пада ещё доигрывается. Для
-        объявлений/бипов оставляйте ``wait_pad=True``, иначе музыка снимется с
-        паузы/восстановит громкость раньше реального конца.
+        - ``vlc`` (по умолчанию) — libvlc, если он доступен: ждём событие
+          ``MediaPlayerEndReached`` (реальный конец звука), затем выдерживаем
+          ``audio.sample_tail_ms`` явной тишины. Никаких ``areverse/adelay/
+          apad`` и пада 1200 мс: буфер PA уже отдан libvlc;
+        - ``ffmpeg`` (или VLC недоступен) — ``ffmpeg | pacat``: ffmpeg отдаёт
+          PCM в stdout, нативный ``pacat`` дренит буфер при EOF; после обоих
+          процессов — ``audio.sample_tail_ms``. Если ffmpeg нет, работают
+          ``ffplay``/``paplay``/``aplay`` прежним путём с дренажом PA и падом
+          ``audio.play_pad_ms``.
+
+        Ducking/пауза MPD остаются обёрткой СНАРУЖИ воспроизведения: музыка
+        приглушается/паузится до вызова движка и восстанавливается ТОЛЬКО
+        после возврата (для VLC — после события конца и хвостовой тишины).
+        Иначе ``control._with_pause`` снимает паузу MPD, а ``_DuckContext``
+        возвращает громкость музыки раньше времени — последние слова затираются.
+        Временный файл некешируемой (длинной) фразы удаляется после проигрывания.
+
+        ``pad_ms``/``wait_pad`` действуют только на ffmpeg-путь (в VLC-пути пада
+        нет; хвост задаёт ``audio.sample_tail_ms``).
         """
         path = Path(path)
         if not path.is_file():
             raise TTSError(f"Аудиофайл не найден: {path}")
 
+        duration = _ffprobe_duration(path)
+        started = time.monotonic()
+        try:
+            if self._vlc is not None and self._vlc.available():
+                if duck:
+                    with self._ducked():
+                        self._play_via_vlc(path, duration, volume)
+                else:
+                    self._play_via_vlc(path, duration, volume)
+                return
+
+            # --- ffmpeg/ffplay/paplay: прежний путь с дренажом PA и падом ---
+            self._play_via_ffmpeg(
+                path, duration, duck, volume, wait_pad, pad_ms, started
+            )
+        finally:
+            self._log_playback_timing(time.monotonic() - started)
+            self._discard_transient(path)
+
+    def _play_via_vlc(
+        self,
+        path: Path,
+        duration: Optional[float],
+        volume: Optional[int],
+    ) -> None:
+        """Играет файл через libvlc и выдерживает ``audio.sample_tail_ms``.
+
+        libvlc отдаёт ``EndReached`` после реального конца, поэтому пад не
+        нужен. При сбое/таймауте VLC не переигрываем через ffmpeg (звук мог
+        уже прозвучать) — только предупреждаем.
+        """
+        player = self._vlc
+        if player is None:  # защита от гонки с close()
+            return
+        timeout = self._vlc_timeout(duration)
+        ok = False
+        try:
+            ok = player.play(path, volume=volume, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - libvlc не должен ронять TTS
+            log.warning("VLC: сбой воспроизведения %s: %s", Path(path).name, exc)
+        if not ok:
+            log.warning("VLC: сэмпл %s не доиграл", Path(path).name)
+            return
+        tail_ms = max(0, int(getattr(self.audio, "sample_tail_ms", 250) or 0))
+        if tail_ms:
+            time.sleep(tail_ms / 1000.0)
+
+    def _vlc_timeout(self, duration: Optional[float]) -> float:
+        """Лимит ожидания VLC: длительность + 5 с (или прежний cap)."""
+        if duration:
+            return float(duration) + _PLAY_TIMEOUT_MARGIN
+        cap = getattr(self.audio, "play_timeout", None)
+        try:
+            limit = float(cap) if cap else _PLAY_TIMEOUT_CAP
+        except (TypeError, ValueError):
+            limit = _PLAY_TIMEOUT_CAP
+        return max(_PLAY_TIMEOUT_MIN, limit)
+
+    def _play_via_ffmpeg(
+        self,
+        path: Path,
+        duration: Optional[float],
+        duck: bool,
+        volume: Optional[int],
+        wait_pad: bool,
+        pad_ms: Optional[int],
+        started: float,
+    ) -> None:
+        """FFmpeg-движок: ``ffmpeg | pacat`` для ffmpeg, прежний путь иначе.
+
+        Для ``ffmpeg`` используется пара процессов (декодер → нативный
+        libpulse-клиент): muxer ``-f pulse`` терял звук на voiceHAT. Для
+        ``ffplay``/``paplay``/``aplay`` остаётся прежний одиночный запуск с
+        дренажом PA и падом.
+        """
         player = resolve_player(self.audio.player)
         if player is None:
             raise TTSError(
@@ -493,6 +755,15 @@ class TTS:
         chosen_volume = volume if volume is not None else self.audio.player_volume
         pad = pad_ms if pad_ms is not None else getattr(self.audio, "play_pad_ms", None)
         fade_ms = getattr(self.audio, "play_fade_ms", None)
+        start_delay_ms = getattr(self.audio, "start_delay_ms", 150)
+
+        if player == "ffmpeg":
+            self._play_via_pacat(
+                path, duration, duck, chosen_volume, wait_pad, pad, fade_ms,
+                start_delay_ms,
+            )
+            return
+
         command = build_play_command(
             player,
             path,
@@ -500,25 +771,198 @@ class TTS:
             getattr(self.audio, "sink", None),
             pad,
             fade_ms,
+            duration=duration,
+            start_delay_ms=start_delay_ms,
         )
         timeout = playback_timeout(path, self.audio.play_timeout, pad_ms=pad)
 
-        duration = _ffprobe_duration(path)
-        started = time.monotonic()
-        try:
-            if duck:
-                # Ждём внутри ducking-контекста: музыка должна оставаться
-                # приглушённой до реального конца объявления.
-                with self._ducked():
-                    self._run_then_wait(
-                        command, timeout, duration, pad, started, wait_pad
-                    )
-            else:
+        if duck:
+            # Ждём внутри ducking-контекста: музыка должна оставаться
+            # приглушённой до реального конца объявления.
+            with self._ducked():
                 self._run_then_wait(
                     command, timeout, duration, pad, started, wait_pad
                 )
+        else:
+            self._run_then_wait(
+                command, timeout, duration, pad, started, wait_pad
+            )
+
+    def _play_via_pacat(
+        self,
+        path: Path,
+        duration: Optional[float],
+        duck: bool,
+        volume: Optional[int],
+        wait_pad: bool,
+        pad_ms: Optional[int],
+        fade_ms: Optional[int],
+        start_delay_ms: Optional[int],
+    ) -> None:
+        """Играет через ``ffmpeg | pacat`` и ждёт реального конца.
+
+        ``pacat`` при EOF сам дренит буфер PulseAudio, поэтому после
+        завершения ОБОИХ процессов добавляется только ``audio.sample_tail_ms``
+        (явная тишина для снятия ducking). Никакого опроса sink-input не нужно.
+        """
+        latency_ms = getattr(self.audio, "sample_latency_ms", None)
+        ffmpeg_command, pacat_command = build_sample_pipeline(
+            path,
+            volume=volume,
+            pad_ms=pad_ms,
+            fade_ms=fade_ms,
+            duration=duration,
+            start_delay_ms=start_delay_ms,
+            latency_ms=latency_ms,
+        )
+        timeout = _playback_limit(duration, self.audio.play_timeout, pad_ms=pad_ms)
+
+        def run() -> None:
+            if not self._run_pipeline(ffmpeg_command, pacat_command, timeout):
+                return
+            tail_ms = max(0, int(getattr(self.audio, "sample_tail_ms", 250) or 0))
+            if wait_pad and tail_ms:
+                time.sleep(tail_ms / 1000.0)
+
+        if duck:
+            with self._ducked():
+                run()
+        else:
+            run()
+
+    def _run_pipeline(
+        self,
+        ffmpeg_command: List[str],
+        pacat_command: List[str],
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Запускает ``ffmpeg | pacat``: PCM из stdout первого в stdin второго.
+
+        Возвращает ``True`` при успехе. Ошибка ``pacat`` — warning и ``False``
+        (звук мог не пойти, но не роняем поток объявлений); ошибка/таймаут
+        ``ffmpeg`` — :class:`TTSError`. Оба процесса всегда дожидаются и
+        переиспользуются (без зомби), PIPE закрывается сразу после запуска
+        ``pacat``.
+        """
+        ffmpeg_proc = None
+        pacat_proc = None
+        try:
+            try:
+                ffmpeg_proc = subprocess.Popen(
+                    ffmpeg_command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except FileNotFoundError as exc:
+                raise TTSError(
+                    f"Команда не найдена: {ffmpeg_command[0]}"
+                ) from exc
+            except OSError as exc:
+                raise TTSError(
+                    f"Не удалось запустить {ffmpeg_command[0]}: {exc}"
+                ) from exc
+
+            try:
+                pacat_proc = subprocess.Popen(
+                    pacat_command,
+                    stdin=ffmpeg_proc.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except FileNotFoundError as exc:
+                raise TTSError(
+                    f"Команда не найдена: {pacat_command[0]}"
+                ) from exc
+            except OSError as exc:
+                raise TTSError(
+                    f"Не удалось запустить {pacat_command[0]}: {exc}"
+                ) from exc
+            finally:
+                # У pacat свой дескриптор stdin; родительская копия не нужна.
+                stream = getattr(ffmpeg_proc, "stdout", None)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+            deadline = (
+                None if timeout is None else time.monotonic() + float(timeout)
+            )
+            ffmpeg_status = self._wait_pipeline_process(ffmpeg_proc, deadline)
+            pacat_status = self._wait_pipeline_process(pacat_proc, deadline)
+
+            if ffmpeg_status == "timeout" or pacat_status == "timeout":
+                limit = f"{timeout:.0f} с" if timeout else "без лимита"
+                raise TTSError(
+                    f"Проигрывание превысило лимит {limit} (ffmpeg|pacat)"
+                )
+
+            if getattr(pacat_proc, "returncode", 0):
+                detail = self._process_stderr(pacat_proc) or str(
+                    pacat_proc.returncode
+                )
+                log.warning(
+                    "TTS: pacat завершился с ошибкой (%s) — звук сэмпла потерян",
+                    detail,
+                )
+                return False
+
+            if getattr(ffmpeg_proc, "returncode", 0):
+                detail = self._process_stderr(ffmpeg_proc) or str(
+                    ffmpeg_proc.returncode
+                )
+                raise TTSError(
+                    f"Ошибка воспроизведения (ffmpeg): {detail}"
+                )
+            return True
         finally:
-            self._discard_transient(path)
+            for process in (ffmpeg_proc, pacat_proc):
+                if process is not None and process.poll() is None:
+                    self._kill_pipeline_process(process)
+
+    def _wait_pipeline_process(self, process, deadline: Optional[float]) -> str:
+        """Ждёт процесс до общего дедлайна; ``ok``/``timeout`` (с kill)."""
+        if deadline is None:
+            process.wait()
+            return "ok"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self._kill_pipeline_process(process)
+            return "timeout"
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            self._kill_pipeline_process(process)
+            return "timeout"
+        return "ok"
+
+    def _kill_pipeline_process(self, process) -> None:
+        """Убивает процесс и обязательно дожидается его (без зомби)."""
+        try:
+            process.kill()
+        except Exception:  # noqa: BLE001 - процесс мог уже умереть
+            pass
+        try:
+            process.wait()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _process_stderr(process) -> str:
+        """Последняя строка stderr процесса (``""``, если прочитать нельзя)."""
+        stream = getattr(process, "stderr", None)
+        if stream is None:
+            return ""
+        try:
+            text = stream.read()
+        except Exception:  # noqa: BLE001
+            return ""
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+        lines = str(text or "").strip().splitlines()
+        return lines[-1] if lines else ""
 
     def _run_then_wait(
         self,
@@ -529,23 +973,132 @@ class TTS:
         started: float,
         wait_pad: bool = True,
     ) -> None:
-        """Запускает плеер и дожидается реального конца аудио (в ``finally``).
+        """Запускает плеер и дожидается реального конца звука.
 
-        Плеер (ffmpeg) возвращается, как только закончился вход, но PulseAudio
-        ещё отдаёт выходной буфер. Дожидаемся ``duration + pad`` от старта —
-        и при успехе, и при ошибке (``finally``). ``wait_pad=False`` — ждём
-        только ``duration`` (пад остаётся в потоке, но следующая часть может
-        начинаться, пока он доигрывается). Если длительность неизвестна
-        (нет ffprobe) — не ждём.
+        Плеер (ffmpeg/ffplay/paplay) возвращается, как только закончился вход,
+        но PulseAudio ещё отдаёт выходной буфер. Если плеер пишет в PA, ищем его
+        sink-input по pid и ждём исчезновения из ``pactl list short sink-inputs``
+        (опрос ~50 мс, предел ``min(3 с, duration+1 с)``). Если sink-input не
+        найден или pactl недоступен — откатываемся на прежний ``duration + pad``.
+        Ждём и при ошибке плеера (``finally``).
         """
-        tail = _play_pad_seconds(pad_ms) if wait_pad else 0.0
+        process = None
         try:
-            self._run(command, timeout)
+            process = self._run(command, timeout)
         finally:
-            if duration is not None:
-                remaining = duration + tail - (time.monotonic() - started)
-                if remaining > 0:
-                    time.sleep(remaining)
+            self._wait_after_player(
+                command,
+                process,
+                timeout,
+                duration,
+                pad_ms,
+                started,
+                wait_pad,
+            )
+
+    def _wait_after_player(
+        self,
+        command: List[str],
+        process,
+        timeout: Optional[float],
+        duration: Optional[float],
+        pad_ms: Optional[int],
+        started: float,
+        wait_pad: bool,
+    ) -> None:
+        """Ждёт дренаж PA, но не меньше ``duration + pad`` от старта.
+
+        Дренаж (исчезновение sink-input) — верхняя оценка реального конца
+        звука; пад — нижняя ГАРАНТИЯ: PulseAudio при закрытии потока сбрасывает
+        недоигранный буфер (до ~1.9 с), поэтому даже после успешного дренажа
+        досыпаем остаток до ``duration + pad``. Итог = максимум(дренаж,
+        duration + pad), но не дольше ``playback_timeout``.
+        """
+        if duration is None:
+            return
+        tail = _play_pad_seconds(pad_ms) if wait_pad else 0.0
+        if command and command[0] in _PULSE_PLAYERS and process is not None:
+            pid = getattr(process, "pid", None)
+            sink = self._pulse_sink_input_id(pid)
+            if sink is not None:
+                limit = min(_DRAIN_MAX, float(duration) + 1.0)
+                if timeout is not None:
+                    limit = min(
+                        limit, max(0.0, timeout - (time.monotonic() - started))
+                    )
+                gone, waited = self._wait_sink_input_gone(sink, limit)
+                if gone is True:
+                    log.debug(
+                        "TTS: дренаж PA %.2f с (sink-input #%s исчез)",
+                        waited,
+                        sink,
+                    )
+                elif gone is False:
+                    log.debug(
+                        "TTS: дренаж PA %.2f с (таймаут sink-input #%s)",
+                        waited,
+                        sink,
+                    )
+                else:
+                    log.debug(
+                        "TTS: дренаж PA недоступен (pactl), фолбэк на пад"
+                    )
+            else:
+                log.debug("TTS: sink-input не найден — фолбэк на пад")
+        else:
+            log.debug("TTS: плеер без PulseAudio — фолбэк на пад")
+
+        # Пад — нижняя граница ожидания (после любого пути выше).
+        remaining = float(duration) + tail - (time.monotonic() - started)
+        if timeout is not None:
+            # Предел play_timeout не нарушаем.
+            remaining = min(
+                remaining, max(0.0, timeout - (time.monotonic() - started))
+            )
+        if remaining > 0:
+            time.sleep(remaining)
+            log.debug("TTS: пад %.2f с (после дренажа)", remaining)
+
+    def _pulse_sink_input_id(self, pid) -> Optional[int]:
+        """Id sink-input процесса ``pid`` (только при доступном pactl)."""
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return None
+        try:
+            result = self._run_mixer(["list", "sink-inputs"], timeout=2.0)
+        except Exception as exc:  # noqa: BLE001 - pactl может отсутствовать
+            log.debug("TTS: pactl list sink-inputs: %s", exc)
+            return None
+        return parse_sink_input(getattr(result, "stdout", "") or "", pid)
+
+    def _sink_input_present(self, index: int) -> Optional[bool]:
+        """Есть ли sink-input ``index`` в PulseAudio (``None`` — pactl недоступен)."""
+        try:
+            result = self._run_mixer(["list", "short", "sink-inputs"], timeout=2.0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("TTS: pactl short sink-inputs: %s", exc)
+            return None
+        text = getattr(result, "stdout", "") or ""
+        for line in str(text).splitlines():
+            parts = line.split()
+            if parts and parts[0].rstrip(":") == str(index):
+                return True
+        return False
+
+    def _wait_sink_input_gone(self, index: int, limit: float):
+        """Ждёт исчезновения sink-input; ``(gone|None, секунды)``."""
+        began = time.monotonic()
+        while True:
+            present = self._sink_input_present(index)
+            if present is None:
+                return None, time.monotonic() - began
+            if not present:
+                return True, time.monotonic() - began
+            remaining = limit - (time.monotonic() - began)
+            if remaining <= 0:
+                return False, time.monotonic() - began
+            time.sleep(min(_DRAIN_POLL, remaining))
 
     def _discard_transient(self, path: Path) -> None:
         """Удаляет временный файл длинной фразы после проигрывания (если это он)."""
@@ -570,20 +1123,33 @@ class TTS:
         if beep and Path(beep).is_file():
             self.play_file(Path(beep), duck=duck)
 
-    def _run(self, command: List[str], timeout: Optional[float] = None) -> None:
-        """Запускает проигрыватель, гарантированно завершаясь по таймауту."""
+    def _run(self, command: List[str], timeout: Optional[float] = None):
+        """Запускает проигрыватель; возвращает процесс (pid нужен для дренажа PA)."""
         try:
-            subprocess.run(
+            process = subprocess.Popen(
                 command,
-                check=True,
-                timeout=timeout,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
             )
         except FileNotFoundError as exc:
             raise TTSError(f"Команда не найдена: {command[0]}") from exc
+        except OSError as exc:
+            raise TTSError(
+                f"Не удалось запустить {command[0]}: {exc}"
+            ) from exc
+        try:
+            _out, err = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            try:
+                process.kill()
+            except Exception:  # noqa: BLE001 - процесс мог уже умереть
+                pass
+            try:
+                process.communicate()
+            except Exception:  # noqa: BLE001
+                pass
             limit = f"{timeout:.0f} с" if timeout else "без лимита"
             raise TTSError(
                 f"Проигрывание превысило лимит {limit} ({command[0]})"
@@ -594,6 +1160,13 @@ class TTS:
             raise TTSError(
                 f"Ошибка воспроизведения ({command[0]}): {detail}"
             ) from exc
+        if getattr(process, "returncode", 0):
+            detail = str(err or "").strip().splitlines()
+            detail = detail[-1] if detail else str(process.returncode)
+            raise TTSError(
+                f"Ошибка воспроизведения ({command[0]}): {detail}"
+            )
+        return process
 
     # --- ducking (sink-INPUT MPD, а не глобальный sink) ------------------
 

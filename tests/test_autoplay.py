@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 from radio.autoplay import Autoplay, is_user_paused, set_user_paused
+from radio.control import SOURCE_PLAYLIST, SOURCE_RADIO
 
 
 class FakeMPD:
@@ -27,6 +29,8 @@ class FakeController:
     def __init__(self) -> None:
         self.mpd = FakeMPD()
         self.locals = []
+        self.source = SOURCE_PLAYLIST
+        self.station_id: Optional[str] = None
         self.played_playlist = 0
         self.played_stations = []
 
@@ -689,6 +693,71 @@ def test_resume_when_queue_full_and_stopped(tmp_path) -> None:
     _auto(cfg, FakeWave(), ctrl, StubFetcher())._maybe_resume()
 
     assert ctrl.played_playlist == 1
+
+
+def test_resume_radio_reconnects_station_not_playlist(tmp_path) -> None:
+    """Мёртвое радио: переподключаем ту же станцию, плейлист не трогаем."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.source = SOURCE_RADIO
+    ctrl.station_id = "europa-plus"
+    ctrl.locals = ["a.ogg"]  # очередь не пуста, но это не повод уходить в список
+    ctrl.mpd.state = "stop"
+
+    _auto(cfg, FakeWave(), ctrl, StubFetcher())._maybe_resume()
+
+    assert ctrl.played_stations == ["europa-plus"]
+    assert ctrl.played_playlist == 0
+
+
+def test_resume_radio_without_station_id_uses_default(tmp_path) -> None:
+    """Без сохранённого id play_station() сам выберет текущую/первую станцию."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.source = SOURCE_RADIO
+    ctrl.station_id = None
+    ctrl.mpd.state = "stop"
+
+    _auto(cfg, FakeWave(), ctrl, StubFetcher())._maybe_resume()
+
+    assert ctrl.played_stations == [None]
+    assert ctrl.played_playlist == 0
+
+
+def test_resume_playlist_keeps_playlist(tmp_path) -> None:
+    """Мёртвый плейлист с непустой очередью — прежнее возобновление списка."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.locals = ["a.ogg"]
+    ctrl.mpd.state = "stop"
+
+    _auto(cfg, FakeWave(), ctrl, StubFetcher())._maybe_resume()
+
+    assert ctrl.played_playlist == 1
+    assert ctrl.played_stations == []
+
+
+def test_note_manual_source_disables_fallback_return(tmp_path) -> None:
+    """Ручной выбор источника снимает fallback: список сам не возвращается."""
+    cfg = make_cfg(tmp_path)
+    ctrl = FakeController()
+    auto = _auto(cfg, FakeWave(), ctrl, StubFetcher())
+
+    auto._fallback_active = True
+    auto.note_manual_source()
+    assert auto._fallback_active is False
+    data = json.loads(
+        (cfg.paths.data_dir / "autoplay_state.json").read_text(encoding="utf-8")
+    )
+    assert data["fallback_active"] is False
+
+    ctrl.locals = ["a.ogg"]
+    ctrl.mpd.state = "play"
+    ctrl.mpd.song = {"file": "http://stream.example/radio"}
+    auto._maybe_fallback()
+
+    assert ctrl.played_playlist == 0
 
 
 def test_tick_disabled_noop(tmp_path) -> None:

@@ -8,13 +8,21 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
 
-from radio import gpio_io, led as led_mod
-from radio.config import Config, GPIOConfig
+from radio import gpio_io, led as led_mod, stations as station_catalog
+from radio.config import (
+    PROJECT_ROOT,
+    RAMP_PHASES,
+    Config,
+    GPIOConfig,
+    _build_config,
+)
 from radio.gpio_io import GESTURES, GestureController
 
 
@@ -49,6 +57,29 @@ class FakeLED:
         self.closed += 1
 
 
+class FakeTimer:
+    """Подменяет ``threading.Timer``: запоминает интервал и срабатывает вручную."""
+
+    instances = []
+
+    def __init__(self, interval, function) -> None:
+        self.interval = interval
+        self.function = function
+        self.daemon = False
+        self.cancelled = False
+        FakeTimer.instances.append(self)
+
+    def start(self) -> None:
+        pass
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+    def fire(self) -> None:
+        if not self.cancelled:
+            self.function()
+
+
 class FakeMPD:
     def __init__(self, state: str = "stop") -> None:
         self._state = state
@@ -62,17 +93,52 @@ class RaisingMPD:
         raise RuntimeError("MPD недоступен")
 
 
+class FakeStation:
+    name = "Европа Плюс"
+
+
+class FakeTTS:
+    """Заглушка TTS: подготовка и проигрывание готовых фраз."""
+
+    def __init__(self) -> None:
+        self.prepared = []
+        self.played = []
+
+    def prepare(self, text):
+        self.prepared.append(text)
+        return "/tmp/%d.mp3" % len(self.prepared)
+
+    def play_prepared(self, path, duck: bool = True):
+        self.played.append((str(path), duck))
+
+
 class FakeController:
     """Фиксирует вызовы жестов и отдаёт минимальные сигналы для LED."""
 
     def __init__(self) -> None:
         self.calls = []
         self.source = "radio"
+        self.station = FakeStation()
         self.mpd = FakeMPD()
+        self.tts = FakeTTS()
         self._announcing = False
+        self.volume = 50
+        self.target_label = "Мой плейлист"
+        self.speak_error = False
 
     def is_announcing(self) -> bool:
         return self._announcing
+
+    def current_station(self):
+        return self.station
+
+    def source_target_label(self) -> str:
+        return self.target_label
+
+    def speak(self, text) -> None:
+        if self.speak_error:
+            raise RuntimeError("озвучка недоступна")
+        self.calls.append(("speak", text))
 
     def beep(self) -> None:
         self.calls.append("beep")
@@ -86,9 +152,13 @@ class FakeController:
     def toggle_source(self) -> None:
         self.calls.append("toggle_source")
 
+    def speak_current(self) -> None:
+        self.calls.append("speak_current")
+
     def volume_step(self, delta: int) -> int:
         self.calls.append(("volume_step", delta))
-        return 50
+        self.volume += int(delta)
+        return self.volume
 
     def speak_volume(self) -> None:
         self.calls.append("speak_volume")
@@ -103,6 +173,28 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.t
+
+
+class FakeTone:
+    """Фиксирует запуск/смену громкости/остановку тона."""
+
+    def __init__(self, events=None) -> None:
+        self.events = [] if events is None else events
+        self.started = []
+        self.volumes = []
+        self.stopped = 0
+
+    def start(self, volume=None) -> None:
+        self.started.append(volume)
+        self.events.append(("tone_start", volume))
+
+    def set_volume(self, volume) -> None:
+        self.volumes.append(volume)
+        self.events.append(("tone_set_volume", volume))
+
+    def stop(self) -> None:
+        self.stopped += 1
+        self.events.append(("tone_stop", None))
 
 
 def _gesture(
@@ -133,30 +225,71 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
 
 # --- разбор кликов --------------------------------------------------------
 
-@pytest.mark.parametrize("clicks, action", sorted(GESTURES.items()))
-def test_click_resolution(clicks: int, action: str) -> None:
-    """1/2/3 нажатия → play_pause/next/toggle_source."""
+def test_gesture_table_layout() -> None:
+    """1 — следующий, 2 — пауза/играть, 3 — громкость ВВЕРХ, 4 — ВНИЗ."""
+    assert GESTURES == {
+        1: "next",
+        2: "play_pause",
+        3: "volume_up",
+        4: "volume_down",
+    }
+    assert 5 not in GESTURES
+
+
+def test_click_one_radio_next_and_speak_current() -> None:
     controller = FakeController()
+    controller.source = "radio"
+    gesture = _gesture(controller)
+    try:
+        gesture._click_count = 1
+        gesture._resolve_clicks()
+    finally:
+        gesture.close()
+    assert controller.calls == ["next", "speak_current"]
+
+
+def test_click_one_playlist_next_without_announcement() -> None:
+    controller = FakeController()
+    controller.source = "playlist"
+    gesture = _gesture(controller)
+    try:
+        gesture._click_count = 1
+        gesture._resolve_clicks()
+    finally:
+        gesture.close()
+    assert controller.calls == ["next"]
+
+
+def test_click_two_is_play_pause() -> None:
+    controller = FakeController()
+    gesture = _gesture(controller)
+    try:
+        gesture._click_count = 2
+        gesture._resolve_clicks()
+    finally:
+        gesture.close()
+    assert controller.calls == ["play_pause"]
+
+
+@pytest.mark.parametrize("clicks, delta", [(3, 5), (4, -5)])
+def test_click_three_four_change_volume_and_speak(clicks, delta) -> None:
+    """3 клика — громкость ВВЕРХ, 4 клика — ВНИЗ (с озвучкой)."""
+    controller = FakeController()
+    controller.volume = 40
     gesture = _gesture(controller)
     try:
         gesture._click_count = clicks
         gesture._resolve_clicks()
     finally:
         gesture.close()
-    assert controller.calls == [action]
-
-
-def test_gesture_table_has_no_prev() -> None:
-    """Таблица жестов: 1 play/pause, 2 next, 3 источник; жеста «назад» нет."""
-    assert GESTURES == {1: "play_pause", 2: "next", 3: "toggle_source"}
-    assert 4 not in GESTURES
+    assert controller.calls == [("volume_step", delta), "speak_volume"]
 
 
 def test_click_unknown_count_is_noop() -> None:
     controller = FakeController()
     gesture = _gesture(controller)
     try:
-        gesture._click_count = 4
+        gesture._click_count = 5
         gesture._resolve_clicks()
     finally:
         gesture.close()
@@ -166,11 +299,18 @@ def test_click_unknown_count_is_noop() -> None:
 def test_release_accrues_clicks_in_window() -> None:
     """Короткие нажатия копятся и продлевают окно ``click_window``."""
     controller = FakeController()
-    gesture = _gesture(controller, GPIOConfig(click_window=5.0))
+    fake_led = FakeLED()
+    gesture = _gesture(
+        controller,
+        GPIOConfig(click_window=5.0),
+        led_factory=lambda: fake_led,
+        beep_factory=lambda: None,
+    )
     try:
         gesture._on_press()
-        # Бип уходит в фон (событийный поток кнопки не блокируется) — ждём его.
-        assert _wait_until(lambda: controller.calls == ["beep"])
+        # На нажатии только вспышка, писка нет (он играет на отпускании).
+        assert _wait_until(lambda: fake_led.on_calls == 1)
+        assert "beep" not in controller.calls
         gesture._on_release()
         first_timer = gesture._click_timer
         assert gesture._click_count == 1 and first_timer is not None
@@ -183,117 +323,417 @@ def test_release_accrues_clicks_in_window() -> None:
         gesture.close()
 
 
-# --- удержание ------------------------------------------------------------
+def test_config_click_window_default() -> None:
+    """Окно серии по умолчанию — 0.7 с (успевает медленный второй клик)."""
+    assert GPIOConfig().click_window == 0.7
+    assert _build_config({}, PROJECT_ROOT).gpio.click_window == 0.7
 
-def test_hold_short_speaks_volume() -> None:
+
+def test_two_clicks_within_window_form_one_series(monkeypatch) -> None:
+    """Второй клик через ~0.6 с (< 0.7) попадает в ту же серию → 2 клика."""
+    FakeTimer.instances = []
+    monkeypatch.setattr(gpio_io.threading, "Timer", FakeTimer)
     controller = FakeController()
-    clock = _Clock()
-    gesture = _gesture(controller, GPIOConfig(poweroff_hold=30.0), clock=clock)
+    gesture = _gesture(controller, GPIOConfig(), beep_factory=lambda: None)
     try:
         gesture._on_press()
-        clock.t += 5.0
-        gesture._on_held()
         gesture._on_release()
+        assert gesture._click_count == 1
+        first_timer = FakeTimer.instances[-1]
+        assert first_timer.interval == 0.7
+
+        # 0.6 с < 0.7: первый таймер ещё не сработал, второй клик продлевает серию.
+        gesture._on_press()
+        gesture._on_release()
+        assert first_timer.cancelled
+        assert gesture._click_count == 2
+
+        FakeTimer.instances[-1].fire()
+        assert controller.calls == ["play_pause"]
     finally:
         gesture.close()
-    assert "speak_volume" in controller.calls
-    assert "poweroff" not in controller.calls
 
 
-def test_hold_long_powers_off() -> None:
+def test_two_clicks_apart_form_separate_series(monkeypatch) -> None:
+    """Второй клик через ~0.9 с (> 0.7): сначала одиночный, затем ещё одиночный."""
+    FakeTimer.instances = []
+    monkeypatch.setattr(gpio_io.threading, "Timer", FakeTimer)
     controller = FakeController()
-    clock = _Clock()
-    gesture = _gesture(controller, GPIOConfig(poweroff_hold=30.0), clock=clock)
+    controller.source = "radio"
+    gesture = _gesture(controller, GPIOConfig(), beep_factory=lambda: None)
     try:
         gesture._on_press()
-        clock.t += 31.0
-        gesture._on_held()
         gesture._on_release()
+        assert FakeTimer.instances[-1].interval == 0.7
+        FakeTimer.instances[-1].fire()  # окно истекло: жест «1 клик»
+        assert controller.calls == ["next", "speak_current"]
+
+        gesture._on_press()
+        gesture._on_release()
+        FakeTimer.instances[-1].fire()
+        assert controller.calls == [
+            "next", "speak_current", "next", "speak_current",
+        ]
     finally:
         gesture.close()
-    assert "poweroff" in controller.calls
-    assert "speak_volume" not in controller.calls
 
 
-# --- разгон громкости: предохранители ------------------------------------
+# --- писк короткого нажатия ----------------------------------------------
 
-def test_ramp_stops_when_button_released() -> None:
-    """Потерянное отпускание не крутит разгон вечно: кнопка читается."""
+@pytest.mark.parametrize("volume, expected", [(40, 60), (90, 100)])
+def test_short_release_plays_beep_once_with_boost(volume, expected) -> None:
+    """Отпускание короткого нажатия: один писк, громкость +20 с клампом."""
     controller = FakeController()
-    button = FakeButton(pressed=True)
-
-    def fake_sleep(_seconds: float) -> None:
-        button.is_pressed = False  # физически отпущена
-
-    gesture = _gesture(controller, button_factory=lambda: button, sleep=fake_sleep)
+    controller.volume = volume
+    fake_beep = FakeTone()
+    gesture = _gesture(controller, beep_factory=lambda: fake_beep)
     try:
-        gesture._on_held()
-        assert _wait_until(lambda: not gesture._ramping)
-        steps = [c for c in controller.calls if isinstance(c, tuple)]
-        assert len(steps) == 1  # один шаг и останов по отпусканию
-        assert steps[0][0] == "volume_step"
+        gesture._on_press()
+        gesture._on_release()
+        assert _wait_until(lambda: fake_beep.started == [expected])
+        assert fake_beep.started == [expected]
     finally:
         gesture.close()
+    assert "beep" not in controller.calls
 
 
-def test_ramp_stops_at_time_limit() -> None:
-    """Даже если кнопка «нажата», разгон ограничен ramp_max_seconds."""
+def test_two_short_presses_beep_twice() -> None:
+    """Два коротких нажатия подряд: два вызова start (писк не «залипает»)."""
     controller = FakeController()
-    clock = _Clock(100.0)
+    controller.volume = 40
+    fake_beep = FakeTone()
+    gesture = _gesture(controller, beep_factory=lambda: fake_beep)
+    try:
+        gesture._on_press()
+        gesture._on_release()
+        assert _wait_until(lambda: fake_beep.started == [60])
 
-    def fake_sleep(_seconds: float) -> None:
-        clock.t += 31.0
+        gesture._on_press()
+        gesture._on_release()
+        assert _wait_until(lambda: fake_beep.started == [60, 60])
+        assert len(fake_beep.started) == 2
+    finally:
+        gesture.close()
+    assert "beep" not in controller.calls
 
+
+def _join_hold(gesture) -> None:
+    """Дожидается выхода daemon-потока монитора удержания."""
+    thread = getattr(gesture, "_hold_thread", None)
+    if thread is not None:
+        thread.join(timeout=2.0)
+
+
+def test_hold_release_does_not_beep() -> None:
+    """Удержание писка не даёт."""
+    controller = FakeController()
+    controller.volume = 40
+    clock = _Clock(0.0)
+    fake_beep = FakeTone()
     gesture = _gesture(
         controller,
         clock=clock,
-        button_factory=lambda: FakeButton(pressed=True),
-        sleep=fake_sleep,
-        ramp_max_seconds=30.0,
+        beep_factory=lambda: fake_beep,
+        sleep=lambda _s: time.sleep(0.001),
     )
     try:
+        gesture._on_press()
+        clock.t += 2.0
         gesture._on_held()
-        assert _wait_until(lambda: not gesture._ramping)
-        steps = [c for c in controller.calls if isinstance(c, tuple)]
-        assert len(steps) == 1
+        gesture._on_release()
+        _join_hold(gesture)
     finally:
         gesture.close()
+    assert fake_beep.started == []
+    assert "beep" not in controller.calls
 
 
-def test_ramp_logs_start_first_step_and_finish(caplog) -> None:
+def test_beep_disabled_by_config() -> None:
+    """``gpio.beep_enabled=false`` — писк не создаётся и не играет."""
     controller = FakeController()
-    button = FakeButton(pressed=True)
+    created = []
 
+    def factory():
+        created.append(1)
+        return FakeTone()
+
+    gesture = _gesture(
+        controller, GPIOConfig(beep_enabled=False), beep_factory=factory
+    )
+    try:
+        assert gesture._beep is None
+        assert created == []
+        gesture._on_press()
+        gesture._on_release()
+        assert gesture._click_count == 1
+    finally:
+        gesture.close()
+    assert "beep" not in controller.calls
+
+
+def test_config_beep_enabled_default_yaml_and_env(tmp_path, monkeypatch) -> None:
+    from radio.config import load_config
+
+    assert _build_config({}, PROJECT_ROOT).gpio.beep_enabled is True
+    cfg = _build_config({"gpio": {"beep_enabled": False}}, PROJECT_ROOT)
+    assert cfg.gpio.beep_enabled is False
+
+    monkeypatch.setenv("RADIO_GPIO_BEEP", "0")
+    assert load_config(tmp_path / "нет.yaml").gpio.beep_enabled is False
+
+
+def test_config_hold_milestones_defaults_yaml_and_env(tmp_path, monkeypatch) -> None:
+    """Новые вехи удержания: дефолты 5/20/5, YAML и env."""
+    from radio.config import load_config
+
+    cfg = _build_config({}, PROJECT_ROOT)
+    assert cfg.gpio.source_hold_seconds == 3.0
+    assert cfg.gpio.poweroff_warn_seconds == 20.0
+    assert cfg.gpio.volume_click_step == 5
+
+    cfg = _build_config(
+        {
+            "gpio": {
+                "source_hold_seconds": 4,
+                "poweroff_warn_seconds": 15,
+                "volume_click_step": 2,
+            }
+        },
+        PROJECT_ROOT,
+    )
+    assert cfg.gpio.source_hold_seconds == 4.0
+    assert cfg.gpio.poweroff_warn_seconds == 15.0
+    assert cfg.gpio.volume_click_step == 2
+
+    monkeypatch.setenv("RADIO_GPIO_SOURCE_HOLD", "6")
+    monkeypatch.setenv("RADIO_GPIO_POWEROFF_WARN", "25")
+    monkeypatch.setenv("RADIO_GPIO_VOLUME_STEP", "7")
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.gpio.source_hold_seconds == 6.0
+    assert cfg.gpio.poweroff_warn_seconds == 25.0
+    assert cfg.gpio.volume_click_step == 7
+
+
+# --- удержание: вехи 5/20/30 с -------------------------------------------
+
+def _hold_gesture(controller, clock, cap):
+    """Жест с ускоренными часами: монитор доходит ровно до ``cap`` секунд."""
     def fake_sleep(_seconds: float) -> None:
-        button.is_pressed = False
+        time.sleep(0.0005)
+        clock.t = min(clock.t + 0.1, float(cap))
 
-    gesture = _gesture(controller, button_factory=lambda: button, sleep=fake_sleep)
+    return _gesture(controller, clock=clock, sleep=fake_sleep)
+
+
+def test_hold_before_three_seconds_does_nothing() -> None:
+    """Отпускание раньше 3 с: ни громкости, ни озвучки, ни писка."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    fake_beep = FakeTone()
+    gesture = _gesture(
+        controller,
+        clock=clock,
+        beep_factory=lambda: fake_beep,
+        sleep=lambda _s: time.sleep(0.001),
+    )
+    try:
+        gesture._on_press()
+        clock.t = 2.0
+        gesture._on_held()
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert controller.calls == []
+    assert fake_beep.started == []
+
+
+def test_hold_three_seconds_speaks_then_switches_source() -> None:
+    """3 с удержания: сначала озвучка целевого источника, затем переключение."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 3.0)
+    try:
+        gesture._on_held()
+        assert _wait_until(lambda: "toggle_source" in controller.calls)
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert controller.calls[:2] == [("speak", "Мой плейлист"), "toggle_source"]
+    assert "poweroff" not in controller.calls
+
+
+def test_hold_source_logs_speak_duration(caplog) -> None:
+    """В INFO-логе вехи есть измеренная длительность озвучки."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 3.0)
     try:
         with caplog.at_level(logging.INFO):
             gesture._on_held()
-            _wait_until(lambda: not gesture._ramping)
+            assert _wait_until(lambda: "toggle_source" in controller.calls)
+            gesture._on_release()
+            _join_hold(gesture)
     finally:
         gesture.close()
     text = "\n".join(record.getMessage() for record in caplog.records)
-    assert "разгон громкости начат" in text
-    assert "первый шаг" in text
-    assert "разгон громкости завершён (отпущена)" in text
-    assert "итоговая громкость" in text
+    assert "сказали 'Мой плейлист'" in text
+    assert re.search(r"за \d+\.\d{2} с, переключили источник", text)
 
 
-def test_close_stops_ramp() -> None:
-    """close() сбрасывает разгон ДО закрытия устройств."""
+def test_hold_source_speak_failure_still_switches() -> None:
+    """Ошибка озвучки не мешает переключить источник."""
     controller = FakeController()
-    button = FakeButton(pressed=True)
-    gesture = _gesture(
-        controller,
-        button_factory=lambda: button,
-        sleep=lambda _s: time.sleep(0.001),
+    controller.speak_error = True
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 3.0)
+    try:
+        gesture._on_held()
+        assert _wait_until(lambda: "toggle_source" in controller.calls)
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert controller.calls[0] == "toggle_source"
+
+
+def test_hold_twenty_seconds_plays_prepared_warning() -> None:
+    """20 с: играет заранее подготовленный файл предупреждения."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 20.0)
+    gesture._poweroff_warn_path = "/tmp/warn.mp3"
+    try:
+        gesture._on_held()
+        assert _wait_until(
+            lambda: ("/tmp/warn.mp3", True) in controller.tts.played
+        )
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert "poweroff" not in controller.calls
+
+
+def test_hold_thirty_seconds_plays_phrase_and_powers_off() -> None:
+    """30 с: «Выключение», пауза на фразу и poweroff."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 30.0)
+    gesture._poweroff_warn_path = "/tmp/warn.mp3"
+    gesture._poweroff_path = "/tmp/off.mp3"
+    try:
+        gesture._on_held()
+        assert _wait_until(lambda: "poweroff" in controller.calls)
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert ("/tmp/off.mp3", True) in controller.tts.played
+    assert "poweroff" in controller.calls
+
+
+def test_prepare_hold_phrases_caches_poweroff_and_sources(monkeypatch) -> None:
+    """Готовятся фразы выключения, плейлиста и «Радио <имя>» для всех станций."""
+    monkeypatch.setattr(
+        station_catalog,
+        "STATIONS",
+        [SimpleNamespace(name="Станция А"), SimpleNamespace(name="Станция Б")],
     )
-    gesture._on_held()
-    gesture.close()
-    assert _wait_until(lambda: not gesture._ramping)
-    assert button.closed == 1
+    controller = FakeController()
+    gesture = _gesture(controller)
+    try:
+        gesture.prepare_hold_phrases()
+    finally:
+        gesture.close()
+    assert controller.tts.prepared == [
+        "Выключение через 10 секунд",
+        "Выключение",
+        "Мой плейлист",
+        "Плейлист",
+        "Радио Станция А",
+        "Радио Станция Б",
+    ]
+    assert gesture._poweroff_warn_path == "/tmp/1.mp3"
+    assert gesture._poweroff_path == "/tmp/2.mp3"
+
+
+def test_prepare_hold_phrases_continues_after_error(monkeypatch) -> None:
+    """Ошибка одной фразы не мешает подготовить остальные."""
+    monkeypatch.setattr(
+        station_catalog,
+        "STATIONS",
+        [SimpleNamespace(name="Плохая"), SimpleNamespace(name="Хорошая")],
+    )
+    controller = FakeController()
+    calls = []
+
+    def prepare(text):
+        if text == "Радио Плохая":
+            raise RuntimeError("gTTS недоступен")
+        calls.append(text)
+        return "/tmp/phrase.mp3"
+
+    controller.tts.prepare = prepare
+    gesture = _gesture(controller)
+    try:
+        gesture.prepare_hold_phrases()
+    finally:
+        gesture.close()
+
+    assert "Мой плейлист" in calls
+    assert "Плейлист" in calls
+    assert "Радио Хорошая" in calls
+    assert "Радио Плохая" not in calls
+    assert "Выключение" in calls
+
+
+# --- конфигурация кривой разгона -----------------------------------------
+
+def test_config_parses_custom_ramp_phases() -> None:
+    cfg = _build_config(
+        {
+            "gpio": {
+                "ramp_phases": [[1.5, 1, 0.4], (2, 3, 0.3), [None, 5, 0.2]],
+                "ramp_max_seconds": 12,
+            }
+        },
+        PROJECT_ROOT,
+    )
+    assert cfg.gpio.ramp_phases == (
+        (1.5, 1, 0.4),
+        (2.0, 3, 0.3),
+        (None, 5, 0.2),
+    )
+    assert cfg.gpio.ramp_max_seconds == 12.0
+
+
+def test_config_ramp_defaults_when_absent() -> None:
+    cfg = _build_config({}, PROJECT_ROOT)
+    assert cfg.gpio.ramp_phases == RAMP_PHASES
+    assert cfg.gpio.ramp_max_seconds == 30.0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "не список",
+        [],
+        [[1, 2]],
+        [[1, 2, 3, 4]],
+        [[1, 0, 0.4], [1, 1, 0.4], [None, 1, 0.4]],
+        [[1, 1, 0], [1, 1, 0.4], [None, 1, 0.4]],
+        [[0, 1, 0.4], [1, 1, 0.4], [None, 1, 0.4]],
+        [[None, 1, 0.4], [1, 1, 0.4], [None, 1, 0.4]],
+    ],
+)
+def test_config_bad_ramp_phases_falls_back(bad) -> None:
+    cfg = _build_config(
+        {"gpio": {"ramp_phases": bad, "ramp_max_seconds": "мусор"}}, PROJECT_ROOT
+    )
+    assert cfg.gpio.ramp_phases == RAMP_PHASES
+    assert cfg.gpio.ramp_max_seconds == 30.0
 
 
 # --- окно отклика LED ----------------------------------------------------
@@ -313,24 +753,28 @@ def test_feedback_active_window() -> None:
     assert gesture.feedback_active() is False
 
 
-def test_on_press_flashes_once() -> None:
+def test_on_press_flashes_once_without_beep() -> None:
+    """Нажатие: только вспышка, писка нет (писк — на отпускании)."""
+    controller = FakeController()
     fake_led = FakeLED()
     gesture = GestureController(
-        FakeController(),
+        controller,
         GPIOConfig(),
         button_factory=lambda: FakeButton(),
         led_factory=lambda: fake_led,
         clock=lambda: 0.0,
         sleep=lambda _s: None,
+        beep_factory=lambda: None,
     )
     try:
         gesture._on_press()
     finally:
         gesture.close()
     assert fake_led.on_calls == 1 and fake_led.off_calls == 1
+    assert "beep" not in controller.calls
 
 
-@pytest.mark.parametrize("clicks", [1, 2, 3])
+@pytest.mark.parametrize("clicks", [1, 2, 3, 4])
 def test_resolve_clicks_flashes_count_times(clicks: int) -> None:
     controller = FakeController()
     fake_led = FakeLED()
@@ -347,9 +791,8 @@ def test_resolve_clicks_flashes_count_times(clicks: int) -> None:
         gesture._resolve_clicks()
     finally:
         gesture.close()
-    assert controller.calls == [GESTURES[clicks]]
-    assert fake_led.on_calls == clicks
-    assert fake_led.off_calls == clicks
+    assert fake_led.on_calls == min(clicks, 3)
+    assert fake_led.off_calls == min(clicks, 3)
 
 
 # --- отображение состояния для LED ---------------------------------------

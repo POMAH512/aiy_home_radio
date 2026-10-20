@@ -3,10 +3,10 @@
 
 Счёт СЕРИЙНЫЙ: нажатия, разделённые паузой короче ``--gap`` (по умолчанию 1 с),
 считаются подряд; пауза длиннее — счёт обнуляется, следующее нажатие снова первое.
-Звук: после короткого нажатия — короткий писк; во время удержания — непрерывный
-тон той громкости, которая сейчас стоит (громкость не меняем, звук идёт через тот
-же выход PulseAudio, что и музыка). Удержание печатает прогресс и итог.
-Ctrl+C — сводка за сессию.
+Раскладка как в боевом сервисе: 1 клик — следующий трек/станция, 2 — пауза/играть,
+3 — громкость +5 (ВВЕРХ), 4 — громкость −5 (ВНИЗ). Удержание: 3 с — смена источника, 20 с —
+предупреждение, 30 с — «выключил бы» (питание НЕ выключается). Короткое нажатие
+сопровождается писком. Ctrl+C — сводка за сессию.
 
 Пин может держать только один процесс, поэтому на время теста сервис кнопки
 останавливаем (иначе gpiozero не сможет занять GPIO):
@@ -18,18 +18,21 @@ Ctrl+C — сводка за сессию.
 from __future__ import annotations
 
 import argparse
-import array
 import json
-import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
-import wave
+
+# Пакет radio лежит в ../src: на Pi это /home/pi/radio/src.
+_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from radio.tone import find_player, write_tone_wav  # noqa: E402
 
 DEFAULT_PIN = 23
 DEFAULT_HOLD = 0.7
@@ -38,22 +41,25 @@ DEFAULT_GAP = 1.0
 PROGRESS_STEP = 0.5
 
 SOUND_RATE = 44100
-BEEP_SECONDS = 0.05
-BEEP_FREQ = 2637.0
+BEEP_SECONDS = 0.104
+BEEP_FREQ = 3748.0
 BEEP_BOOST = 20
-BEEP_AMPLITUDE = 0.9
-TONE_SECONDS = 35.0
-TONE_FREQ = 882.0
-SOUND_FREQ = TONE_FREQ  # значение по умолчанию для write_wav
-SOUND_AMPLITUDE = 0.35
+BEEP_AMPLITUDE = 0.177
+SOUND_FREQ = BEEP_FREQ
+SOUND_AMPLITUDE = BEEP_AMPLITUDE
 WAV_DIR = "/tmp"
 
-RAMP_STEP = 1
-RAMP_INTERVAL = 0.5
-RAMP_MAX_SECONDS = 30.0
+#: Вехи удержания и шаг кликов — как в боевом сервисе.
+SOURCE_HOLD = 3.0
+POWEROFF_WARN = 20.0
+POWEROFF_HOLD = 30.0
+VOLUME_CLICK_STEP = 5
+HOLD_POLL = 0.1
+POWEROFF_WARN_TEXT = "Выключение через 10 секунд"
+POWEROFF_TEXT = "Выключение"
 
 API = "http://127.0.0.1:8083"
-CLICK_WINDOW = 0.4
+CLICK_WINDOW = 0.7
 
 
 def classify(duration: float, hold: float) -> str:
@@ -146,36 +152,8 @@ class Printer:
 
 def write_wav(path: str, seconds: float, freq: float = SOUND_FREQ,
               amplitude: float = SOUND_AMPLITUDE, rate: int = SOUND_RATE) -> str:
-    """Пишет моно-16бит WAV с синусом.
-
-    Частота подгоняется под целое число периодов на секунду (``rate / period``),
-    поэтому повтор секундного блока идёт без разрыва фазы. На краях вырезки —
-    короткие фейды, чтобы не было щелчка.
-    """
-    period = max(1, int(round(rate / float(freq))))
-    scale = float(amplitude) * 32767.0
-    unit = [int(math.sin(2.0 * math.pi * i / period) * scale) for i in range(period)]
-    frames = int(rate * float(seconds))
-    samples = (unit * (frames // len(unit) + 1))[:frames]
-    fade = min(len(samples) // 2, int(rate * 0.01))
-    for i in range(fade):
-        k = i / fade
-        samples[i] = int(samples[i] * k)
-        samples[-1 - i] = int(samples[-1 - i] * k)
-    with wave.open(path, "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(rate)
-        handle.writeframes(array.array("h", samples).tobytes())
-    return path
-
-
-def find_player():
-    """Ищет проигрыватель WAV: paplay (PulseAudio) → ffplay → aplay."""
-    for name in ("paplay", "ffplay", "aplay"):
-        if shutil.which(name):
-            return name
-    return None
+    """Совместимая обёртка над общим :func:`radio.tone.write_tone_wav`."""
+    return write_tone_wav(path, seconds, freq=freq, amplitude=amplitude, rate=rate)
 
 
 def parse_mpc_volume(text: str):
@@ -270,28 +248,45 @@ def current_label():
     return (title or None), source
 
 
-def gesture_path(count: int, state):
-    """Действие по числу кликов: ``(описание, путь API)``; ``(None, None)`` — нет."""
+def gesture_action(count: int, state):
+    """Действие по числу кликов: ``(описание, путь API, тело POST)``.
+
+    ``(None, None, None)`` — для такого числа кликов действия нет.
+    """
     if count == 1:
-        return "следующий", "/api/next"
+        return "следующий", "/api/next", None
     if count == 2:
         if state == "playing":
-            return "пауза", "/api/pause"
-        return "играть", "/api/play"
+            return "пауза", "/api/pause", None
+        return "играть", "/api/play", None
     if count == 3:
-        return "смена источника", "/api/source"
-    return None, None
+        return (
+            "громкость +%d" % VOLUME_CLICK_STEP,
+            "/api/volume",
+            {"delta": VOLUME_CLICK_STEP},
+        )
+    if count == 4:
+        return (
+            "громкость −%d" % VOLUME_CLICK_STEP,
+            "/api/volume",
+            {"delta": -VOLUME_CLICK_STEP},
+        )
+    return None, None, None
+
+
+def gesture_path(count: int, state):
+    """Совместимость: ``(описание, путь API)`` без тела запроса."""
+    description, path, _body = gesture_action(count, state)
+    return description, path
 
 
 class Sound:
-    """Писк и тон текущей громкости: ничего не регулируем, только играем."""
+    """Короткий писк на отпускании короткого нажатия."""
 
     def __init__(self, enabled: bool = True, directory: str = WAV_DIR) -> None:
         self.player = find_player() if enabled else None
         self.error = ""
         self.beep_path = ""
-        self.tone_path = ""
-        self._tone = None
         if not enabled:
             self.error = "звук выключен (--no-sound)"
             return
@@ -302,8 +297,6 @@ class Sound:
             self.beep_path = write_wav("%s/button_test_beep.wav" % directory,
                                        BEEP_SECONDS, BEEP_FREQ,
                                        amplitude=BEEP_AMPLITUDE)
-            self.tone_path = write_wav("%s/button_test_tone.wav" % directory,
-                                       TONE_SECONDS, TONE_FREQ)
         except Exception as exc:  # noqa: BLE001
             self.error = "не удалось создать WAV: %s" % exc
             self.player = None
@@ -332,29 +325,6 @@ class Sound:
         except Exception:  # noqa: BLE001 - звук не критичен
             pass
 
-    def tone_start(self) -> None:
-        if not self.player or self._tone is not None:
-            return
-        try:
-            self._tone = subprocess.Popen(
-                self._command(self.tone_path, read_volume()),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:  # noqa: BLE001
-            self._tone = None
-
-    def tone_stop(self) -> None:
-        tone, self._tone = self._tone, None
-        if tone is None:
-            return
-        try:
-            tone.terminate()
-            tone.wait(timeout=1.0)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def close(self) -> None:
-        self.tone_stop()
-
 
 class Announcer:
     """Озвучка громкости штатным TTS приложения (gTTS)."""
@@ -362,6 +332,7 @@ class Announcer:
     def __init__(self, enabled: bool = True) -> None:
         self.tts = None
         self.error = ""
+        self.prepared = {}
         if not enabled:
             self.error = "озвучка выключена (--no-tts)"
             return
@@ -399,6 +370,38 @@ class Announcer:
             return
         self.say_async("Громкость %d" % int(volume))
 
+    def prepare_phrases(self, phrases) -> None:
+        """Готовит фразы в кеше заранее, чтобы вехи звучали без gTTS."""
+        tts = self.tts
+        if tts is None or not hasattr(tts, "prepare"):
+            return
+        for key, text in phrases.items():
+            try:
+                path = tts.prepare(text)
+            except Exception as exc:  # noqa: BLE001
+                print("   (фраза не подготовлена: %s)" % str(exc)[:100], flush=True)
+                continue
+            if path is not None:
+                self.prepared[key] = path
+
+    def say_prepared_async(self, key, fallback_text) -> None:
+        """Играет готовый файл фразы (или синтезирует текст как резерв)."""
+        tts = self.tts
+        path = self.prepared.get(key)
+        if tts is None:
+            return
+        if path is None:
+            self.say_async(fallback_text)
+            return
+
+        def worker() -> None:
+            try:
+                tts.play_prepared(path, duck=True)
+            except Exception as exc:  # noqa: BLE001
+                print("   (фраза не сыграла: %s)" % str(exc)[:100], flush=True)
+
+        threading.Thread(target=worker, name="tts-prepared", daemon=True).start()
+
 
 def run(args: argparse.Namespace) -> int:
     try:
@@ -412,48 +415,59 @@ def run(args: argparse.Namespace) -> int:
     series = Series(args.gap)
     sound = Sound(enabled=not args.no_sound)
     announcer = Announcer(enabled=not args.no_tts)
-    state = {"t0": 0.0, "mode": None}
-    ramp = {"stop": threading.Event(), "thread": None, "direction": -1}
+    state = {"t0": 0.0}
     clicks = {"count": 0, "timer": None}
     pressed = threading.Event()
     stop = threading.Event()
 
-    def announce_current(force: bool = False) -> None:
-        """Проговаривает, что играет: станцию (радио) или трек после смены источника.
-
-        Даём приложению/MPD секунду переключиться, затем читаем ``/api/now``.
-        ``force`` — озвучить и локальный трек (переключение на плейлист).
-        """
-
+    def announce_current() -> None:
+        """Проговаривает название станции, если сейчас играет радио."""
         def worker() -> None:
             time.sleep(1.0)
             label, source = current_label()
-            if not label:
+            if not label or source != "radio":
                 return
-            if force or source == "radio":
-                printer("   говорит: %s" % label)
-                announcer.say_async(label)
+            printer("   говорит: %s" % label)
+            announcer.say_async(label)
 
         threading.Thread(target=worker, name="announce-now", daemon=True).start()
+
+    def announce_source() -> None:
+        """Проговаривает источник: «Радио <станция>» или «Плейлист»."""
+        def worker() -> None:
+            time.sleep(1.0)
+            label, source = current_label()
+            if source == "radio":
+                text = "Радио %s" % label if label else "Радио"
+            else:
+                text = "Плейлист"
+            printer("   говорит: %s" % text)
+            announcer.say_async(text)
+
+        threading.Thread(target=worker, name="announce-source", daemon=True).start()
 
     def fire_gesture() -> None:
         """Окно кликов истекло: выполняем жест по их числу."""
         count, clicks["count"] = clicks["count"], 0
         if count <= 0:
             return
-        description, path = gesture_path(count, mpd_state())
+        description, path, body = gesture_action(count, mpd_state())
         if path is None or args.no_gestures:
             if path is not None:
                 printer("   → жест %d (%s): управление выключено" % (count, description))
             else:
                 printer("   → жест %d: нет действия" % count)
             return
-        code, body = api_post(path)
-        printer("   → жест %d: %s — %s" % (count, description, code or body))
-        # Смена источника (3 клика) — озвучиваем всегда; смена станции на радио
-        # (1 клик «вперёд» в радио-режиме) — тоже. Переход по трекам плейлиста молчит.
-        if code == 200 and count in (1, 3):
-            announce_current(force=(count == 3))
+        code, response = api_post(path, body)
+        printer("   → жест %d: %s — %s" % (count, description, code or response))
+        if code != 200:
+            return
+        if count == 1:
+            announce_current()
+        elif count in (3, 4):
+            volume = read_volume()
+            printer("   громкость %s%% — говорю" % volume)
+            announcer.say_volume_async(volume)
 
     def cancel_clicks() -> None:
         """Удержание закрывает серию кликов (как в приложении)."""
@@ -477,54 +491,49 @@ def run(args: argparse.Namespace) -> int:
         pressed.set()
         printer("\u25bc нажата")
 
-    def start_ramp() -> None:
-        """Разгон: шаг 5 каждые 0.4 с, направление чередуется от удержания к удержанию."""
-        ramp["direction"] *= -1
-        direction = ramp["direction"]
-        ramp["stop"].clear()
-
+    def start_hold_monitor(started: float) -> None:
+        """Вехи удержания 5/20/30 с — как в боевом сервисе."""
         def worker() -> None:
-            started = time.monotonic()
-            arrow = "\u2191" if direction > 0 else "\u2193"
-            while pressed.is_set() and not ramp["stop"].is_set():
-                if time.monotonic() - started >= RAMP_MAX_SECONDS:
+            source_done = False
+            warn_done = False
+            while pressed.is_set() and not stop.is_set():
+                elapsed = time.monotonic() - started
+                if not source_done and elapsed >= SOURCE_HOLD:
+                    source_done = True
+                    printer("   \u25b6 веха 3 с: смена источника")
+                    if args.no_gestures:
+                        printer("      управление выключено")
+                    else:
+                        code, response = api_post("/api/source")
+                        printer("      /api/source — %s" % (code or response))
+                        if code == 200:
+                            announce_source()
+                if not warn_done and elapsed >= POWEROFF_WARN:
+                    warn_done = True
+                    printer("   \u25b6 веха 20 с: предупреждение")
+                    announcer.say_prepared_async("warn", POWEROFF_WARN_TEXT)
+                if elapsed >= POWEROFF_HOLD:
+                    printer("   \u25b6 веха 30 с: выключил бы (питание не трогаю)")
+                    announcer.say_prepared_async("off", POWEROFF_TEXT)
                     break
-                volume = volume_step(direction * RAMP_STEP)
-                printer("   %s громкость %s%%"
-                        % (arrow, "-" if volume is None else volume))
-                if pressed.wait(RAMP_INTERVAL):
-                    break
+                time.sleep(HOLD_POLL)
 
-        ramp["thread"] = threading.Thread(target=worker, name="ramp", daemon=True)
-        ramp["thread"].start()
+        threading.Thread(target=worker, name="hold-monitor", daemon=True).start()
 
     def on_hold() -> None:
-        """Порог удержания: на паузе — тон, при музыке — разгон громкости."""
+        """Порог удержания: запускает монитор вех."""
         cancel_clicks()
-        playing = mpd_state() == "playing"
-        state["mode"] = "ramp" if playing else "tone"
-        if playing:
-            printer("   \u25b6 музыка играет — меняю громкость")
-            start_ramp()
-        else:
-            sound.tone_start()
-            printer("   \u25b6 пауза — тон на текущей громкости")
+        printer("   \u25b6 удержание: жду вехи 3/20/30 с")
+        start_hold_monitor(state["t0"])
 
     def on_release() -> None:
         pressed.clear()
-        ramp["stop"].set()
-        sound.tone_stop()
-        mode, state["mode"] = state["mode"], None
         now = time.monotonic()
         duration = now - state["t0"]
         kind, count, expired = series.add(duration, args.hold, now)
         stats.add(duration, args.hold)
         if kind == "long":
             printer("\u25b2 ДОЛГОЕ %.2f с   | серия сброшена" % duration)
-            if mode == "ramp":
-                volume = read_volume()
-                printer("   громкость %s%% — говорю" % volume)
-                announcer.say_volume_async(volume)
         else:
             sound.beep()
             printer("\u25b2 короткое %.2f с | подряд: %d" % (duration, count))
@@ -540,8 +549,6 @@ def run(args: argparse.Namespace) -> int:
                 time.sleep(PROGRESS_STEP)
                 if not pressed.is_set():
                     break
-                if state["mode"] == "ramp":
-                    continue  # шаги громкости печатает сам разгон
                 # Страховка: событие отпускания могло потеряться (дребезг/залипание).
                 try:
                     down = bool(button.is_pressed)
@@ -593,6 +600,12 @@ def run(args: argparse.Namespace) -> int:
           flush=True)
 
     threads = [threading.Thread(target=gap_loop, name="gap", daemon=True)]
+    threads.append(threading.Thread(
+        target=announcer.prepare_phrases,
+        args=({"warn": POWEROFF_WARN_TEXT, "off": POWEROFF_TEXT},),
+        name="tts-prepare",
+        daemon=True,
+    ))
     if not args.no_progress:
         threads.append(threading.Thread(target=progress_loop, name="hold-progress", daemon=True))
     for thread in threads:
@@ -606,7 +619,6 @@ def run(args: argparse.Namespace) -> int:
     finally:
         stop.set()
         pressed.clear()
-        sound.close()
         try:
             button.close()
         except Exception:  # noqa: BLE001
@@ -662,9 +674,9 @@ def main(argv=None) -> int:
                         help="кнопка подтянута к земле (по умолчанию pull-up)")
     parser.add_argument("--no-progress", action="store_true",
                         help="не печатать прогресс во время удержания")
-    parser.add_argument("--no-sound", action="store_true", help="без писка и тона")
+    parser.add_argument("--no-sound", action="store_true", help="без писка")
     parser.add_argument("--no-tts", action="store_true",
-                        help="не озвучивать громкость после удержания")
+                        help="не озвучивать громкость/источник/вехи")
     parser.add_argument("--click-window", type=float, default=CLICK_WINDOW,
                         help="окно, в котором клики считаются одной серией")
     parser.add_argument("--no-gestures", action="store_true",

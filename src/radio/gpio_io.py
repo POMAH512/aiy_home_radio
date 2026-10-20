@@ -3,18 +3,21 @@
 Железо: ``Button(pin, hold_time=0.7, bounce_time=0.05)`` + ``LED(pin)``.
 Жесты:
 
-- 1 короткое нажатие — play/pause;
-- 2 — следующий;
-- 3 — переключение источника радио <-> плейлист;
-- длинное нажатие — плавная регулировка громкости (направление чередуется
-  от нажатия к нажатию), на отпускании громкость озвучивается;
-- удержание 30 с и более — «Выключаюсь» и выключение питания.
+- 1 короткое нажатие — следующий трек/станция (``next``); на радио сразу
+  проговариваем название станции;
+- 2 — пауза/играть (``play_pause``);
+- 3 — громкость +5 и озвучка «Громкость N» (ВВЕРХ);
+- 4 — громкость −5 и озвучка «Громкость N» (ВНИЗ);
+- удержание 3 с — смена источника и озвучка источника;
+- удержание 20 с — предупреждение «Выключение через 10 секунд»;
+- удержание 30 с — «Выключение», пауза на фразу и выключение питания.
 
-На нажатие — короткий бип и вспышка. Бип/вспышку НЕ выполняем прямо в колбэке
-кнопки: gpiozero/RPi.GPIO вызывают ``when_pressed``/``when_released`` в одном
-общем событийном потоке, поэтому блокирующий бип (ffprobe+pactl+ffmpeg) задержал
-бы ``when_released`` и потерял быстрые нажатия. Обратная связь уходит в
-отдельный демон-поток (см. :meth:`GestureController._submit_feedback`).
+На нажатие — короткая вспышка; на отпускании короткого нажатия — писк.
+Обратную связь НЕ выполняем прямо в колбэке кнопки: gpiozero/RPi.GPIO вызывают
+``when_pressed``/``when_released`` в одном общем событийном потоке, поэтому
+блокирующий звук задержал бы ``when_released`` и потерял бы быстрые нажатия.
+Обратная связь уходит в отдельный демон-поток (см.
+:meth:`GestureController._submit_feedback`).
 
 Модуль — точка входа юнита ``radio-gpio``: :func:`run` создаёт ОДИН ``LED``
 (общий для обратной связи жестов и для :class:`radio.led.LedIndicator`),
@@ -36,7 +39,9 @@ from typing import Callable, Optional
 
 from . import led
 from . import logsetup
+from . import stations as station_catalog
 from .config import GPIOConfig
+from .tone import make_beep
 
 log = logging.getLogger(__name__)
 
@@ -44,22 +49,30 @@ log = logging.getLogger(__name__)
 _NET_PROBE_ADDR = ("8.8.8.8", 53)
 #: Как часто перепроверять сеть в провайдере состояния LED (сек).
 _NET_POLL_SECONDS = 5.0
-#: Максимальная длительность разгона громкости (сек) — страховка от «залипания».
-_RAMP_MAX_SECONDS = 30.0
-#: Пауза между шагами разгона (сек).
-_RAMP_INTERVAL = 0.4
+#: Шаг опроса времени в мониторе удержания (сек).
+_HOLD_POLL_SECONDS = 0.1
+#: Пауза после фразы «Выключение», чтобы она успела прозвучать (сек).
+_POWEROFF_PHRASE_DELAY = 1.2
+#: Пауза между вызовами gTTS при прогреве фраз (сек).
+_PHRASE_PREPARE_PAUSE = 0.2
+#: Заранее подготовленные фразы удержания.
+POWEROFF_WARN_TEXT = "Выключение через 10 секунд"
+POWEROFF_TEXT = "Выключение"
 #: Окно отклика LED после жеста (сек): индикатор в это время не трогает LED.
 _FEEDBACK_SECONDS = 0.25
 #: Длительность одной вспышки/паузы обратной связи (сек).
 _FLASH_INTERVAL = 0.05
 #: Сигнал остановки фонового потока обратной связи.
 _FEEDBACK_STOP = object()
+#: Насколько писк короткого нажатия громче текущей громкости плеера.
+BEEP_BOOST = 20
 
 #: Количество коротких нажатий -> имя действия.
 GESTURES = {
-    1: "play_pause",
-    2: "next",
-    3: "toggle_source",
+    1: "next",
+    2: "play_pause",
+    3: "volume_up",
+    4: "volume_down",
 }
 
 
@@ -74,27 +87,37 @@ class GestureController:
         led_factory: Optional[Callable[[], object]] = None,
         clock: Callable[[], float] = time.monotonic,
         volume_step: int = 5,
-        ramp_max_seconds: float = _RAMP_MAX_SECONDS,
-        ramp_interval: float = _RAMP_INTERVAL,
         sleep: Callable[[float], None] = time.sleep,
+        beep_factory: Optional[Callable[[], object]] = None,
     ) -> None:
         self.controller = controller
         self.config = config or GPIOConfig()
-        self.volume_step = volume_step
-        self.ramp_max_seconds = float(ramp_max_seconds)
-        self.ramp_interval = float(ramp_interval)
+        self.volume_step = int(
+            getattr(self.config, "volume_click_step", volume_step)
+        )
         self._clock = clock
         self._sleep = sleep
         self._button = button_factory() if button_factory else self._default_button()
         self._led = led_factory() if led_factory else None
+
+        #: Легаси-писк короткого нажатия (``gpio.beep_enabled``); None — выключен.
+        self._beep = None
+        if getattr(self.config, "beep_enabled", True):
+            try:
+                self._beep = beep_factory() if beep_factory else make_beep()
+            except Exception as exc:  # noqa: BLE001 - звук не должен ронять сервис
+                log.debug("GPIO: писк недоступен: %s", exc)
+
+        #: Пути заранее подготовленных фраз удержания (заполняет фон).
+        self._poweroff_warn_path: Optional[object] = None
+        self._poweroff_path: Optional[object] = None
 
         self._lock = threading.Lock()
         self._click_count = 0
         self._click_timer: Optional[threading.Timer] = None
         self._pressed_at = 0.0
         self._held = False
-        self._ramping = False
-        self._ramp_direction = 1  # чередуется на каждом длинном нажатии
+        self._hold_thread: Optional[threading.Thread] = None
         #: До какого момента LED принадлежит слою жестов (индикатор уступает).
         self._feedback_until = 0.0
         #: Фон обратной связи: бип/вспышки идут ВНЕ потока кнопки (вместимость 1).
@@ -130,9 +153,9 @@ class GestureController:
     def _on_press(self) -> None:
         """Нажатие: окно отклика, отметка времени и метка «не удерживается».
 
-        Бип и вспышку здесь НЕ выполняем: этот колбэк идёт в единственном
-        событийном потоке gpiozero/RPi.GPIO, поэтому блокирующий бип задержал бы
-        ``when_released`` и потерял быстрые нажатия. Обратная связь уходит в
+        Вспышку здесь НЕ выполняем: этот колбэк идёт в единственном
+        событийном потоке gpiozero/RPi.GPIO, поэтому блокирующая обратная связь
+        задержала бы ``when_released`` и потеряла быстрые нажатия. Она уходит в
         :meth:`_submit_feedback` и играет в фоне.
         """
         self._set_feedback_until(self._clock() + _FEEDBACK_SECONDS)
@@ -142,50 +165,189 @@ class GestureController:
         self._submit_feedback(self._press_feedback)
 
     def _press_feedback(self) -> None:
-        """Бип и короткая вспышка на нажатие (выполняется в фоне)."""
-        try:
-            self.controller.beep()
-        except Exception as exc:  # noqa: BLE001 - бип не должен ронять поток
-            log.debug("GPIO: бип не сыграл: %s", exc)
+        """Короткая вспышка на нажатие (выполняется в фоне)."""
         self.flash(1)  # визуальное подтверждение нажатия
 
+    def _play_beep(self) -> None:
+        """Писк короткого нажатия на громкости плеера + ``BEEP_BOOST``."""
+        if self._beep is None:
+            return
+        try:
+            volume = min(100, (self._read_volume() or 0) + BEEP_BOOST)
+            self._beep.start(volume)
+        except Exception as exc:  # noqa: BLE001 - звук не должен ронять поток
+            log.debug("GPIO: писк не сыграл: %s", exc)
+
+    def prepare_hold_phrases(self) -> None:
+        """Готовит в кеше фразы удержания и смены источника (в фоне).
+
+        Синтез gTTS долгий и сетевой, поэтому запускается отдельным демон-потоком
+        при старте сервиса: на вехах удержания файлы уже готовы и играются сразу.
+        Кроме «выключения» прогреваем «Мой плейлист», «Плейлист» и «Радио <имя>»
+        для каждой станции — иначе первое переключение звучит с задержкой.
+        """
+        tts = getattr(self.controller, "tts", None)
+        prepare = getattr(tts, "prepare", None)
+        if not callable(prepare):
+            return
+        for attr, text in (
+            ("_poweroff_warn_path", POWEROFF_WARN_TEXT),
+            ("_poweroff_path", POWEROFF_TEXT),
+        ):
+            try:
+                path = prepare(text)
+            except Exception as exc:  # noqa: BLE001 - озвучка не критична
+                log.debug("GPIO: фраза %r не подготовлена: %s", text, exc)
+                continue
+            if path is not None:
+                setattr(self, attr, path)
+                log.info("GPIO: фраза %r подготовлена: %s", text, path)
+
+        # Каталог в процессе radio-gpio может быть не загружен — читаем файл.
+        cfg = getattr(self.controller, "config", None)
+        stations_file = getattr(getattr(cfg, "paths", None), "stations_file", None)
+        if stations_file is not None:
+            try:
+                station_catalog.load(stations_file)
+            except Exception as exc:  # noqa: BLE001 - останутся встроенные станции
+                log.warning("GPIO: не удалось прочитать каталог станций: %s", exc)
+
+        texts = ["Мой плейлист", "Плейлист"]
+        for station in station_catalog.STATIONS:
+            name = getattr(station, "name", None)
+            if name:
+                texts.append(f"Радио {name}")
+
+        ready = 0
+        for index, text in enumerate(texts):
+            try:
+                path = prepare(text)
+            except Exception as exc:  # noqa: BLE001 - одна фраза не критична
+                log.warning("GPIO: фраза %r не подготовлена: %s", text, exc)
+            else:
+                if path is not None:
+                    ready += 1
+                else:
+                    log.warning("GPIO: фраза %r не подготовлена", text)
+            if index + 1 < len(texts):
+                self._sleep(_PHRASE_PREPARE_PAUSE)
+        log.info(
+            "GPIO: фразы для переключения источника подготовлены (%d из %d)",
+            ready,
+            len(texts),
+        )
+
+    def _play_prepared(self, path) -> None:
+        """Играет заранее подготовленный файл фразы (без gTTS в момент вехи)."""
+        if path is None:
+            return
+        tts = getattr(self.controller, "tts", None)
+        play = getattr(tts, "play_prepared", None)
+        if not callable(play):
+            return
+        try:
+            play(path, duck=True)
+        except Exception as exc:  # noqa: BLE001 - звук не должен ронять поток
+            log.debug("GPIO: подготовленная фраза не сыграла: %s", exc)
+
     def _on_held(self) -> None:
-        """Длинное нажатие: старт регулировки громкости (с пределом времени)."""
+        """Длинное нажатие: запускает монитор вех 3/20/30 с."""
         with self._lock:
             if self._held:
                 return
             self._held = True
-            self._ramp_direction *= -1
-            direction = self._ramp_direction
-            self._ramping = True
             started = self._clock()
         log.info(
-            "GPIO: разгон громкости начат (направление %+d), предел %.0f с",
-            direction,
-            self.ramp_max_seconds,
+            "GPIO: удержание взято (источник %.0f с, предупреждение %.0f с, "
+            "выключение %.0f с)",
+            self.config.source_hold_seconds,
+            self.config.poweroff_warn_seconds,
+            self.config.poweroff_hold,
         )
-        threading.Thread(
-            target=self._ramp_volume,
-            args=(direction, started),
-            name="volume-ramp",
+        thread = threading.Thread(
+            target=self._hold_monitor,
+            args=(started,),
+            name="hold-monitor",
             daemon=True,
-        ).start()
+        )
+        self._hold_thread = thread
+        thread.start()
+
+    def _hold_monitor(self, started: float) -> None:
+        """Следит за удержанием и срабатывает на вехах один раз.
+
+        Отпускание сбрасывает ``_held`` (см. :meth:`_on_release`), физическое
+        отпускание тоже останавливает монитор — залипшее событие не выключит
+        устройство. На 3 с переключаем источник и озвучиваем его, на 20 с играем
+        готовое предупреждение, на 30 с — «Выключение», пауза на фразу и poweroff.
+        """
+        source_done = False
+        warn_done = False
+        while True:
+            with self._lock:
+                held = self._held
+            if not held:
+                break
+            if not self._button_pressed():
+                log.info("GPIO: монитор удержания остановлен — кнопка отпущена")
+                break
+            elapsed = self._clock() - started
+            if not source_done and elapsed >= self.config.source_hold_seconds:
+                source_done = True
+                log.info("GPIO: веха %.0f с — смена источника", elapsed)
+                try:
+                    label = self.controller.source_target_label()
+                except Exception as exc:  # noqa: BLE001 - переключение всё равно нужно
+                    log.warning("GPIO: целевой источник не определён: %s", exc)
+                    label = None
+                if label:
+                    speak_started = time.monotonic()
+                    try:
+                        # Сначала договариваем фразу, только потом переключаем:
+                        # пользователь должен услышать, куда переходим.
+                        self.controller.speak(label)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("GPIO: источник не озвучен: %s", exc)
+                    speak_elapsed = time.monotonic() - speak_started
+                else:
+                    speak_elapsed = 0.0
+                try:
+                    self.controller.toggle_source()
+                    log.info(
+                        "GPIO: сказали %r за %.2f с, переключили источник",
+                        label or "—",
+                        speak_elapsed,
+                    )
+                except Exception as exc:  # noqa: BLE001 - жест не должен ронять поток
+                    log.warning("GPIO: смена источника не удалась: %s", exc)
+            if not warn_done and elapsed >= self.config.poweroff_warn_seconds:
+                warn_done = True
+                log.info("GPIO: веха %.0f с — предупреждение", elapsed)
+                self._play_prepared(self._poweroff_warn_path)
+            if elapsed >= self.config.poweroff_hold:
+                log.info("GPIO: веха %.0f с — выключение", elapsed)
+                self._play_prepared(self._poweroff_path)
+                self._sleep(_POWEROFF_PHRASE_DELAY)
+                try:
+                    self.controller.poweroff()
+                except Exception as exc:  # noqa: BLE001 - выключение не роняем
+                    log.error("GPIO: poweroff не удался: %s", exc)
+                break
+            self._sleep(_HOLD_POLL_SECONDS)
 
     def _on_release(self) -> None:
-        """Отпускание: завершение удержания либо учёт короткого клика."""
+        """Отпускание: завершение удержания либо учёт короткого клика.
+
+        На удержании ничего не озвучиваем и не выключаем: все вехи отработал
+        монитор, а отпускание лишь останавливает его.
+        """
         with self._lock:
             held = self._held
             self._held = False
-            self._ramping = False  # ветка held не должна оставлять разгон
             duration = self._clock() - self._pressed_at
 
         if held:
-            # Озвучку/выключение уводим в фон: синтез и проигрыш блокировали бы
-            # событийный поток и теряли бы следующие нажатия.
-            if duration >= self.config.poweroff_hold:
-                self._submit_feedback(self.controller.poweroff)
-            else:
-                self._submit_feedback(self.controller.speak_volume)
+            log.info("GPIO: удержание завершено (%.1f с)", duration)
             return
 
         with self._lock:
@@ -195,6 +357,8 @@ class GestureController:
             self._click_timer = threading.Timer(self.config.click_window, self._resolve_clicks)
             self._click_timer.daemon = True
             self._click_timer.start()
+        # Писк — только на отпускании короткого нажатия (удержание молчит).
+        self._submit_feedback(self._play_beep)
 
     def _resolve_clicks(self) -> None:
         """Разбирает накопленные короткие нажатия в жест."""
@@ -204,8 +368,16 @@ class GestureController:
             self._click_timer = None
 
         action = GESTURES.get(count)
-        if action is not None:
-            getattr(self.controller, action)()
+        if action == "next":
+            self.controller.next()
+            if getattr(self.controller, "source", None) == "radio":
+                self.controller.speak_current()
+        elif action == "play_pause":
+            self.controller.play_pause()
+        elif action in ("volume_down", "volume_up"):
+            delta = -self.volume_step if action == "volume_down" else self.volume_step
+            self.controller.volume_step(delta)
+            self.controller.speak_volume()
         if count > 0:
             # Столько вспышек, сколько было нажатий (не больше 3) — в фоне.
             flashes = min(count, 3)
@@ -266,57 +438,19 @@ class GestureController:
             except Exception as exc:  # noqa: BLE001 - обратная связь не критична
                 log.debug("GPIO: обратная связь не отработала: %s", exc)
 
-    def _ramp_volume(self, direction: int, started: Optional[float] = None) -> None:
-        """Плавно меняет громкость, пока кнопка нажата и не истёк предел.
-
-        Останавливается по ЛЮБОМУ условию: сброшен ``_ramping`` (отпускание/
-        ``close``), кнопка физически отпущена, истёк ``ramp_max_seconds``.
-        Предел и проверка кнопки страхуют от «вечного» разгона, если событие
-        отпускания потеряно (тогда громкость уползала вниз).
-        """
-        start = self._clock() if started is None else started
-        reason = "остановка"
-        last_volume: Optional[int] = None
-        first = True
+    def _read_volume(self) -> Optional[int]:
+        """Текущая громкость без изменения (``None``, если прочитать нельзя)."""
         try:
-            while True:
-                with self._lock:
-                    ramping = self._ramping
-                if not ramping:
-                    reason = "остановка"
-                    break
-                if not self._button_pressed():
-                    reason = "отпущена"
-                    break
-                if self._clock() - start >= self.ramp_max_seconds:
-                    reason = "предел"
-                    break
-                try:
-                    last_volume = self.controller.volume_step(
-                        direction * self.volume_step
-                    )
-                except Exception as exc:  # noqa: BLE001 - поток не должен падать
-                    reason = "ошибка"
-                    log.warning("GPIO: шаг разгона громкости не удался: %s", exc)
-                    break
-                if first:
-                    log.info(
-                        "GPIO: разгон — первый шаг (направление %+d), громкость %s",
-                        direction,
-                        last_volume,
-                    )
-                    first = False
-                self._sleep(self.ramp_interval)
-        finally:
-            # Лог ДО сброса флага: наблюдатель, увидевший ``_ramping == False``,
-            # гарантированно дождался записи «завершён» (иначе гонка с тестом).
-            log.info(
-                "GPIO: разгон громкости завершён (%s), итоговая громкость %s",
-                reason,
-                last_volume if last_volume is not None else "н/д",
-            )
-            with self._lock:
-                self._ramping = False
+            value = getattr(self.controller, "volume", None)
+            if callable(value):
+                value = value()
+            if value is None:
+                mpd = getattr(self.controller, "mpd", None)
+                if mpd is not None:
+                    value = mpd.volume()
+            return int(value) if value is not None else None
+        except Exception:  # noqa: BLE001 - чтение не критично для писка
+            return None
 
     # --- обратная связь --------------------------------------------------
 
@@ -364,10 +498,14 @@ class GestureController:
             self._set_feedback_until(hold_until)
 
     def close(self) -> None:
-        """Освобождает ресурсы GPIO (сначала останавливает разгон и фон)."""
+        """Освобождает ресурсы GPIO (сначала останавливает удержание и фон)."""
         with self._lock:
-            self._ramping = False  # ДО закрытия устройств
+            self._held = False  # ДО закрытия устройств: монитор удержания выйдет
             self._feedback_until = 0.0
+        thread = self._hold_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._hold_thread = None
         self._closing = True
         if self._feedback_thread is not None:
             # Сигнал в хвост очереди: уже поставленные задачи успевают сыграть,
@@ -534,17 +672,24 @@ def run(
             gpio_config,
             button_factory=button_factory,
             led_factory=lambda: led_device,
-            volume_step=getattr(app_config.audio, "volume_step", 5),
         )
+        # Фразы удержания (gTTS) готовим в фоне: запуск сервиса не задерживаем.
+        threading.Thread(
+            target=gesture.prepare_hold_phrases,
+            name="gpio-phrases",
+            daemon=True,
+        ).start()
         indicator = (indicator_factory or led.LedIndicator)(
             led_device, provider, feedback=gesture.feedback_active
         )
         indicator.start()
         log.info(
-            "GPIO: служба запущена (button=%s, led=%s, ramp_max=%.0f с)",
+            "GPIO: служба запущена (button=%s, led=%s, источник %.0f с, "
+            "выключение %.0f с)",
             gpio_config.button_pin,
             gpio_config.led_pin,
-            gesture.ramp_max_seconds,
+            gpio_config.source_hold_seconds,
+            gpio_config.poweroff_hold,
         )
         _idle(iterations, sleep)
     except KeyboardInterrupt:
