@@ -758,6 +758,11 @@ class InitRunner:
             )
 
         boot_volume = getattr(cfg.audio, "boot_volume", None)
+        if boot_volume is None:
+            # Явной «громкости MPD при старте» нет — берём boot.volume
+            # (громкость при включении питания): иначе после загрузки
+            # остаётся громкость из state-файла MPD (случайно громкая).
+            boot_volume = getattr(cfg.boot, "volume", None)
         md = self._lazy_mpd()
         if boot_volume is not None:
             try:

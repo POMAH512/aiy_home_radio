@@ -5,6 +5,11 @@ Wants=radio-audio-init.service
 
 [Service]
 Type=simple
+# Страховка от «левого» mpd, занявшего 127.0.0.1:6600 (системный/дефолтный
+# конфиг): иначе наш MPD падает с «Address already in use» и уходит в
+# бесконечный restart, а приложение работает с чужим music_directory.
+ExecStartPre=-/usr/bin/pkill -x mpd
+ExecStartPre=-/usr/bin/sleep 0.5
 # MPD подключается как user-сервис и отдаёт звук в PulseAudio.
 ExecStart=/usr/bin/mpd --no-daemon /home/pi/radio/deploy/mpd.conf
 Restart=on-failure
