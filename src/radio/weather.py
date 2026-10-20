@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any
 
 from .config import WeatherConfig
 
@@ -75,14 +75,14 @@ _THUNDER_CODES = frozenset({95, 96, 99})
 _FOG_CODES = frozenset({45, 48})
 
 
-def describe_code(code: Optional[int]) -> str:
+def describe_code(code: int | None) -> str:
     """Текстовое описание погоды по WMO-коду."""
     if code is None:
         return "неизвестно"
     return WEATHER_CODES.get(int(code), "неизвестно")
 
 
-def precipitation_kind(code: Optional[int]) -> Optional[str]:
+def precipitation_kind(code: int | None) -> str | None:
     """Возвращает вид осадков: ``дождь``/``снег``/``гроза``/``туман`` или ``None``."""
     if code is None:
         return None
@@ -121,48 +121,115 @@ def _meters_word(value: int) -> str:
     return _plural(value, "метр", "метра", "метров")
 
 
-def clothing_hint(temp: int, wind: int, precip: Optional[str]) -> str:
-    """Подсказка по одежде на основе температуры, ветра и осадков (без LLM).
+def clothing_hint(
+    temp: float,
+    wind: float,
+    precip: str | None,
+    humidity: int | None = None,
+) -> str:
+    """Подсказка по одежде на основе погоды (без LLM).
 
-    :param temp: температура воздуха (обычно «ощущается как»), °C;
-    :param wind: скорость ветра, м/с;
-    :param precip: вид осадков (``дождь``/``снег``/``гроза``/``туман``) или ``None``.
+    Возвращает одно базовое предложение по «ощущаемой» температуре и не более
+    одного дополнительного предложения. Приоритет дополнения: осадки, сильный
+    ветер (>= 8 м/с), высокая влажность (>= 80 %). Влажность описывается
+    качественно (ткань, непромокаемость, душность), без числовой поправки:
+    ``FeelsLikeC`` у wttr.in уже учитывает ветер и влажность.
+
+    :param temp: «ощущаемая» температура, °C;
+    :param wind: скорость ветра, м/с (можно дробную);
+    :param precip: вид осадков (``дождь``/``снег``/``гроза``/``туман``) или ``None``;
+    :param humidity: относительная влажность, % (0..100) или ``None``.
     """
-    parts = []
-    if temp < -20:
-        parts.append(
-            "Очень холодно! Нужны зимняя куртка, термобельё, шапка, шарф и варежки."
+    if temp <= -25:
+        hint = (
+            "Очень холодно — нужны пуховик, термобельё, утеплённые штаны, "
+            "шапка, шарф, варежки и зимние сапоги."
         )
-    elif temp < -10:
-        parts.append("Морозно. Наденьте зимнюю куртку, шапку, шарф и перчатки.")
-    elif temp < 0:
-        parts.append("Прохладно. Наденьте тёплую куртку, шапку и шарф.")
-    elif temp < 10:
-        parts.append("Прохладно. Подойдут пальто или ветровка и лёгкий шарф.")
-    elif temp < 20:
-        parts.append("Тепло. Наденьте джинсы, свитер или толстовку и лёгкую куртку.")
-    elif temp < 30:
-        parts.append("Жарко. Лучше футболка, шорты и головной убор.")
+    elif temp <= -15:
+        hint = (
+            "Сильный мороз — наденьте зимнюю куртку, свитер, шапку, шарф, "
+            "перчатки и тёплые сапоги."
+        )
+    elif temp <= -7:
+        hint = (
+            "Морозно — наденьте зимнюю куртку или пуховик, свитер, шапку, "
+            "шарф, перчатки и тёплую обувь."
+        )
+    elif temp <= 0:
+        hint = (
+            "Холодно — наденьте тёплое пальто или куртку, свитер, шапку, "
+            "шарф, перчатки и закрытую обувь."
+        )
+    elif temp <= 5:
+        hint = (
+            "Прохладно — подойдут пальто или тёплая куртка, свитер, шарф "
+            "и закрытая обувь."
+        )
+    elif temp <= 10:
+        hint = (
+            "Прохладно — подойдут куртка или ветровка, свитер или толстовка, "
+            "лёгкий шарф и закрытая обувь."
+        )
+    elif temp <= 15:
+        hint = (
+            "Тепло — наденьте лёгкую куртку или худи, свитер или рубашку, "
+            "джинсы и кроссовки."
+        )
+    elif temp <= 20:
+        hint = (
+            "Тепло — подойдут худи или свитер, рубашка, джинсы или брюки "
+            "и кроссовки."
+        )
+    elif temp <= 25:
+        hint = (
+            "Тепло — лучше футболка или рубашка, лёгкие брюки или шорты "
+            "и дышащая обувь."
+        )
+    elif temp <= 30:
+        hint = (
+            "Жарко — лучше футболка или майка, шорты или юбка, сандалии, "
+            "головной убор и солнцезащитные очки."
+        )
     else:
-        parts.append(
-            "Очень жарко! Носите лёгкую одежду, головной убор и солнцезащитные очки."
+        hint = (
+            "Очень жарко — носите свободную лёгкую одежду, головной убор, "
+            "солнцезащитные очки и пейте больше воды."
         )
 
-    if wind > 10:
-        parts.append("Ветер сильный, нужна ветрозащита.")
-    elif wind > 5:
-        parts.append("Ветер ощутимый, это стоит учесть.")
-
+    extra = ""
     if precip == "дождь":
-        parts.append("Идёт дождь — возьмите зонт и непромокаемую обувь.")
+        if wind >= 8:
+            extra = (
+                "Дождь и сильный ветер — дождевик вместо зонта "
+                "и непромокаемая обувь."
+            )
+        else:
+            extra = "Дождь — возьмите зонт и непромокаемую обувь."
     elif precip == "снег":
-        parts.append("Идёт снег — оденьтесь теплее и непромокаемо.")
+        extra = "Снег — тёплая непромокаемая обувь и перчатки."
     elif precip == "гроза":
-        parts.append("Гроза — лучше остаться дома.")
+        extra = "Гроза — лучше переждать дома."
     elif precip == "туман":
-        parts.append("Туман — будьте осторожны на улице.")
+        extra = "Туман — будьте осторожны на улице."
+    elif wind >= 13:
+        extra = (
+            "Очень сильный ветер — нужна плотная непродуваемая одежда, "
+            "зонт бесполезен."
+        )
+    elif wind >= 8:
+        if temp > 25:
+            extra = "Сильный ветер — не надевайте широкополую шляпу."
+        else:
+            extra = "Сильный ветер — нужна ветрозащита и капюшон."
+    elif humidity is not None and humidity >= 80:
+        if temp <= 10:
+            extra = "Сыро — выбирайте непромокаемую обувь и одежду не из хлопка."
+        elif temp > 20:
+            extra = "Душно — выбирайте свободную дышащую одежду и пейте больше воды."
+        else:
+            extra = "Влажно — выбирайте дышащие ткани и непромокаемую обувь."
 
-    return " ".join(parts)
+    return f"{hint} {extra}".strip() if extra else hint
 
 
 def _wwo_to_wmo(code: Any, desc: str = "") -> int:
@@ -185,7 +252,7 @@ def _wwo_to_wmo(code: Any, desc: str = "") -> int:
     return 0
 
 
-def fetch_weather(config: WeatherConfig, session: Any = None) -> Optional[Dict[str, Any]]:
+def fetch_weather(config: WeatherConfig, session: Any = None) -> dict[str, Any] | None:
     """Запрашивает текущую погоду у wttr.in с повторами.
 
     Ответ нормализуется к форме Open-Meteo (``{"current": {...}}``).
@@ -220,7 +287,7 @@ def fetch_weather(config: WeatherConfig, session: Any = None) -> Optional[Dict[s
     return None
 
 
-def _normalize_wttr(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _normalize_wttr(data: dict[str, Any]) -> dict[str, Any] | None:
     """Приводит ответ wttr.in к форме Open-Meteo."""
     conditions = data.get("current_condition") or []
     if not conditions:
@@ -229,9 +296,16 @@ def _normalize_wttr(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     try:
         temp = float(cc.get("temp_C", 0) or 0)
         feels = float(cc.get("FeelsLikeC", temp) or temp)
-        wind_ms = round(float(cc.get("windspeedKmph", 0) or 0) / 3.6)
+        wind_ms = float(cc.get("windspeedKmph", 0) or 0) / 3.6
     except (TypeError, ValueError):
         return None
+    humidity: int | None
+    try:
+        humidity = int(float(cc["humidity"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        humidity = None
+    else:
+        humidity = max(0, min(100, humidity))
     desc = ""
     weather_desc = cc.get("weatherDesc") or []
     if weather_desc:
@@ -243,11 +317,12 @@ def _normalize_wttr(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "apparent_temperature": feels,
             "wind_speed_10m": wind_ms,
             "weather_code": code,
+            "relative_humidity_2m": humidity,
         }
     }
 
 
-def format_weather(data: Optional[Dict[str, Any]]) -> str:
+def format_weather(data: dict[str, Any] | None) -> str:
     """Превращает ответ Open-Meteo в произносимую фразу на русском."""
     if not data:
         return "Не удалось получить данные о погоде."
@@ -255,12 +330,14 @@ def format_weather(data: Optional[Dict[str, Any]]) -> str:
     current = data.get("current") or {}
     temp = round(float(current.get("temperature_2m", 0)))
     feels_like = round(float(current.get("apparent_temperature", temp)))
-    wind = round(float(current.get("wind_speed_10m", 0)))
+    wind_raw = float(current.get("wind_speed_10m", 0) or 0)
+    wind = round(wind_raw)
+    humidity = current.get("relative_humidity_2m")
     code = current.get("weather_code")
 
     description = describe_code(code)
     precip = precipitation_kind(code)
-    hint = clothing_hint(feels_like, wind, precip)
+    hint = clothing_hint(feels_like, wind_raw, precip, humidity)
 
     return (
         f"Сейчас на улице {description}. "
