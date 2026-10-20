@@ -163,8 +163,13 @@ class Tone:
     # --- WAV/команда -----------------------------------------------------
 
     def _ensure_wav(self) -> bool:
-        """Готовит WAV один раз; при ошибке возвращает False (без исключения)."""
-        if self._wav_ready:
+        """Готовит WAV один раз; при ошибке возвращает False (без исключения).
+
+        Файл пересоздаётся, если его удалили из временного каталога (tmpfs
+        очищается при перезагрузке и при обслуживании ``/tmp``): иначе
+        ``_wav_ready`` врал бы и писк молча пропадал.
+        """
+        if self._wav_ready and Path(self.path).is_file():
             return True
         try:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)

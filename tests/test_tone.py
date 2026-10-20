@@ -140,6 +140,19 @@ def test_make_beep_without_player_is_none(monkeypatch):
     assert tone_mod.make_beep() is None
 
 
+def test_wav_is_recreated_if_deleted(tmp_path, monkeypatch):
+    fake = FakePopen()
+    monkeypatch.setattr(tone_mod.subprocess, "Popen", fake)
+    tone = Tone(path=tmp_path / "tone.wav", player="paplay")
+    assert (tmp_path / "tone.wav").is_file()
+
+    (tmp_path / "tone.wav").unlink()
+    tone.start(50)
+
+    assert (tmp_path / "tone.wav").is_file()
+    assert len(fake.commands) == 1
+
+
 def test_parse_sink_input_by_pid():
     text = (
         "Sink Input #3\n"
