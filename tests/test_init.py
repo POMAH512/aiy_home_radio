@@ -420,10 +420,11 @@ def test_chain_ready_zero_volume() -> None:
 # --- volume policy --------------------------------------------------------
 
 def test_volume_sets_sink_and_leaves_mpd(tmp_path) -> None:
-    """sink → sink_volume; MPD не трогаем, если boot_volume is None."""
+    """sink → sink_volume; MPD не трогаем, если громкость при старте не задана."""
     cfg = Config()
     cfg.audio.sink_volume = 80
     cfg.audio.boot_volume = None
+    cfg.boot.volume = None
     run = FakeRun(
         {"pactl list sink-inputs": FakeResult(stdout='Sink Input #7\n\t\tapplication.name = "Music Player Daemon"\n')}
     )
@@ -448,6 +449,20 @@ def test_volume_sets_mpd_when_boot_volume(tmp_path) -> None:
     runner.p5_volume()
 
     assert mpd.set_volumes == [55]
+
+
+def test_volume_uses_boot_volume_when_audio_boot_none() -> None:
+    """Нет audio.boot_volume — громкость MPD берётся из boot.volume (20 при включении)."""
+    cfg = Config()
+    cfg.audio.boot_volume = None
+    cfg.boot.volume = 20
+    run = FakeRun()
+    mpd = FakeMPD()
+    runner = init.InitRunner(cfg, run=run, boot_id="b", mpd=mpd)
+
+    runner.p5_volume()
+
+    assert mpd.set_volumes == [20]
 
 
 # --- greeting volume + idempotency ---------------------------------------
