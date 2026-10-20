@@ -103,8 +103,16 @@ def test_clothing_hint_below_zero_has_no_second_cool_phrase() -> None:
     assert "пальто" not in weather.clothing_hint(9, 1, None)
 
 
+def test_clothing_hint_light_hat() -> None:
+    """Лёгкая шапка: 5..10 °C всегда, 10..15 °C при ветре >= 4 м/с."""
+    assert "лёгкая шапка" in weather.clothing_hint(9, 3, None)
+    assert "лёгкую шапку" in weather.clothing_hint(12, 5, None)
+    assert "шапк" not in weather.clothing_hint(12, 3, None)
+    assert "шапк" not in weather.clothing_hint(5, 3, None)
+
+
 def test_clothing_hint_wind_boundaries() -> None:
-    """Ветер 4..7 м/с молчит, 8..12 — ветрозащита, >=13 — очень сильный."""
+    """Ветер 4..7 м/с не даёт ветрозащиты, 8..12 — даёт, >=13 — очень сильный."""
     for wind in (3, 4, 7):
         hint = weather.clothing_hint(15, wind, None)
         assert "Сильный ветер" not in hint
