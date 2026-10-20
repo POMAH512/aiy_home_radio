@@ -73,11 +73,18 @@ _DRAIN_MAX = 3.0
 _PULSE_PLAYERS = ("ffmpeg", "ffplay", "paplay", "parec")
 
 #: Затухание в конце ИСХОДНОГО аудио, мс: короткий fade-out убирает резкий шаг
-#: последнего сэмпла (щелчок) у коротких джинглов/бипов. Реализовано через
-#: ``afade=t=out:st=<duration-fade>:d=<fade>`` — требует ИЗВЕСТНОЙ длительности
-#: (см. :func:`build_play_command`); без неё затухание не применяется. ``0``
-#: выключает. Заменяется ``audio.play_fade_ms`` (env ``RADIO_AUDIO_PLAY_FADE_MS``).
+#: последнего сэмпла (щелчок) у коротких джинглов/бипов. Для коротких файлов
+#: (и при неизвестной длительности) делается реверсом:
+#: ``areverse,afade=t=in:st=0:d=<fade>,areverse`` — длительность файла не нужна
+#: (mp3-заголовок может врать: у ``r2d2.mp3`` заявлено 1.2016 с, а декодируется
+#: 0.993 с). Для длинных (``> _REVERSE_FADE_MAX_S``) — ``afade=t=out:st=...``.
+#: ``0`` выключает. Заменяется ``audio.play_fade_ms`` (env
+#: ``RADIO_AUDIO_PLAY_FADE_MS``).
 _PLAY_FADE_MS = 40
+
+#: Порог (сек), до которого fade-out ставится реверсом, а не по длительности:
+#: для коротких сэмплов цена ``areverse`` — единицы мс и весь файл в памяти.
+_REVERSE_FADE_MAX_S = 3.0
 
 #: Таймаут вызова ffprobe, сек.
 _FFPROBE_TIMEOUT = 5.0
@@ -245,11 +252,14 @@ def build_play_command(
     3. ``adelay=<d>|<d>`` — короткая тишина в начале (только если ``d`` > 0),
        чтобы PulseAudio успел открыть поток до первых сэмплов речи: иначе
        начало фразы «съедается» на старте sink-input;
-    4. ``afade=t=out:st=<duration-fade>:d=<fade>`` — затухание в конце
-       ИСХОДНОГО аудио, убирает резкий шаг последнего сэмпла (щелчок). Только
-       если ``fade_ms`` > 0 И известна ``duration`` И ``duration > fade_s``.
-       ``areverse``-трюк убран: он заставлял ffmpeg декодировать ВЕСЬ файл до
-       первого звука (для минутных джинглов — секунды задержки);
+    4. затухание в конце ИСХОДНОГО аудио — убирает резкий шаг последнего
+       сэмпла (щелчок). Для КОРОТКИХ файлов (``duration`` известна и
+       ``<= _REVERSE_FADE_MAX_S``) и при ``duration is None`` используется
+       реверс: ``areverse,afade=t=in:st=0:d=<fade>,areverse`` — позиция конца
+       не зависит от длительности (у mp3 заголовок может врать, и
+       ``afade=t=out:st=...`` тогда не срабатывает). Для длинных файлов
+       (``> _REVERSE_FADE_MAX_S``) — прежний ``afade=t=out:st=<duration-fade>:
+       d=<fade>``: декодировать минуты в память ради 40 мс не нужно;
     5. ``apad=pad_len=<N>`` — тишина после конца аудио. ``pacat`` дренит буфер
        при EOF, поэтому пад здесь — страховка от обрезки последних сэмплов.
        Используется ТОЛЬКО ``pad_len``: у ffmpeg 4.1.6 на устройстве нет
@@ -257,11 +267,11 @@ def build_play_command(
 
     ``pad_ms`` — длина пада в мс (``None`` → :data:`_PLAY_PAD_MS`);
     ``fade_ms`` — длина затухания в мс (``None`` → :data:`_PLAY_FADE_MS`, ``0``
-    выключает затухание); ``duration`` — длительность файла, сек (нужна для
-    позиции fade-out); ``start_delay_ms`` — тишина в начале, мс (``None``/``0`` —
-    без задержки); ``device`` — оставлен для совместимости вызовов и в
-    ffmpeg-пути игнорируется (устройство задаёт ``pacat``/дефолт PulseAudio).
-    Для ``ffplay``/``paplay``/``aplay`` команда прежняя.
+    выключает затухание); ``duration`` — длительность файла, сек (для коротких
+    файлов не используется, см. п.4); ``start_delay_ms`` — тишина в начале, мс
+    (``None``/``0`` — без задержки); ``device`` — оставлен для совместимости
+    вызовов и в ffmpeg-пути игнорируется (устройство задаёт ``pacat``/дефолт
+    PulseAudio). Для ``ffplay``/``paplay``/``aplay`` команда прежняя.
     """
     target = str(path)
     if player == "ffmpeg":
@@ -282,9 +292,19 @@ def build_play_command(
         if delay_ms > 0:
             filters.append(f"adelay={delay_ms}|{delay_ms}")
         fade_s = _play_fade_seconds(fade_ms)
-        if fade_s > 0 and duration is not None and duration > fade_s:
-            start = max(0.0, float(duration) - fade_s)
-            filters.append(f"afade=t=out:st={start:.3f}:d={fade_s:.3f}")
+        if fade_s > 0:
+            known = float(duration) if duration is not None else None
+            if known is None or known <= _REVERSE_FADE_MAX_S:
+                # Длительность для коротких сэмплов ненадёжна (mp3-заголовок
+                # врёт) — гасим хвост реверсом, не вычисляя позицию конца.
+                filters += [
+                    "areverse",
+                    f"afade=t=in:st=0:d={fade_s:.3f}",
+                    "areverse",
+                ]
+            elif known > fade_s:
+                start = max(0.0, known - fade_s)
+                filters.append(f"afade=t=out:st={start:.3f}:d={fade_s:.3f}")
         pad_len = int(_PCM_RATE * _play_pad_seconds(pad_ms))
         filters.append(f"apad=pad_len={pad_len}")
         command += [
