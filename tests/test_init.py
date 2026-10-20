@@ -160,9 +160,14 @@ def test_greeting_text_includes_spelled_ip() -> None:
 
 
 def test_greeting_text_windows() -> None:
+    assert init.greeting_text("1.2.3.4", hour=4).startswith("Доброй ночи!")
     assert init.greeting_text("1.2.3.4", hour=5).startswith("Доброе утро!")
+    assert init.greeting_text("1.2.3.4", hour=11).startswith("Доброе утро!")
     assert init.greeting_text("1.2.3.4", hour=12).startswith("Добрый день!")
-    assert init.greeting_text("1.2.3.4", hour=18).startswith("Добрый вечер!")
+    assert init.greeting_text("1.2.3.4", hour=16).startswith("Добрый день!")
+    assert init.greeting_text("1.2.3.4", hour=17).startswith("Добрый вечер!")
+    assert init.greeting_text("1.2.3.4", hour=22).startswith("Добрый вечер!")
+    assert init.greeting_text("1.2.3.4", hour=23).startswith("Доброй ночи!")
     assert init.greeting_text("1.2.3.4", hour=0).startswith("Доброй ночи!")
 
 
