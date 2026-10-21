@@ -466,7 +466,7 @@ def _latency_of(command) -> int:
 
 
 def test_beep_pacat_latency_is_small_by_default(tmp_path, monkeypatch) -> None:
-    """Латентность писка мала (120 мс), а не 500: иначе писк ждёт буфер."""
+    """Латентность писка мала (200 мс, как буфер sink), а не 500: иначе писк ждёт буфер."""
     _patch_which(monkeypatch, {"pacat"})
     commands = []
     monkeypatch.setattr(
@@ -477,7 +477,7 @@ def test_beep_pacat_latency_is_small_by_default(tmp_path, monkeypatch) -> None:
     service = BeepService(path=tmp_path / "beep.wav")
     monkeypatch.setattr(service, "_ensure_wav", lambda: True)
     service.play(50)
-    assert _latency_of(commands[0]) == 120
+    assert _latency_of(commands[0]) == 200
 
     explicit = BeepService(path=tmp_path / "beep.wav", latency_ms=250)
     monkeypatch.setattr(explicit, "_ensure_wav", lambda: True)

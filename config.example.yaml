@@ -85,7 +85,7 @@ audio:
   sample_player: ffmpeg     # движок сэмплов: ffmpeg (ffmpeg|pacat, по умолчанию) или vlc (libvlc)
   sample_tail_ms: 250       # тишина после сэмпла в VLC-пути, мс (дукинг снимается после неё)
   sample_volume: 40         # громкость звуковых образцов расписания, % (голос — announce_*)
-  sample_latency_ms: 500    # буфер pacat (ffmpeg-путь), мс; 0 — не передавать --latency-msec
+  sample_latency_ms: 200    # буфер pacat (ffmpeg-путь), мс; 0 — не передавать --latency-msec
   announce_headroom: 10     # объявления (погода/праздники) = громкость MPD + N (0..100)
   announce_max: 60          # жёсткий предел громкости объявлений, % (бережёт уши)
   play_timeout: 30.0        # предохранитель проигрывания для НЕИЗВЕСТНОЙ длины, сек

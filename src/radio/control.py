@@ -100,9 +100,11 @@ class RadioController(Controller):
         #: Единый порядок «объявление → пауза/duck → игра».
         self._session = AudioSession(self.tts, self._pauser, self._announcer)
         #: Единый писк нажатия: один короткий процесс pacat на нажатие.
-        self._beep = BeepService.shared(
-            ducker=lambda: self._session.ducked(),
-        )
+        #: Ducking намеренно НЕ используется: при зафиксированной латентности
+        #: sink'а (все клиенты просят >= L) новый поток не пересобирает буфер,
+        #: провала нет, а приглушение музыки было бы слышимой дырой на каждом
+        #: нажатии.
+        self._beep = BeepService.shared()
         # Прогрев: готовим PCM/WAV заранее, чтобы первое нажатие не тратило
         # время на генерацию (см. BeepService.warm).
         self._beep.warm()
