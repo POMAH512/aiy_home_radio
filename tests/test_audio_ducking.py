@@ -55,7 +55,8 @@ def test_nested_duck_reads_once_ducks_once_restores_once() -> None:
         assert mixer.set_calls == [(7, 25)]
 
     assert mixer.set_calls == [(7, 25), (7, 100)]
-    assert mixer.get_calls == 1
+    # get: вход + проверка после восстановления (она же ловит «осталось 0»).
+    assert mixer.get_calls == 2
     assert mixer.find_calls == 1
     assert duck.depth == 0
     assert not duck.active
@@ -73,7 +74,8 @@ def test_second_entry_does_not_reread_current_volume() -> None:
             with duck:
                 assert mixer.get_calls == 1
 
-    assert mixer.get_calls == 1
+    # Внутри блока get ровно один (проверки нет), плюс один на выходе.
+    assert mixer.get_calls == 2
     assert mixer.set_calls == [(7, 30), (7, 90)]
 
 
@@ -134,7 +136,7 @@ def test_sequential_pairs_read_and_restore_each_time() -> None:
         pass
 
     assert mixer.find_calls == 2
-    assert mixer.get_calls == 2
+    assert mixer.get_calls == 4
     assert mixer.set_calls == [(7, 25), (7, 100), (7, 25), (7, 100)]
 
 
@@ -234,3 +236,29 @@ def test_tts_nested_ducked_restores_original_volume(tmp_path, monkeypatch) -> No
     ]
     assert engine.find_sink_input() == 7
     assert engine.get_sink_input_volume(7) == 100
+
+
+class _StubbornMixer(_FakeMixer):
+    """Первый set_volume после ducking не доходит (гонка с пересозданием потока)."""
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.ignored = 0
+
+    def set_volume(self, index: int, percent: int) -> None:
+        if self.set_calls and percent != self.volume and self.ignored == 0:
+            self.ignored += 1
+            self.set_calls.append((index, percent))
+            return
+        super().set_volume(index, percent)
+
+
+def test_restore_is_verified_and_retried(caplog) -> None:
+    """Громкость осталась на duck_level — повтор, а не тихая музыка."""
+    mixer = _StubbornMixer(volume=100)
+    with SharedDuck(mixer, 0):
+        pass
+
+    assert mixer.set_calls == [(7, 0), (7, 100), (7, 100)]
+    assert mixer.volume == 100
+    assert any("не вернулась" in rec.message for rec in caplog.records)

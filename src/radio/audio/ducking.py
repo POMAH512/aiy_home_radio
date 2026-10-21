@@ -185,5 +185,31 @@ class SharedDuck:
                 self._restore(original)
             except Exception as exc:  # noqa: BLE001 - колбэк не должен ронять поток
                 log.warning("Ducking: не удалось восстановить громкость: %s", exc)
-        else:
-            self._mixer.set_volume(sink, original)
+            # Кастомный колбэк может писать в другой пульт — проверить нечем.
+            return
+        self._mixer.set_volume(sink, original)
+        self._verify_restore(sink, original)
+
+    def _verify_restore(self, sink: int, expected: int) -> None:
+        """Проверяет, что громкость реально вернулась, и повторяет попытку.
+
+        Один раз на устройстве поток MPD остался на ``duck_level`` (0): музыка
+        играет, но её не слышно, а UI показывает прежнюю громкость. Повтор
+        дешёвый и лечит гонку с пересозданием sink-input.
+        """
+        try:
+            actual = self._mixer.get_volume(sink)
+        except Exception as exc:  # noqa: BLE001 - проверка не критична
+            log.debug("Ducking: не удалось перечитать громкость: %s", exc)
+            return
+        if actual is None or int(actual) == int(expected):
+            return
+        log.warning(
+            "Ducking: громкость не вернулась (%s вместо %s) — повтор",
+            actual,
+            expected,
+        )
+        try:
+            self._mixer.set_volume(sink, expected)
+        except Exception as exc:  # noqa: BLE001 - уже нечего терять
+            log.warning("Ducking: повтор не удался: %s", exc)
