@@ -81,6 +81,11 @@ class AudioSession:
     ) -> None:
         """Озвучивает текст пофразово, удерживая ducking на всё объявление.
 
+        Фразы идут в ОДИН поток ``pacat`` (если плеер умеет ``stream_file`` +
+        ``open_writer``): ``--latency-msec`` больше не добавляется к стыку фраз,
+        пауза между ними — тишина в том же потоке. Плеер без потока (тесты,
+        фолбэк) играет прежним пофразовым путём.
+
         Порядок важен: announcer поднимается сразу (LED «объявление» с начала
         синтеза), ПЕРВАЯ фраза синтезируется, пока музыка ещё играет, и только
         после её готовности музыка паузится/глушится. Ducking/пауза держатся
@@ -125,27 +130,80 @@ class AudioSession:
                 duck_context = self.ducked() if duck else _NoDuck()
                 with duck_context:
                     try:
-                        run_sequence(
-                            phrases,
-                            synth,
-                            lambda path: self._player.play_file(
-                                path,
-                                duck=False,
-                                volume=volume,
-                                # Фраза — часть последовательности: хвостовой пад
-                                # (1200 мс) и sample_tail_ms здесь не нужны, иначе
-                                # между фразами получается пауза в 1.5 с вместо
-                                # заданных gap_ms. Тишину между фразами задаёт
-                                # run_sequence, а конец объявления — duck.
-                                pad_ms=0,
-                                wait_pad=False,
-                            ),
-                            gap_ms=gap_ms,
-                        )
+                        self._run_phrases(phrases, synth, volume, gap_ms)
                     except Exception as exc:
                         log.warning("Объявление прервано: %s", exc)
                         self._play_error_sound(error_sound, volume)
                         raise
+
+    def _can_stream(self) -> bool:
+        """Умеет ли плеер писать всё объявление в один PCM-поток."""
+        return callable(getattr(self._player, "stream_file", None)) and callable(
+            getattr(self._player, "open_writer", None)
+        )
+
+    def _run_phrases(
+        self,
+        phrases: Any,
+        synth: Callable[[str], Any],
+        volume: Optional[int],
+        gap_ms: float,
+    ) -> None:
+        """Играет фразы: единым потоком, если плеер это умеет, иначе пофразово.
+
+        Единый поток открывается уже под duck/паузой MPD (до первой фразы).
+        Закрывается в ``finally`` — ДО того, как вызывающий сыграет сигнал
+        отказа: иначе сигнал встал бы в очередь за оборванным потоком.
+        Если поток не открылся, объявление не теряем — прежний пофразовый
+        путь с ``pad_ms=0``/``wait_pad=False``.
+        """
+        writer = None
+        if self._can_stream():
+            try:
+                writer = self._player.open_writer()
+            except Exception as exc:  # noqa: BLE001 - фолбэк важнее причины
+                log.warning(
+                    "Объявление: PCM-поток не открылся (%s) — "
+                    "пофразовый фолбэк",
+                    exc,
+                )
+                writer = None
+
+        if writer is None:
+            run_sequence(
+                phrases,
+                synth,
+                lambda path: self._player.play_file(
+                    path,
+                    duck=False,
+                    volume=volume,
+                    # Фраза — часть последовательности: хвостовой пад
+                    # (1200 мс) и sample_tail_ms здесь не нужны, иначе
+                    # между фразами получается пауза в 1.5 с вместо
+                    # заданных gap_ms. Тишину между фразами задаёт
+                    # run_sequence, а конец объявления — duck.
+                    pad_ms=0,
+                    wait_pad=False,
+                ),
+                gap_ms=gap_ms,
+            )
+            return
+
+        try:
+            run_sequence(
+                phrases,
+                synth,
+                lambda path: self._player.stream_file(path, writer, volume),
+                gap_ms=gap_ms,
+                # Пауза между фразами — тишина в том же потоке: без sleep и
+                # без перезапуска pacat (латентность вывода не добавляется).
+                separator=lambda: writer.write_silence(gap_ms),
+            )
+        finally:
+            try:
+                writer.close()
+            except Exception as exc:  # noqa: BLE001 - закрытие не критично
+                log.debug("Объявление: закрытие PCM-потока: %s", exc)
 
     def _play_error_sound(self, path: Any, volume: Optional[int]) -> None:
         """Короткий сигнал отказа (под своим duck'ом; ошибки не пробрасывает)."""

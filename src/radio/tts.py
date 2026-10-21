@@ -8,7 +8,10 @@
 по умолчанию ``ffmpeg``, который отдаёт сырой PCM в ``pacat`` (нативный клиент
 libpulse дренит буфер при EOF — хвост не обрезается и нет провалов на
 voiceHAT), затем ``ffplay``, затем ``paplay``, затем ``aplay``. Каждый
-запуск ограничен таймаутом, поэтому проигрывание не может «зависнуть». На время
+запуск ограничен таймаутом, поэтому проигрывание не может «зависнуть». Целое
+объявление (:meth:`TTS.speak`) при наличии ``ffmpeg`` идёт ОДНИМ потоком
+``pacat`` (:meth:`TTS.stream_file`): отдельный процесс на фразу добавлял к её
+стыку латентность вывода ~200 мс. На время
 объявления приглушается sink-ВХОД MPD (его ``application.name``) через
 ``pactl set-sink-input-volume`` и восстанавливается после; глобальный sink не
 трогаем (иначе тише становится и само объявление). gTTS импортируется лениво.
@@ -65,6 +68,7 @@ from .audio.pulse import (
     parse_sink_input_volume,  # noqa: F401 - реэкспорт для тестов
 )
 from .audio.sequence import DEFAULT_GAP_MS, run_sequence
+from .audio.stream import PcmWriter
 from .config import AudioConfig, NetConfig
 from .text_split import split_sentences
 from .tone import parse_sink_input
@@ -79,6 +83,9 @@ _SAFE_TEXT_RE = re.compile(r"\s+")
 _DRAIN_POLL = 0.05
 #: Верхний предел ожидания дренажа PA, сек.
 _DRAIN_MAX = 3.0
+
+#: Размер блока при перекачке PCM из ffmpeg в единый поток pacat, байт.
+_STREAM_CHUNK = 64 * 1024
 
 #: Верхняя граница кешируемой фразы (в символах). Всё, что длиннее, синтезируется
 #: во временный файл и удаляется после проигрывания.
@@ -487,6 +494,103 @@ class TTS:
     def play_prepared(self, path, duck: bool = True) -> None:
         """Играет заранее подготовленный файл (без синтеза gTTS)."""
         self.play_file(Path(path), duck=duck)
+
+    # --- единый PCM-поток объявления -------------------------------------
+
+    def open_writer(self) -> PcmWriter:
+        """Открывает ОДИН поток ``pacat`` на всё объявление.
+
+        Параметры потока — прежние: sink из ``audio.sink``, латентность
+        ``audio.sample_latency_ms`` (менять её во время звука нельзя: у ALSA
+        один аппаратный буфер). Второй поток параллельно не открывается.
+        """
+        return PcmWriter(
+            device=getattr(self.audio, "sink", None),
+            latency_ms=getattr(self.audio, "sample_latency_ms", None),
+        )
+
+    def pcm_command(
+        self, path: Path, volume: Optional[int] = None
+    ) -> List[str]:
+        """Команда ``ffmpeg``, отдающая raw PCM (s16le) в stdout с громкостью.
+
+        Формат/частота/каналы — те же константы, что у ``pacat`` (общий
+        :func:`build_play_command`, без дублирования фильтров). Пад и
+        стартовая задержка не нужны: поток уже открыт, а тишину между
+        фразами пишет вызывающий. ``fade_ms=0`` обязателен: затухание делается
+        через ``areverse``, т.е. ffmpeg декодировал бы фразу целиком до
+        первого байта — это вернуло бы паузу на стыке.
+        """
+        chosen = (
+            volume
+            if volume is not None
+            else getattr(self.audio, "player_volume", None)
+        )
+        return build_play_command(
+            "ffmpeg",
+            Path(path),
+            volume=chosen,
+            pad_ms=0,
+            fade_ms=0,
+            start_delay_ms=0,
+        )
+
+    def stream_file(self, path, writer, volume: Optional[int] = None) -> bool:
+        """Декодирует файл и пишет его PCM в общий ``writer`` (блокирующе).
+
+        Ошибка ``ffmpeg`` — warning и ``False`` (одна фраза могла не выйти,
+        объявление продолжается); запустить ffmpeg не удалось — :class:`TTSError`.
+        Временный файл длинной фразы удаляется и здесь (поток идёт мимо
+        :meth:`play_file`, который обычно делает уборку).
+        """
+        path = Path(path)
+        if not path.is_file():
+            raise TTSError(f"Аудиофайл не найден: {path}")
+        command = self.pcm_command(path, volume)
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise TTSError(f"Команда не найдена: {command[0]}") from exc
+        except OSError as exc:
+            raise TTSError(
+                f"Не удалось запустить {command[0]}: {exc}"
+            ) from exc
+
+        try:
+            stream = process.stdout
+            if stream is None:  # pragma: no cover - защита от странного Popen
+                raise TTSError("ffmpeg запущен без stdout")
+            while True:
+                chunk = stream.read(_STREAM_CHUNK)
+                if not chunk:
+                    break
+                writer.write(chunk)
+            code = process.wait()
+            if code:
+                detail = process_stderr(process) or str(code)
+                log.warning(
+                    "TTS: ffmpeg завершился с ошибкой (%s) на фразе %s — "
+                    "она могла оборваться",
+                    detail,
+                    path.name,
+                )
+                return False
+            return True
+        finally:
+            stream = getattr(process, "stdout", None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            if process.poll() is None:
+                kill_pipeline_process(process)
+            self._discard_transient(path)
 
     def play_file(
         self,

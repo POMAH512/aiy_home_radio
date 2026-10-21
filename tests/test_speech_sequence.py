@@ -204,3 +204,52 @@ def test_sequence_empty_phrases_do_nothing() -> None:
     called: list = []
     run_sequence([], called.append, called.append)
     assert called == []
+
+
+def test_sequence_separator_between_phrases_not_after_last() -> None:
+    """``separator`` вызывается после каждой фразы, кроме последней."""
+    order: list = []
+
+    run_sequence(
+        ["a", "b", "c"],
+        lambda text: text,
+        lambda path: order.append(("play", path)),
+        gap_ms=100,
+        sleep=lambda _s: pytest.fail("sleep не нужен при separator"),
+        separator=lambda: order.append(("separator",)),
+    )
+
+    assert order == [
+        ("play", "a"),
+        ("separator",),
+        ("play", "b"),
+        ("separator",),
+        ("play", "c"),
+    ]
+
+
+def test_sequence_separator_single_phrase_never_called() -> None:
+    """Одна фраза: разделитель не нужен."""
+    separators: list = []
+    run_sequence(
+        ["only"],
+        lambda text: text,
+        lambda path: None,
+        gap_ms=100,
+        separator=lambda: separators.append(1),
+    )
+    assert separators == []
+
+
+def test_sequence_without_separator_keeps_sleep() -> None:
+    """Без ``separator`` поведение прежнее: sleep(gap) между фразами."""
+    sleeps: list = []
+    run_sequence(
+        ["a", "b"],
+        lambda text: text,
+        lambda path: None,
+        gap_ms=75,
+        sleep=sleeps.append,
+        separator=None,
+    )
+    assert sleeps == [pytest.approx(0.075)]

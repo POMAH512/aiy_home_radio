@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Iterable, List
+from typing import Any, Callable, Iterable, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ def run_sequence(
     *,
     gap_ms: float = DEFAULT_GAP_MS,
     sleep: Callable[[float], None] = time.sleep,
+    separator: Optional[Callable[[], None]] = None,
     log: logging.Logger = log,
 ) -> None:
     """Синтезирует и проигрывает фразы по очереди с предзагрузкой.
@@ -47,6 +48,9 @@ def run_sequence(
     :param play: ``play(path)`` — блокирующее воспроизведение одной фразы.
     :param gap_ms: пауза между фразами (после последней не выдерживается).
     :param sleep: функция паузы (подменяется в тестах).
+    :param separator: если задан — вызывается ВМЕСТО ``sleep(gap)`` между
+        фразами (после последней не вызывается). Нужен единому PCM-потоку:
+        тишина пишется в уже открытый ``pacat``, без ``sleep``.
     :param log: логгер для предупреждений.
 
     Синтез идёт на ``PREFETCH_WINDOW`` фраз вперёд в пуле из стольких же нитей:
@@ -103,6 +107,9 @@ def run_sequence(
                 )
 
             if index + 1 < total:
-                sleep(gap)
+                if separator is not None:
+                    separator()
+                else:
+                    sleep(gap)
     finally:
         executor.shutdown(wait=True)

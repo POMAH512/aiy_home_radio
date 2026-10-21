@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import struct
 import subprocess
 import threading
@@ -797,3 +798,150 @@ def test_speak_text_without_error_sound_is_silent_on_failure() -> None:
 
     assert player.played == []
     assert (player.duck.enters, player.duck.exits) == (0, 0)
+
+
+# --- AudioSession.speak_text: единый PCM-поток -----------------------------
+
+_TEXT_TWO = (
+    "Первая длинная фраза объявления для проверки.\n"
+    "Вторая длинная фраза объявления для проверки."
+)
+
+
+class _StreamWriter:
+    """Фейковый PcmWriter: копит PCM и отмечает закрытие в общем журнале."""
+
+    def __init__(self, events: list) -> None:
+        self.events = events
+        self.chunks = []
+        self.silences = []
+        self.closed = False
+
+    def write(self, data) -> None:
+        self.chunks.append(data)
+
+    def write_silence(self, ms) -> None:
+        self.silences.append(ms)
+
+    def close(self) -> int:
+        self.closed = True
+        self.events.append("writer.close")
+        return 0
+
+
+class _StreamPlayer:
+    """Плеер с единым потоком: один writer на объявление."""
+
+    def __init__(self) -> None:
+        self.duck = _Counter()
+        self.events = []
+        self.writers = []
+        self.streamed = []
+        self.played = []
+
+    def ducked(self):
+        return self.duck
+
+    def open_writer(self):
+        writer = _StreamWriter(self.events)
+        self.writers.append(writer)
+        return writer
+
+    def stream_file(self, path, writer, volume=None) -> None:
+        self.streamed.append((str(path), volume))
+        writer.write(b"pcm")
+
+    def play_file(self, path, duck=False, volume=None, **kwargs) -> None:
+        self.played.append((str(path), duck, volume))
+        self.events.append(("play_file", str(path)))
+
+
+class _PadPlayer(_MultiPlayer):
+    """Пофразовый плеер: запоминает kwargs play_file."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kwargs = []
+
+    def play_file(self, path, duck=False, volume=None, **kwargs) -> None:
+        self.kwargs.append(dict(kwargs))
+        super().play_file(path, duck=duck, volume=volume, **kwargs)
+
+
+def test_speak_text_streams_all_phrases_through_one_writer() -> None:
+    """Все фразы идут в ОДИН поток; writer закрывается, play_file не зовётся."""
+    player = _StreamPlayer()
+    pauser = _Counter()
+    session = AudioSession(player, pauser, AnnouncingFlag())
+
+    session.speak_text(lambda phrase: f"path:{phrase}", _TEXT_TWO, 60, gap_ms=20)
+
+    assert len(player.writers) == 1
+    assert player.played == []
+    assert [item[0] for item in player.streamed] == [
+        "path:Первая длинная фраза объявления для проверки.",
+        "path:Вторая длинная фраза объявления для проверки.",
+    ]
+    assert all(item[1] == 60 for item in player.streamed)
+    writer = player.writers[0]
+    assert writer.closed
+    assert writer.chunks == [b"pcm", b"pcm"]
+    assert writer.silences == [20]  # пауза только между фразами
+    assert (pauser.enters, pauser.exits) == (1, 1)
+    assert (player.duck.enters, player.duck.exits) == (1, 1)
+
+
+def test_speak_text_closes_stream_before_error_sound() -> None:
+    """Сбой синтеза: поток закрыт ДО сигнала отказа (иначе сигнал в очередь)."""
+    player = _StreamPlayer()
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+    calls = {"n": 0}
+
+    def synth(phrase: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("429")
+        return f"path:{phrase}"
+
+    with pytest.raises(RuntimeError):
+        session.speak_text(
+            synth, _TEXT_TWO, 50, gap_ms=0, error_sound="r2d2.mp3"
+        )
+
+    assert len(player.writers) == 1
+    assert player.writers[0].closed
+    assert player.events.index("writer.close") < player.events.index(
+        ("play_file", "r2d2.mp3")
+    )
+
+
+def test_speak_text_without_stream_support_uses_old_play_file() -> None:
+    """Плеер без stream_file: прежний пофразовый путь с pad_ms=0/wait_pad=False."""
+    player = _PadPlayer()
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+
+    session.speak_text(lambda phrase: f"path:{phrase}", _TEXT_TWO, 55, gap_ms=0)
+
+    assert len(player.played) == 2
+    assert player.kwargs == [
+        {"pad_ms": 0, "wait_pad": False},
+        {"pad_ms": 0, "wait_pad": False},
+    ]
+
+
+def test_speak_text_falls_back_when_stream_cannot_open(caplog) -> None:
+    """pacat не стартовал: объявление не теряем — идём пофразовым путём."""
+    player = _PadPlayer()
+
+    def open_writer():
+        raise RuntimeError("pacat не запустился")
+
+    player.open_writer = open_writer  # type: ignore[method-assign]
+    player.stream_file = lambda *a, **k: pytest.fail("поток не открылся")  # type: ignore[attr-defined]
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+
+    with caplog.at_level(logging.WARNING):
+        session.speak_text(lambda phrase: f"path:{phrase}", _TEXT_TWO, 55, gap_ms=0)
+
+    assert len(player.played) == 2
+    assert any("PCM-поток не открылся" in r.getMessage() for r in caplog.records)

@@ -1759,3 +1759,100 @@ def test_error_sound_path_is_none_when_missing(tmp_path) -> None:
     )
     assert missing.error_sound_path is None
     assert TTS(AudioConfig(), tmp_path, NetConfig()).error_sound_path is None
+
+
+# --- единый PCM-поток: pcm_command / stream_file ---------------------------
+
+class _ChunkReader:
+    """Заглушка stdout/stderr: отдаёт заранее заданные блоки."""
+
+    def __init__(self, chunks) -> None:
+        self.chunks = list(chunks)
+        self.closed = False
+        self.reads = []
+
+    def read(self, size=-1):
+        self.reads.append(size)
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FfmpegProc:
+    """Заглушка ffmpeg: stdout с блоками PCM, wait с заданным кодом."""
+
+    def __init__(self, chunks, code: int = 0) -> None:
+        self.stdout = _ChunkReader(chunks)
+        self.stderr = _ChunkReader([])
+        self.returncode = None
+        self._code = code
+        self.waited = False
+        self.killed = False
+
+    def wait(self, timeout=None):
+        self.waited = True
+        self.returncode = self._code
+        return self._code
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+class _CollectWriter:
+    """Заглушка PcmWriter: копит записанные блоки."""
+
+    def __init__(self) -> None:
+        self.chunks = []
+
+    def write(self, data) -> None:
+        self.chunks.append(data)
+
+
+def test_stream_file_writes_all_pcm_blocks_to_writer(tmp_path, monkeypatch) -> None:
+    """PCM из ffmpeg блоками доходит до writer; процесс дожидается."""
+    path = tmp_path / "phrase.mp3"
+    path.write_bytes(b"mp3")
+    process = _FfmpegProc([b"one", b"two"])
+    commands = []
+    monkeypatch.setattr(
+        tts_module.subprocess,
+        "Popen",
+        lambda command, **kwargs: commands.append(list(command)) or process,
+    )
+    engine = TTS(AudioConfig(), tmp_path)
+    writer = _CollectWriter()
+
+    assert engine.stream_file(path, writer, 40) is True
+
+    assert writer.chunks == [b"one", b"two"]
+    assert process.waited
+    assert process.stdout.closed
+    command = commands[0]
+    assert command[0] == "ffmpeg"
+    assert command[command.index("-f") + 1] == "s16le"
+    assert command[command.index("-ac") + 1] == "2"
+    assert command[command.index("-ar") + 1] == "48000"
+    filters = command[command.index("-af") + 1]
+    assert "volume=0.40" in filters
+    assert "areverse" not in filters  # fade выключен: нет буферизации фразы
+
+
+def test_stream_file_ffmpeg_error_is_only_warning(tmp_path, monkeypatch, caplog) -> None:
+    """Ненулевой код ffmpeg не бросает исключение — одна фраза могла не выйти."""
+    path = tmp_path / "phrase.mp3"
+    path.write_bytes(b"mp3")
+    process = _FfmpegProc([], code=1)
+    monkeypatch.setattr(
+        tts_module.subprocess, "Popen", lambda command, **kwargs: process
+    )
+    engine = TTS(AudioConfig(), tmp_path)
+
+    with caplog.at_level(logging.WARNING):
+        assert engine.stream_file(path, _CollectWriter(), 50) is False
+
+    assert any("ffmpeg завершился с ошибкой" in r.getMessage() for r in caplog.records)
