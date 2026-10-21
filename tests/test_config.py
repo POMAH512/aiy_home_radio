@@ -257,7 +257,7 @@ def test_audio_lock_defaults(tmp_path) -> None:
     """Межпроцессный замок: путь по умолчанию None, таймаут 30 с."""
     cfg = load_config(tmp_path / "нет.yaml")
     assert cfg.audio.lock_path is None
-    assert cfg.audio.lock_timeout == 30.0
+    assert cfg.audio.lock_timeout == 5.0
 
 
 def test_audio_lock_from_yaml(tmp_path) -> None:
@@ -278,8 +278,8 @@ def test_audio_lock_timeout_validated(tmp_path) -> None:
     """Отрицательный/мусорный таймаут замка заменяется дефолтом."""
     path = tmp_path / "config.yaml"
     path.write_text("audio:\n  lock_timeout: -5\n", encoding="utf-8")
-    assert load_config(path).audio.lock_timeout == 30.0
+    assert load_config(path).audio.lock_timeout == 5.0
 
     path.write_text("audio:\n  lock_timeout: мусор\n", encoding="utf-8")
-    assert load_config(path).audio.lock_timeout == 30.0
+    assert load_config(path).audio.lock_timeout == 5.0
 

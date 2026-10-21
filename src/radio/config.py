@@ -209,7 +209,7 @@ class AudioConfig:
     lock_path: Optional[str] = None
     #: Сколько ждать освобождения чужого объявления, сек. Не дождались — текущее
     #: объявление/писк пропускается (вызывающие не должны зависать/падать).
-    lock_timeout: float = 30.0
+    lock_timeout: float = 5.0
 
 
 @dataclass
@@ -593,7 +593,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         beep_file=_resolve_path(beep, root) if beep else None,
         lock_path=_as_optional_str(audio_data.get("lock_path")),
         lock_timeout=_as_non_negative_float(
-            audio_data.get("lock_timeout"), 30.0
+            audio_data.get("lock_timeout"), 5.0
         ),
     )
 
