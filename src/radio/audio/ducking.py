@@ -10,11 +10,106 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from .mixer import PulseMixer
 
 log = logging.getLogger(__name__)
+
+
+class AnnouncingFlag:
+    """Рефкаунт «идёт объявление» для LED и порядка пауза/duck.
+
+    Вложенные объявления (например, бип/фраза внутри другого объявления) не
+    сбрасывают флаг раньше времени. Исключения блока не подавляются: флаг лишь
+    гарантированно снимается на выходе.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._depth > 0
+
+    @property
+    def depth(self) -> int:
+        with self._lock:
+            return self._depth
+
+    def __enter__(self) -> "AnnouncingFlag":
+        with self._lock:
+            self._depth += 1
+        return self
+
+    def __exit__(self, *exc) -> None:
+        with self._lock:
+            if self._depth > 0:
+                self._depth -= 1
+
+
+class MusicPauser:
+    """Пауза MPD на время объявления: ТОЛЬКО локальный плейлист.
+
+    Поведение один-в-один с прежним ``control._with_pause``:
+
+    - живой поток (``source() == "radio"``) не паузим — ICY-сервер рвёт
+      соединение;
+    - паузу ставим только если MPD сейчас в состоянии ``play``;
+    - возобновляем только если сами паузили (был ``play``);
+    - любые ошибки MPD логируются и не пробрасываются.
+    """
+
+    def __init__(self, transport: Any, source: Callable[[], str]) -> None:
+        self._transport = transport
+        self._source = source
+        self._lock = threading.RLock()
+        self._depth = 0
+        self._paused = False
+
+    def __enter__(self) -> "MusicPauser":
+        with self._lock:
+            self._depth += 1
+            if self._depth > 1:
+                # Вложенное объявление: первый вход уже решил про паузу,
+                # иначе его флаг был бы затёрт и музыка не вернулась бы.
+                return self
+            try:
+                pause_mpd = self._source() != "radio"
+            except Exception as exc:  # noqa: BLE001 - источник может быть недоступен
+                log.debug("Не удалось определить источник для паузы: %s", exc)
+                pause_mpd = False
+            if not pause_mpd:
+                return self
+            try:
+                was_playing = (self._transport.status() or {}).get("state") == "play"
+            except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+                log.debug("Не удалось узнать состояние MPD: %s", exc)
+                was_playing = False
+            self._paused = bool(was_playing)
+            if was_playing:
+                try:
+                    self._transport.pause()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("Не удалось поставить MPD на паузу: %s", exc)
+            return self
+
+    def __exit__(self, *exc) -> None:
+        with self._lock:
+            if self._depth <= 0:
+                return
+            self._depth -= 1
+            if self._depth > 0:
+                return
+            if not self._paused:
+                return
+            self._paused = False
+            try:
+                self._transport.play()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Не удалось возобновить MPD: %s", exc)
 
 
 class SharedDuck:

@@ -204,6 +204,9 @@ def _gesture(
     button_factory=None,
     **kwargs,
 ) -> GestureController:
+    # По умолчанию в тестах писк выключен: реальный BeepService не должен
+    # запускать ffmpeg/pacat в фоне. Тесты писка передают beep_factory явно.
+    kwargs.setdefault("beep_factory", lambda: None)
     return GestureController(
         controller,
         config or GPIOConfig(),

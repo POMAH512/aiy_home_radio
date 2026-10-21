@@ -40,8 +40,8 @@ from typing import Callable, Optional
 from . import led
 from . import logsetup
 from . import stations as station_catalog
+from .audio.beep import BeepService
 from .config import GPIOConfig
-from .tone import make_beep
 
 log = logging.getLogger(__name__)
 
@@ -104,7 +104,9 @@ class GestureController:
         self._beep = None
         if getattr(self.config, "beep_enabled", True):
             try:
-                self._beep = beep_factory() if beep_factory else make_beep()
+                self._beep = (
+                    beep_factory() if beep_factory else self._default_beep()
+                )
             except Exception as exc:  # noqa: BLE001 - звук не должен ронять сервис
                 log.debug("GPIO: писк недоступен: %s", exc)
 
@@ -138,6 +140,13 @@ class GestureController:
             self.config.button_pin,
             hold_time=self.config.hold_time,
             bounce_time=self.config.bounce_time,
+        )
+
+    def _default_beep(self):
+        """Единый писк с буфером ``audio.sample_latency_ms`` из конфига."""
+        audio = getattr(getattr(self.controller, "config", None), "audio", None)
+        return BeepService(
+            latency_ms=getattr(audio, "sample_latency_ms", None)
         )
 
     def _wire_events(self) -> None:
@@ -518,6 +527,13 @@ class GestureController:
             self._feedback_thread = None
         if self._click_timer is not None:
             self._click_timer.cancel()
+        if self._beep is not None:
+            stop = getattr(self._beep, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:  # noqa: BLE001 - звук не критичен
+                    pass
         for device in (self._button, self._led):
             if device is not None and hasattr(device, "close"):
                 try:

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from radio import control as control_mod
 from radio import stations as station_catalog
-from radio.config import Config
+from radio.audio.ducking import MusicPauser
+from radio.audio.session import AudioSession
+from radio.config import AudioConfig, Config
 from radio.control import SOURCE_PLAYLIST, SOURCE_RADIO, RadioController
 from radio.tts import TTSError
 
@@ -72,9 +74,7 @@ class FakeMPD:
 class FakeTTS:
     """Заглушка TTS: фиксируем синтез/воспроизведение и режим дукинга."""
 
-    def __init__(self, beep_file=None) -> None:
-        self.audio = SimpleNamespace(beep_file=beep_file)
-        self.beeps = []
+    def __init__(self) -> None:
         self.spoken = []
         self.ops = []
         self._last_text = None
@@ -82,9 +82,6 @@ class FakeTTS:
 
     #: Путь, который «синтезировала» заглушка.
     sample = Path("/tmp/tts-sample.mp3")
-
-    def play_beep(self, duck: bool = False):
-        self.beeps.append(duck)
 
     def synthesize(self, text):
         if self.fail_synthesize:
@@ -97,69 +94,93 @@ class FakeTTS:
         self.ops.append(("play_file", str(path)))
         self.spoken.append((self._last_text, duck, volume))
 
-    def speak(self, text, duck: bool = True, volume=None):
-        self.spoken.append((text, duck, volume))
+
+class FakeBeep:
+    """Заглушка единого писка: фиксирует громкость ``play``."""
+
+    def __init__(self) -> None:
+        self.played = []
+        self.stopped = 0
+
+    def play(self, volume=None) -> None:
+        self.played.append(volume)
+
+    def stop(self) -> None:
+        self.stopped += 1
 
 
 def _controller() -> RadioController:
     ctrl = RadioController(Config())
     ctrl.mpd = FakeMPD()
     ctrl.tts = FakeTTS()
+    ctrl._beep = FakeBeep()
+    # Пересобираем сессию под подменённые MPD/TTS (в бою они не меняются).
+    ctrl._pauser = MusicPauser(ctrl.mpd, lambda: ctrl.source)
+    ctrl._session = AudioSession(ctrl.tts, ctrl._pauser, ctrl._announcer)
     return ctrl
 
 
 # --- пауза MPD только для локального плейлиста ---------------------------
 
-def test_with_pause_skips_mpd_for_radio() -> None:
+def test_pauser_skips_mpd_for_radio() -> None:
     """Для радио MPD НЕ ставим на паузу (ICY рвёт соединение)."""
     ctrl = _controller()
     ctrl.source = SOURCE_RADIO
     ran = []
-    ctrl._with_pause(lambda: ran.append(True))
+    with ctrl._pauser:
+        ran.append(True)
     assert ran == [True]
     assert ctrl.mpd.paused == 0 and ctrl.mpd.played == 0
 
 
-def test_with_pause_pauses_for_playlist() -> None:
+def test_pauser_pauses_for_playlist() -> None:
     """Для плейлиста MPD ставится на паузу и возобновляется."""
     ctrl = _controller()
     ctrl.source = SOURCE_PLAYLIST
     ran = []
-    ctrl._with_pause(lambda: ran.append(True))
+    with ctrl._pauser:
+        ran.append(True)
     assert ran == [True]
     assert ctrl.mpd.paused == 1 and ctrl.mpd.played == 1
 
 
-def test_with_pause_no_resume_when_not_playing() -> None:
+def test_pauser_no_resume_when_not_playing() -> None:
     """Если MPD не играл — не ставим на паузу и не возобновляем."""
     ctrl = _controller()
     ctrl.mpd._state = "pause"
     ctrl.source = SOURCE_PLAYLIST
-    ctrl._with_pause(lambda: None)
+    with ctrl._pauser:
+        pass
     assert ctrl.mpd.paused == 0 and ctrl.mpd.played == 0
 
 
-# --- бип: дукинг без паузы MPD -------------------------------------------
+# --- бип: единый писк поверх эфира ---------------------------------------
 
-def test_beep_ducks_without_pausing_radio(tmp_path) -> None:
-    """Бип при живом радио идёт через PulseAudio-дукинг, MPD не паузим."""
-    beep = tmp_path / "beep.mp3"
-    beep.write_bytes(b"x")
+def test_beep_plays_without_pausing_radio() -> None:
+    """Бип играет поверх эфира: MPD не паузим и не возобновляем."""
     ctrl = _controller()
-    ctrl.tts = FakeTTS(beep_file=beep)
     ctrl.source = SOURCE_RADIO
     ctrl.beep()
-    assert ctrl.tts.beeps == [True]  # duck=True
+    assert ctrl._beep.played == [50]
     assert ctrl.mpd.paused == 0
     assert ctrl.mpd.played == 0
 
 
-def test_beep_noop_without_file() -> None:
-    """Нет файла бипа — тихо ничего не делаем."""
+def test_beep_volume_follows_mpd() -> None:
+    """Громкость писка — текущая громкость MPD (кламп 0..100)."""
     ctrl = _controller()
-    ctrl.source = SOURCE_RADIO
+    ctrl.mpd._volume = 73
     ctrl.beep()
-    assert ctrl.tts.beeps == []
+    assert ctrl._beep.played == [73]
+
+
+def test_beep_file_is_ignored_with_warning(tmp_path, caplog) -> None:
+    """``audio.beep_file`` не используется: только один warning при старте."""
+    beep = tmp_path / "beep.mp3"
+    beep.write_bytes(b"x")
+    with caplog.at_level(logging.WARNING):
+        ctrl = RadioController(Config(audio=AudioConfig(beep_file=beep)))
+    assert any("beep_file" in rec.message for rec in caplog.records)
 
 
 def test_speak_does_not_pause_radio() -> None:

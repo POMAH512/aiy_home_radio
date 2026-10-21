@@ -166,7 +166,7 @@ class TTS:
 
     def _make_vlc_player(self) -> Optional[VlcSamplePlayer]:
         """Создаёт VLC-плеер, если он выбран в конфиге и реально доступен."""
-        choice = str(getattr(self.audio, "sample_player", "vlc") or "").strip().lower()
+        choice = str(getattr(self.audio, "sample_player", "ffmpeg") or "").strip().lower()
         if choice != "vlc":
             log.debug("TTS: движок сэмплов %r — VLC не используется", choice)
             return None
@@ -354,23 +354,23 @@ class TTS:
     ) -> None:
         """Проигрывает аудиофайл (mp3/ogg/wav) через выбранный движок.
 
-        Движок выбирает ``audio.sample_player``:
+        Движок выбирает ``audio.sample_player`` (по умолчанию ``ffmpeg``):
 
-        - ``vlc`` (по умолчанию) — libvlc, если он доступен: ждём событие
+        - ``vlc`` — libvlc, если он доступен: ждём событие
           ``MediaPlayerEndReached`` (реальный конец звука), затем выдерживаем
           ``audio.sample_tail_ms`` явной тишины. Никаких ``areverse/adelay/
           apad`` и пада 1200 мс: буфер PA уже отдан libvlc;
-        - ``ffmpeg`` (или VLC недоступен) — ``ffmpeg | pacat``: ffmpeg отдаёт
-          PCM в stdout, нативный ``pacat`` дренит буфер при EOF; после обоих
-          процессов — ``audio.sample_tail_ms``. Если ffmpeg нет, работают
-          ``ffplay``/``paplay``/``aplay`` прежним путём с дренажом PA и падом
-          ``audio.play_pad_ms``.
+        - ``ffmpeg`` (по умолчанию; также при недоступном VLC) — ``ffmpeg |
+          pacat``: ffmpeg отдаёт PCM в stdout, нативный ``pacat`` дренит буфер
+          при EOF; после обоих процессов — ``audio.sample_tail_ms``. Если
+          ffmpeg нет, работают ``ffplay``/``paplay``/``aplay`` прежним путём с
+          дренажом PA и падом ``audio.play_pad_ms``.
 
         Ducking/пауза MPD остаются обёрткой СНАРУЖИ воспроизведения: музыка
         приглушается/паузится до вызова движка и восстанавливается ТОЛЬКО
         после возврата (для VLC — после события конца и хвостовой тишины).
-        Иначе ``control._with_pause`` снимает паузу MPD, а ``_DuckContext``
-        возвращает громкость музыки раньше времени — последние слова затираются.
+        Иначе ``MusicPauser`` снимает паузу MPD, а ``_DuckContext`` возвращает
+        громкость музыки раньше времени — последние слова затираются.
         Временный файл некешируемой (длинной) фразы удаляется после проигрывания.
 
         ``pad_ms``/``wait_pad`` действуют только на ffmpeg-путь (в VLC-пути пада
@@ -713,19 +713,6 @@ class TTS:
             path.unlink(missing_ok=True)
         except OSError as exc:  # noqa: BLE001 - уборка не критична
             log.debug("Не удалось удалить временный сэмпл %s: %s", path, exc)
-
-    def play_beep(self, duck: bool = False) -> None:
-        """Короткий звуковой сигнал нажатия (если задан ``beep_file``).
-
-        Идёт через тот же robust-плеер, что и озвучка/джинглы, поэтому mp3-бипы
-        (``beep.mp3``, ``Громкость-*.mp3``) декодируются даже там, где paplay
-        не умеет mp3. ``duck=True`` приглушает sink (PulseAudio) на время бипа —
-        так бип слышно поверх ЖИВОГО потока без MPD-паузы (ICY-сервер рвёт
-        соединение при паузе).
-        """
-        beep = self.audio.beep_file
-        if beep and Path(beep).is_file():
-            self.play_file(Path(beep), duck=duck)
 
     def _run(self, command: List[str], timeout: Optional[float] = None):
         """Запускает проигрыватель; возвращает процесс (pid нужен для дренажа PA)."""

@@ -82,7 +82,7 @@ audio:
   # paplay не декодирует mp3, а ffplay — умеет.
   player: auto
   player_volume: null       # громкость ffplay (-volume 0..100); null — не задавать
-  sample_player: vlc        # движок сэмплов: vlc (libvlc, точный конец) или ffmpeg (резерв)
+  sample_player: ffmpeg     # движок сэмплов: ffmpeg (ffmpeg|pacat, по умолчанию) или vlc (libvlc)
   sample_tail_ms: 250       # тишина после сэмпла в VLC-пути, мс (дукинг снимается после неё)
   sample_volume: 40         # громкость звуковых образцов расписания, % (голос — announce_*)
   sample_latency_ms: 500    # буфер pacat (ffmpeg-путь), мс; 0 — не передавать --latency-msec

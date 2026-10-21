@@ -154,9 +154,9 @@ class AudioConfig:
     player: str = "auto"
     #: Громкость для ffplay (``-volume`` 0..100); ``None`` — не задавать.
     player_volume: Optional[int] = None
-    #: Движок сэмплов: ``vlc`` (libvlc, реальный конец по событию) либо
-    #: ``ffmpeg`` (внешний плеер + дренаж PulseAudio + пад).
-    sample_player: str = "vlc"
+    #: Движок сэмплов: ``ffmpeg`` (``ffmpeg | pacat``, по умолчанию) либо
+    #: ``vlc`` (libvlc, реальный конец по событию).
+    sample_player: str = "ffmpeg"
     #: Явная тишина после сэмпла в VLC-пути, мс (пад в ffmpeg-пути — play_pad_ms).
     sample_tail_ms: int = 250
     #: Громкость сэмплов расписания (звуковые образцы), 0..100.
@@ -521,7 +521,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         volume_step=int(audio_data.get("volume_step", 5)),
         player=str(audio_data.get("player", "auto")),
         player_volume=_to_int_or_none(audio_data.get("player_volume")),
-        sample_player=str(audio_data.get("sample_player", "vlc")).strip().lower()
+        sample_player=str(audio_data.get("sample_player", "ffmpeg")).strip().lower()
         or "vlc",
         sample_tail_ms=max(0, int(audio_data.get("sample_tail_ms", 250))),
         sample_volume=max(0, min(100, int(audio_data.get("sample_volume", 40)))),

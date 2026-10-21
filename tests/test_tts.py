@@ -932,39 +932,7 @@ def test_speak_passes_volume_to_play_file(tmp_path, monkeypatch) -> None:
     assert seen == {"duck": True, "volume": 60}
 
 
-# --- бипы (тот же robust-плеер) ------------------------------------------
-
-def test_play_beep_routes_through_play_file(tmp_path, monkeypatch) -> None:
-    """play_beep идёт через play_file, т.е. через robust-плеер (mp3)."""
-    beep = tmp_path / "beep.mp3"
-    beep.write_bytes(b"x")
-    engine = TTS(AudioConfig(beep_file=beep), tmp_path)
-    seen = {}
-    monkeypatch.setattr(
-        engine, "play_file", lambda path, duck=False: seen.update(path=path, duck=duck)
-    )
-    engine.play_beep()
-    assert seen["path"] == beep
-    assert seen["duck"] is False
-
-
-def test_play_beep_noop_without_file(tmp_path) -> None:
-    """Нет файла бипа — тихо ничего не делаем."""
-    engine = TTS(AudioConfig(beep_file=tmp_path / "нет.mp3"), tmp_path)
-    engine.play_beep()
-
-
-def test_play_beep_duck_passed_through(tmp_path, monkeypatch) -> None:
-    """``play_beep(duck=True)`` прокидывает duck в play_file (для живого радио)."""
-    beep = tmp_path / "beep.mp3"
-    beep.write_bytes(b"x")
-    engine = TTS(AudioConfig(beep_file=beep), tmp_path)
-    seen = {}
-    monkeypatch.setattr(
-        engine, "play_file", lambda path, duck=False: seen.update(duck=duck)
-    )
-    engine.play_beep(duck=True)
-    assert seen["duck"] is True
+# --- бипы вынесены в audio.beep (BeepService) -----------------------------
 
 
 # --- ducking sink-input MPD ----------------------------------------------
@@ -1416,11 +1384,11 @@ def test_config_start_delay_yaml(tmp_path) -> None:
 
 
 def test_config_sample_player_defaults(tmp_path) -> None:
-    """Движок сэмплов по умолчанию vlc, хвост 250 мс, громкость 40."""
+    """Движок сэмплов по умолчанию ffmpeg, хвост 250 мс, громкость 40."""
     from radio.config import load_config
 
     cfg = load_config(tmp_path / "нет.yaml")
-    assert cfg.audio.sample_player == "vlc"
+    assert cfg.audio.sample_player == "ffmpeg"
     assert cfg.audio.sample_tail_ms == 250
     assert cfg.audio.sample_volume == 40
 

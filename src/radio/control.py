@@ -8,16 +8,17 @@ GPIO-контроллер кнопки (см. :mod:`radio.gpio_io`), поэто�
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import subprocess
-import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Dict, List, Optional
 
 from . import library
 from . import stations as station_catalog
+from .audio.beep import BeepService
+from .audio.ducking import AnnouncingFlag, MusicPauser
+from .audio.session import AudioSession
 from .autoplay import set_user_paused
 from .config import Config
 from .mpdctl import MPDController
@@ -92,9 +93,22 @@ class RadioController(Controller):
         self._last_played: List[str] = []
         #: Файлы, покинувшие очередь, но пока не удалённые (нет замены — держим буфер).
         self._pending_delete: List[str] = []
-        #: Счётчик активных объявлений: ``radio-gpio`` по нему зажигает «яркий» LED.
-        self._announce_depth = 0
-        self._announce_lock = threading.Lock()
+        #: Флаг «идёт объявление» (счётчик, общий для speak/play_sample).
+        self._announcer = AnnouncingFlag()
+        #: Пауза MPD только для локального плейлиста (семантика прежнего _with_pause).
+        self._pauser = MusicPauser(self.mpd, lambda: self.source)
+        #: Единый порядок «объявление → пауза/duck → игра».
+        self._session = AudioSession(self.tts, self._pauser, self._announcer)
+        #: Единый писк нажатия (WAV через ffmpeg|pacat, без TTS/ducking).
+        self._beep = BeepService(
+            latency_ms=getattr(config.audio, "sample_latency_ms", None)
+        )
+        legacy_beep = getattr(config.audio, "beep_file", None)
+        if legacy_beep:
+            log.warning(
+                "audio.beep_file устарел, используется единый писк (%s)",
+                legacy_beep,
+            )
 
     # --- источники -------------------------------------------------------
 
@@ -637,18 +651,22 @@ class RadioController(Controller):
             self.speak("Плейлист")
 
     def beep(self) -> None:
-        """Звуковой сигнал нажатия (без паузы MPD; ошибки не критичны).
+        """Звуковой сигнал нажатия: единый WAV поверх эфира.
 
-        Живой поток на паузу НЕ ставим (ICY-сервер рвёт соединение), поэтому
-        бип приглушает звук штатным PulseAudio-ducking'ом и играет поверх эфира.
+        Без паузы MPD и без TTS/ducking: писк идёт параллельно музыке.
         """
-        beep = self.tts.audio.beep_file
-        if not beep or not Path(beep).is_file():
-            return
+        self._beep.play(self._beep_volume())
+
+    def _beep_volume(self) -> int:
+        """Громкость писка: текущая громкость MPD (0..100)."""
         try:
-            self.tts.play_beep(duck=True)
-        except TTSError as exc:
-            log.debug("Бип не сыграл: %s", exc)
+            base = int(self.mpd.volume())
+        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
+            log.debug("Не удалось узнать громкость MPD для писка: %s", exc)
+            return 50
+        if base < 0:  # MPD отдаёт -1, когда микшер недоступен
+            return 50
+        return max(0, min(100, base))
 
     def poweroff(self) -> None:
         """Озвучивает прощание и выключает питание."""
@@ -668,21 +686,9 @@ class RadioController(Controller):
 
         Используется сервисом ``radio-gpio``: пока играет объявление, LED светит
         ровным ярким светом (:data:`radio.led.STATE_ANNOUNCEMENT`), а не мигает
-        состоянием плеера. Счётчик защищён от вложенных вызовов и потоков.
+        состоянием плеера. Флаг — общий рефкаунт :class:`AnnouncingFlag`.
         """
-        return self._announce_depth > 0
-
-    @contextlib.contextmanager
-    def _announcing(self) -> Iterator[None]:
-        """Помечает участок как «идёт объявление» (для LED ``radio-gpio``)."""
-        with self._announce_lock:
-            self._announce_depth += 1
-        try:
-            yield
-        finally:
-            with self._announce_lock:
-                if self._announce_depth > 0:
-                    self._announce_depth -= 1
+        return self._session.is_announcing
 
     def speak(self, text: str) -> None:
         """Озвучивает текст поверх радио.
@@ -700,7 +706,7 @@ class RadioController(Controller):
         На всё время синтеза и проигрывания :meth:`is_announcing` возвращает
         ``True`` (для LED ``radio-gpio``).
         """
-        with self._announcing():
+        with self._announcer:
             volume = self._announce_volume()
 
             try:
@@ -709,13 +715,10 @@ class RadioController(Controller):
                 log.warning("Озвучка не удалась: %s", exc)
                 return  # синтез не удался — музыку не глушим и не паузим
 
-            def play() -> None:
-                try:
-                    self.tts.play_file(path, duck=True, volume=volume)
-                except TTSError as exc:
-                    log.warning("Озвучка не удалась: %s", exc)
-
-            self._with_pause(play)
+            try:
+                self._session.speak(path, volume)
+            except TTSError as exc:
+                log.warning("Озвучка не удалась: %s", exc)
 
     def play_sample(self, path: Path) -> None:
         """Проигрывает звуковой образец как объявление (для расписания).
@@ -724,34 +727,24 @@ class RadioController(Controller):
         объявления: образцы (джинглы/звуки) не должны бить по ушам. Голосовые
         объявления по-прежнему идут через :meth:`_announce_volume`
         (MPD + ``announce_headroom``, потолок ``announce_max``). Ducking/пауза —
-        :meth:`_with_pause`. Никогда не поднимает исключений — сбой только
-        логируется, чтобы фоновая нить не падала.
+        общая :class:`AudioSession`. Никогда не поднимает исключений — сбой
+        только логируется, чтобы фоновая нить не падала.
         """
         target = Path(path)
         if not target.is_file():
             log.debug("Образец объявления не найден: %s", target)
             return
-        with self._announcing():
-            volume = max(
-                0,
-                min(
-                    100,
-                    int(getattr(self.config.audio, "sample_volume", 40) or 0),
-                ),
-            )
-
-            def play() -> None:
-                try:
-                    self.tts.play_file(target, duck=True, volume=volume)
-                except TTSError as exc:
-                    log.warning("Образец объявления не сыграл: %s", exc)
-                except Exception as exc:  # noqa: BLE001 - плеер может упасть как угодно
-                    log.warning("Образец объявления не сыграл: %s", exc)
-
-            try:
-                self._with_pause(play)
-            except Exception as exc:  # noqa: BLE001 - объявление не критично
-                log.warning("Образец объявления не сыграл: %s", exc)
+        volume = max(
+            0,
+            min(
+                100,
+                int(getattr(self.config.audio, "sample_volume", 40) or 0),
+            ),
+        )
+        try:
+            self._session.play_sample(target, volume)
+        except Exception as exc:  # noqa: BLE001 - объявление не критично
+            log.warning("Образец объявления не сыграл: %s", exc)
 
     def _announce_volume(self) -> Optional[int]:
         """Громкость объявления: текущая громкость MPD + headroom (0..100).
@@ -775,36 +768,6 @@ class RadioController(Controller):
         """Громкость объявления, когда громкость MPD прочитать нельзя."""
         limit = int(getattr(self.config.audio, "announce_max", 60) or 60)
         return max(0, min(100, min(limit, 40)))
-
-    def _with_pause(self, fn: Callable[[], Any]) -> Any:
-        """Ставит MPD на паузу на время ``fn`` ТОЛЬКО для локального плейлиста.
-
-        Живой поток (радио) на паузу не ставим: ICY-сервер рвёт соединение при
-        паузе (MPD issue #322), и станция замолкает. Для радио объявление/бип
-        приглушаются штатным PulseAudio-ducking'ом (``TTS.speak(duck=True)`` /
-        ``play_beep(duck=True)``). Если MPD был на паузе или недоступен — не
-        возобновляем. Ошибки MPD не критичны.
-        """
-        pause_mpd = self.source != SOURCE_RADIO
-        was_playing = False
-        if pause_mpd:
-            try:
-                was_playing = self.mpd.status().get("state") == "play"
-            except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-                log.debug("Не удалось узнать состояние MPD: %s", exc)
-            if was_playing:
-                try:
-                    self.mpd.pause()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("Не удалось поставить MPD на паузу: %s", exc)
-        try:
-            return fn()
-        finally:
-            if pause_mpd and was_playing:
-                try:
-                    self.mpd.play()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("Не удалось возобновить MPD: %s", exc)
 
     def dedupe_played(self, played: List[str]) -> List[str]:
         """Запоминает сыгранные локальные файлы (для отложенного удаления)."""
