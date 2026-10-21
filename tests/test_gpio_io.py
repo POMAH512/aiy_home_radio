@@ -404,19 +404,20 @@ def test_two_clicks_apart_form_separate_series(monkeypatch) -> None:
         gesture.close()
 
 
-# --- писк короткого нажатия ----------------------------------------------
+# --- писк нажатия ---------------------------------------------------------
 
 @pytest.mark.parametrize("volume, expected", [(40, 80), (90, 100)])
-def test_short_release_plays_beep_once_with_boost(volume, expected) -> None:
-    """Отпускание короткого нажатия: один писк, громкость +40 с клампом."""
+def test_press_plays_beep_once_with_boost(volume, expected) -> None:
+    """Нажатие: один писк сразу, громкость +40 с клампом."""
     controller = FakeController()
     controller.volume = volume
     fake_beep = FakeTone()
     gesture = _gesture(controller, beep_factory=lambda: fake_beep)
     try:
         gesture._on_press()
-        gesture._on_release()
         assert _wait_until(lambda: fake_beep.started == [expected])
+        # Отпускание второго писка не добавляет.
+        gesture._on_release()
         assert fake_beep.started == [expected]
     finally:
         gesture.close()
@@ -450,8 +451,8 @@ def _join_hold(gesture) -> None:
         thread.join(timeout=2.0)
 
 
-def test_hold_release_does_not_beep() -> None:
-    """Удержание писка не даёт."""
+def test_hold_beeps_once_on_press() -> None:
+    """Удержание: писк на нажатии («кнопка услышана»), вехи и отпускание молчат."""
     controller = FakeController()
     controller.volume = 40
     clock = _Clock(0.0)
@@ -464,13 +465,14 @@ def test_hold_release_does_not_beep() -> None:
     )
     try:
         gesture._on_press()
+        assert _wait_until(lambda: fake_beep.started == [80])
         clock.t += 2.0
         gesture._on_held()
         gesture._on_release()
         _join_hold(gesture)
+        assert fake_beep.started == [80]
     finally:
         gesture.close()
-    assert fake_beep.started == []
     assert "beep" not in controller.calls
 
 
@@ -673,7 +675,7 @@ def _hold_gesture(controller, clock, cap):
 
 
 def test_hold_before_three_seconds_does_nothing() -> None:
-    """Отпускание раньше 3 с: ни громкости, ни озвучки, ни писка."""
+    """Отпускание раньше 3 с: ни громкости, ни озвучки; писк только с нажатия."""
     controller = FakeController()
     clock = _Clock(0.0)
     fake_beep = FakeTone()
@@ -692,7 +694,7 @@ def test_hold_before_three_seconds_does_nothing() -> None:
     finally:
         gesture.close()
     assert controller.calls == []
-    assert fake_beep.started == []
+    assert len(fake_beep.started) == 1  # ровно один — с нажатия
 
 
 def test_hold_three_seconds_speaks_then_switches_source() -> None:

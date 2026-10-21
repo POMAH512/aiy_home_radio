@@ -220,6 +220,10 @@ class GestureController:
             self._pressed_at = self._clock()
             self._held = False
         self._submit_feedback(self._press_feedback)
+        # Писк — здесь, а не на отпускании: подтверждение должно совпасть со
+        # вспышкой LED. Удержание тоже начинается с писка (это «кнопка
+        # услышана»), дальше по вехам идут фразы.
+        self._submit_feedback(self._play_beep)
 
     def _press_feedback(self) -> None:
         """Короткая вспышка на нажатие (выполняется в фоне)."""
@@ -437,8 +441,6 @@ class GestureController:
             self._click_timer = threading.Timer(self.config.click_window, self._resolve_clicks)
             self._click_timer.daemon = True
             self._click_timer.start()
-        # Писк — только на отпускании короткого нажатия (удержание молчит).
-        self._submit_feedback(self._play_beep)
 
     def _resolve_clicks(self) -> None:
         """Разбирает накопленные короткие нажатия в жест."""
