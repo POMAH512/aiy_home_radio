@@ -53,6 +53,8 @@ log = logging.getLogger(__name__)
 _NET_PROBE_ADDR = ("8.8.8.8", 53)
 #: Как часто перепроверять сеть в провайдере состояния LED (сек).
 _NET_POLL_SECONDS = 5.0
+#: Как часто реально спрашивать плеер для LED (сек); тик индикатора — 50 мс.
+_STATUS_POLL_SECONDS = 0.5
 #: Шаг опроса времени в мониторе удержания (сек).
 _HOLD_POLL_SECONDS = 0.1
 #: Пауза после фразы «Выключение», чтобы она успела прозвучать (сек).
@@ -573,6 +575,7 @@ def make_state_provider(
     announcing: Optional[Callable[[], bool]] = None,
     clock: Callable[[], float] = time.monotonic,
     net_poll: float = _NET_POLL_SECONDS,
+    status_poll: float = _STATUS_POLL_SECONDS,
 ) -> Callable[[], str]:
     """Возвращает чистое НЕпадающее отображение «состояние → имя для LED».
 
@@ -581,9 +584,27 @@ def make_state_provider(
     (``status()``, ``source``, ``is_announcing()``) — без прямого доступа к MPD;
     при отсутствии сигнала и при любом исключении возвращается ``paused`` —
     поток LED не должен падать.
+
+    ``status_poll`` — как часто реально спрашивать плеер (сек). Индикатор тикает
+    каждые 50 мс, но состояние меняется редко: без кэша это 20 запросов в
+    секунду к MPD. ``0`` (или меньше) выключает кэш — удобно в тестах.
+
+    Шаблоны ``buffering``/``error`` этот провайдер не выставляет: их источников
+    в приложении пока нет (см. :mod:`radio.led`).
     """
     check_net = net_check or default_has_network
     net_cache: dict = {"at": None, "ok": True}
+    status_cache: dict = {"at": None, "value": {}}
+
+    def _player_status() -> dict:
+        now = clock()
+        last = status_cache["at"]
+        if status_poll <= 0:
+            return controller.player_status() or {}
+        if last is None or (now - last) >= status_poll:
+            status_cache["value"] = controller.player_status() or {}
+            status_cache["at"] = now
+        return status_cache["value"]
 
     def _net_ok() -> bool:
         now = clock()
@@ -611,7 +632,7 @@ def make_state_provider(
                 return led.STATE_ANNOUNCEMENT
             if not _net_ok():
                 return led.STATE_NO_NET
-            state = controller.player_status() or {}
+            state = _player_status()
             source = getattr(controller, "source", led.STATE_RADIO)
             return led.state_from_status(
                 state, source=source, has_network=True, announcing=False

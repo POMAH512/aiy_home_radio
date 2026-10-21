@@ -825,7 +825,7 @@ def test_resolve_clicks_flashes_count_times(clicks: int) -> None:
 def test_state_provider_mapping() -> None:
     controller = FakeController()
     provider = gpio_io.make_state_provider(
-        controller, GPIOConfig(), net_check=lambda: True
+        controller, GPIOConfig(), net_check=lambda: True, status_poll=0
     )
 
     controller.mpd = FakeMPD("play")
@@ -850,7 +850,7 @@ def test_state_provider_no_net() -> None:
     controller = FakeController()
     controller.mpd = FakeMPD("play")
     provider = gpio_io.make_state_provider(
-        controller, GPIOConfig(), net_check=lambda: False
+        controller, GPIOConfig(), net_check=lambda: False, status_poll=0
     )
     assert provider() == led_mod.STATE_NO_NET
 
@@ -859,7 +859,7 @@ def test_state_provider_announcing_overrides_no_net() -> None:
     controller = FakeController()
     controller._announcing = True
     provider = gpio_io.make_state_provider(
-        controller, GPIOConfig(), net_check=lambda: False
+        controller, GPIOConfig(), net_check=lambda: False, status_poll=0
     )
     assert provider() == led_mod.STATE_ANNOUNCEMENT
 
@@ -868,7 +868,7 @@ def test_state_provider_exception_is_paused() -> None:
     controller = FakeController()
     controller.mpd = RaisingMPD()  # type: ignore[assignment]
     provider = gpio_io.make_state_provider(
-        controller, GPIOConfig(), net_check=lambda: True
+        controller, GPIOConfig(), net_check=lambda: True, status_poll=0
     )
     assert provider() == led_mod.STATE_PAUSED
 
@@ -877,7 +877,7 @@ def test_state_provider_explicit_announcing_callable() -> None:
     controller = FakeController()
     controller.mpd = FakeMPD("play")
     provider = gpio_io.make_state_provider(
-        controller, GPIOConfig(), net_check=lambda: True, announcing=lambda: True
+        controller, GPIOConfig(), net_check=lambda: True, announcing=lambda: True, status_poll=0
     )
     assert provider() == led_mod.STATE_ANNOUNCEMENT
 
@@ -892,12 +892,72 @@ def test_state_provider_without_announcing_signal() -> None:
         def player_status(self):
             return self.mpd.status()
 
-    provider = gpio_io.make_state_provider(Bare(), GPIOConfig(), net_check=lambda: True)
+    provider = gpio_io.make_state_provider(Bare(), GPIOConfig(), net_check=lambda: True, status_poll=0)
     assert provider() == led_mod.STATE_RADIO
 
 
 def test_default_has_network_returns_bool() -> None:
     assert isinstance(gpio_io.default_has_network(timeout=0.1), bool)
+
+
+# --- кэш статуса плеера в провайдере LED ---------------------------------
+
+class _CountingStatus:
+    """Порт состояния, считающий обращения к плееру."""
+
+    def __init__(self, state: str = "play") -> None:
+        self.state = state
+        self.calls = 0
+        self.source = "radio"
+
+    def player_status(self):
+        self.calls += 1
+        return {"state": self.state}
+
+    def is_announcing(self) -> bool:
+        return False
+
+
+def test_state_provider_caches_player_status() -> None:
+    """Тик LED 50 мс, но плеер спрашиваем раз в ``status_poll`` (0.5 с)."""
+    now = {"t": 0.0}
+    controller = _CountingStatus()
+    provider = gpio_io.make_state_provider(
+        controller,
+        GPIOConfig(),
+        net_check=lambda: True,
+        clock=lambda: now["t"],
+        status_poll=0.5,
+    )
+
+    for _ in range(10):  # 10 тиков по 50 мс = 0.5 с
+        provider()
+        now["t"] += 0.05
+    assert controller.calls == 1
+
+    now["t"] += 0.6
+    provider()
+    assert controller.calls == 2
+
+    # Внутри окна состояние обновляется из кэша — без запроса.
+    controller.state = "pause"
+    assert provider() == led_mod.STATE_RADIO
+    assert controller.calls == 2
+
+    now["t"] += 0.6
+    assert provider() == led_mod.STATE_PAUSED
+    assert controller.calls == 3
+
+
+def test_state_provider_status_poll_zero_disables_cache() -> None:
+    """``status_poll=0`` — каждый вызов идёт в плеер (режим тестов)."""
+    controller = _CountingStatus()
+    provider = gpio_io.make_state_provider(
+        controller, GPIOConfig(), net_check=lambda: True, status_poll=0
+    )
+    provider()
+    provider()
+    assert controller.calls == 2
 
 
 # --- run(): уважение gpio.enabled и сборка сервиса -----------------------
