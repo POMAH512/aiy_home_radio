@@ -66,8 +66,12 @@ class FakeTTS:
     def play_file(self, path, duck=False, volume=None, wait_pad=True, pad_ms=None):
         self.calls.append(("play", str(path), volume, wait_pad, pad_ms))
 
-    def speak(self, text, duck=True, volume=None, wait_pad=True):
-        self.calls.append(("speak", text, volume, wait_pad))
+    def synthesize(self, text):
+        self.calls.append(("synthesize", text))
+        return Path("/tmp/speech.mp3")
+
+    def speak(self, *args, **kwargs):
+        raise AssertionError("TTS.speak удалён: речь идёт через AudioSession.speak_text")
 
 
 # Реальные образцы вывода (PA 12.2 / Debian Buster).
@@ -505,8 +509,11 @@ def test_greeting_is_idempotent_within_boot(tmp_path) -> None:
     )
     runner1.p7_greeting()
     runner1._write_report()
-    assert [c[0] for c in tts1.calls].count("speak") == 1
-    assert [c[0] for c in tts1.calls].count("play") == 2  # два джингла
+    synth_calls = [c for c in tts1.calls if c[0] == "synthesize"]
+    play_calls = [c for c in tts1.calls if c[0] == "play"]
+    assert synth_calls  # приветствие синтезировано через AudioSession.speak_text
+    assert len(play_calls) == len(synth_calls) + 2  # речь + два джингла
+    assert all(c[0] != "speak" for c in tts1.calls)
 
     tts2 = FakeTTS()
     runner2 = init.InitRunner(
@@ -535,7 +542,7 @@ def test_greeting_is_idempotent_within_boot(tmp_path) -> None:
         ip_resolver=lambda: "1.2.3.4",
     )
     runner3.p7_greeting()
-    assert [c[0] for c in tts3.calls].count("speak") == 1
+    assert [c[0] for c in tts3.calls].count("synthesize") == len(synth_calls)
 
 
 def test_greeting_wait_pad_only_on_final_jingle(tmp_path) -> None:
@@ -555,10 +562,48 @@ def test_greeting_wait_pad_only_on_final_jingle(tmp_path) -> None:
         ip_resolver=lambda: "1.2.3.4",
     )
     runner.p7_greeting()
-    assert [c[0] for c in tts.calls] == ["play", "speak", "play"]
+    assert tts.calls[0][0] == "play"
+    assert tts.calls[-1][0] == "play"
     assert tts.calls[0][3] is False  # jingle1: wait_pad=False
-    assert tts.calls[1][3] is False  # речь: wait_pad=False
-    assert tts.calls[2][3] is True   # jingle2: полный пад (хвост защищён)
+    assert tts.calls[-1][3] is True  # jingle2: полный пад (хвост защищён)
+    speech_plays = [c for c in tts.calls if c[0] == "play" and c[1] == str(Path("/tmp/speech.mp3"))]
+    assert speech_plays  # речь сыграна
+    assert all(c[3] is False and c[4] == 0 for c in speech_plays)  # pad_ms=0, без пада
+
+
+def test_greeting_goes_through_audio_session_speak_text(tmp_path, monkeypatch) -> None:
+    """Приветствие init идёт единым путём AudioSession.speak_text (не TTS.speak)."""
+    cfg = Config()
+    cfg.paths.sounds_dir = tmp_path
+    tts = FakeTTS()
+    seen = []
+
+    class SpySession(init.AudioSession):
+        def speak_text(self, synthesize, text, volume=None, **kwargs):
+            seen.append((synthesize, text, volume, kwargs))
+            return super().speak_text(synthesize, text, volume=volume, **kwargs)
+
+    monkeypatch.setattr(init, "AudioSession", SpySession)
+    runner = init.InitRunner(
+        cfg,
+        run=FakeRun(),
+        boot_id="b",
+        report_path=tmp_path / "r.json",
+        tts=tts,
+        mpd=FakeMPD(),
+        network_wait=lambda **k: True,
+        ip_resolver=lambda: "1.2.3.4",
+    )
+
+    runner.p7_greeting()
+
+    assert len(seen) == 1
+    synthesize, text, volume, kwargs = seen[0]
+    assert synthesize.__self__ is tts
+    assert "Я домашнее радио." in text and text.endswith("1 2 3 4")
+    assert volume == runner._greeting_volume()
+    assert kwargs["duck"] is False
+    assert [c[0] for c in tts.calls].count("synthesize") > 0
 
 
 def test_probe_is_silent_without_pad_wait() -> None:

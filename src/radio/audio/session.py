@@ -41,6 +41,23 @@ class _NoDuck:
         return False
 
 
+class NullPauser:
+    """Пустая «пауза»: MPD не играет (например, во время boot).
+
+    Нужна там, где :class:`AudioSession` используется без музыкального
+    транспорта: во время загрузки озвучка идёт поверх тишины, паузить нечего.
+    """
+
+    def __init__(self) -> None:
+        self.paused = False
+
+    def __enter__(self) -> "NullPauser":
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+
 class AudioSession:
     """Обёртка объявления: announcer → pauser → проигрывание с ducking'ом.
 

@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from radio import control as control_module
 from radio import stations as station_catalog
 from radio import tracklog as tracklog_mod
 from radio.announcer import Announcer
@@ -566,6 +568,31 @@ def test_source_target_label_syncs_before_choice(monkeypatch) -> None:
         "Радио %s" % station_catalog.STATIONS[1].name
     )
     assert ctrl.source == SOURCE_PLAYLIST
+
+
+def test_poweroff_announces_via_announcer_then_calls_systemctl(monkeypatch) -> None:
+    """Прощание — через Announcer (он берёт межпроцессный замок), затем systemctl."""
+    ctrl = _controller()
+    events = []
+
+    monkeypatch.setattr(
+        ctrl.announcer,
+        "speak",
+        lambda text: events.append(("speak", text)),
+    )
+
+    def fake_run(args, check=False, timeout=None):
+        events.append(("run", list(args)))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(control_module.subprocess, "run", fake_run)
+
+    ctrl.poweroff()
+
+    assert events == [
+        ("speak", "Выключаюсь"),
+        ("run", ["sudo", "systemctl", "poweroff"]),
+    ]
 
 
 def test_speak_current_syncs_before_speaking(monkeypatch) -> None:

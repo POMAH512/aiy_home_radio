@@ -115,15 +115,9 @@ class MusicPauser:
 class SharedDuck:
     """Счётчик вложенных приглушений с одним владельцем исходной громкости."""
 
-    def __init__(
-        self,
-        mixer: PulseMixer,
-        level: int,
-        restore: Optional[Callable[[int], None]] = None,
-    ) -> None:
+    def __init__(self, mixer: PulseMixer, level: int) -> None:
         self._mixer = mixer
         self._level = int(level)
-        self._restore = restore
         self._lock = threading.RLock()
         self._depth = 0
         self._sink: Optional[int] = None
@@ -199,13 +193,6 @@ class SharedDuck:
         self._sink = None
         self._original = None
         if sink is None or original is None:
-            return
-        if self._restore is not None:
-            try:
-                self._restore(original)
-            except Exception as exc:  # noqa: BLE001 - колбэк не должен ронять поток
-                log.warning("Ducking: не удалось восстановить громкость: %s", exc)
-            # Кастомный колбэк может писать в другой пульт — проверить нечем.
             return
         current = self._read_volume(sink)
         if current is None:

@@ -15,6 +15,7 @@ import pytest
 
 import radio.tts as tts_module
 from radio.audio import beep as beep_mod
+from radio.audio import session as session_module
 from radio.audio import stream as stream_module
 from radio.audio.beep import BeepService
 from radio.audio.ducking import AnnouncingFlag
@@ -338,18 +339,18 @@ def test_abort_does_not_wait_for_running_synthesis() -> None:
     assert player.duck.exits == 2
 
 
-def test_speak_handshake_first_phrase_is_explicit(tmp_path, monkeypatch) -> None:
+def test_speak_text_passes_explicit_first_path(tmp_path, monkeypatch) -> None:
     """Фраза 1, синтезированная первой, не получает путь фразы 0."""
-    engine = TTS(AudioConfig(), tmp_path)
     phrases = ["Первая фраза.", "Вторая фраза."]
     monkeypatch.setattr(
-        tts_module, "split_sentences", lambda text, limit=200: list(phrases)
+        session_module,
+        "split_sentences",
+        lambda text, limit=200: list(phrases),
     )
 
     def synth(text: str) -> Path:
         return tmp_path / f"{text}.mp3"
 
-    monkeypatch.setattr(engine, "synthesize", synth)
     captured = {}
 
     def fake_run(sequence, synthesize, play, **kwargs):
@@ -358,9 +359,21 @@ def test_speak_handshake_first_phrase_is_explicit(tmp_path, monkeypatch) -> None
         captured["second"] = synthesize(sequence[1])
         captured["first"] = synthesize(sequence[0])
 
-    monkeypatch.setattr(tts_module, "run_sequence", fake_run)
+    monkeypatch.setattr(session_module, "run_sequence", fake_run)
 
-    engine.speak("Длинный текст.", duck=False)
+    class _PhrasePlayer:
+        def __init__(self) -> None:
+            self.duck = _Counter()
+
+        def ducked(self):
+            return self.duck
+
+        def play_file(self, path, duck=False, volume=None, **kwargs) -> None:
+            pass
+
+    session = AudioSession(_PhrasePlayer(), _Counter(), AnnouncingFlag())
+
+    session.speak_text(synth, "Длинный текст.", duck=False)
 
     assert captured["second"] == tmp_path / f"{phrases[1]}.mp3"
     assert captured["first"] == tmp_path / f"{phrases[0]}.mp3"
@@ -444,7 +457,9 @@ def test_abort_discards_prefetched_transient_files(tmp_path, monkeypatch) -> Non
     engine._transient.update(paths.values())
 
     monkeypatch.setattr(
-        tts_module, "split_sentences", lambda text, limit=200: ["one", "two", "three"]
+        session_module,
+        "split_sentences",
+        lambda text, limit=200: ["one", "two", "three"],
     )
 
     def synth(text: str) -> Path:
@@ -453,12 +468,26 @@ def test_abort_discards_prefetched_transient_files(tmp_path, monkeypatch) -> Non
         return paths[text]
 
     monkeypatch.setattr(engine, "synthesize", synth)
-    monkeypatch.setattr(
-        engine, "play_file", lambda *args, **kwargs: None
-    )
+
+    class _PhrasePlayer:
+        def __init__(self) -> None:
+            self.duck = _Counter()
+
+        def ducked(self):
+            return self.duck
+
+        def play_file(self, path, duck=False, volume=None, **kwargs) -> None:
+            pass
+
+    session = AudioSession(_PhrasePlayer(), _Counter(), AnnouncingFlag())
 
     with pytest.raises(RuntimeError, match="429"):
-        engine.speak("Длинный текст.", duck=False)
+        session.speak_text(
+            engine.synthesize,
+            "Длинный текст.",
+            duck=False,
+            discard=engine.discard_transient,
+        )
 
     deadline = time.monotonic() + 1.0
     while paths["three"].exists() and time.monotonic() < deadline:

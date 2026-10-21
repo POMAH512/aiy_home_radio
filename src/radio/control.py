@@ -38,7 +38,7 @@ from .config import Config
 from .mpdctl import MPDController
 from .playlist import PlaylistError, PlaylistManager
 from .tracklog import TrackLog
-from .tts import TTS, TTSError
+from .tts import TTS
 
 log = logging.getLogger(__name__)
 
@@ -726,16 +726,9 @@ class RadioController(Controller):
 
     def poweroff(self) -> None:
         """Озвучивает прощание и выключает питание."""
-        lock = self._new_audio_lock(2.0)
-        if lock.acquire():
-            try:
-                self.tts.speak("Выключаюсь")
-            except TTSError as exc:
-                log.warning("Не удалось озвучить выключение: %s", exc)
-            finally:
-                lock.release()
-        else:
-            log.info("Прощание пропущено: идёт объявление в другом процессе")
+        # Announcer сам берёт межпроцессный замок; при занятом замке фраза
+        # пропускается (INFO), но выключение всё равно выполняется.
+        self.announcer.speak("Выключаюсь")
         try:
             result = subprocess.run(
                 ["sudo", "systemctl", "poweroff"], check=False, timeout=15

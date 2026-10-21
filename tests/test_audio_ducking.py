@@ -146,21 +146,6 @@ def test_sequential_pairs_read_and_restore_each_time() -> None:
     assert mixer.set_calls == [(7, 25), (7, 100), (7, 25), (7, 100)]
 
 
-def test_custom_restore_called_once_on_last_exit() -> None:
-    """Колбэк restore заменяет set_volume и вызывается только на последнем выходе."""
-    mixer = _FakeMixer(volume=70)
-    restored: list[int] = []
-    duck = SharedDuck(mixer, 15, restore=restored.append)
-
-    with duck:
-        with duck:
-            pass
-        assert restored == []
-
-    assert restored == [70]
-    assert mixer.set_calls == [(7, 15)]
-
-
 class _Proc:
     def __init__(
         self, stdout: str = "", returncode: int = 0, stderr: str = ""

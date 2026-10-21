@@ -358,7 +358,8 @@ class Announcer:
         def worker() -> None:
             try:
                 # Громкость объявления = текущая громкость плеера (как слышим музыку).
-                tts.speak(str(text), volume=read_volume())
+                sample = tts.synthesize(str(text))
+                tts.play_file(sample, duck=True, volume=read_volume())
             except Exception as exc:  # noqa: BLE001
                 print("   (озвучка не удалась: %s)" % str(exc)[:100], flush=True)
 

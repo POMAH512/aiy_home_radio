@@ -45,10 +45,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import amp
+from .audio.ducking import AnnouncingFlag
+from .audio.pacat import resolve_player
+from .audio.session import AudioSession, NullPauser
 from .autoplay import set_user_paused
 from .config import Config, load_config
 from .logsetup import setup_logging
-from .tts import TTS, TTSError, resolve_player
+from .tts import TTS, TTSError
 
 log = logging.getLogger(__name__)
 
@@ -998,11 +1001,14 @@ class InitRunner:
                 log.debug("init: сеть не дождались: %s", exc)
             address = self._ip_resolver()
             try:
-                tts.speak(
+                # Во время boot MPD не играет — пауза не нужна. Речь идёт без
+                # ducking'а и с pad_ms=0 на фразу: начинается, пока хвостовой
+                # пад джингла ещё доигрывается.
+                AudioSession(tts, NullPauser(), AnnouncingFlag()).speak_text(
+                    tts.synthesize,
                     greeting_text(address),
-                    duck=False,
                     volume=volume,
-                    wait_pad=False,
+                    duck=False,
                 )
             except TTSError as exc:
                 log.warning("init: не удалось озвучить приветствие: %s", exc)

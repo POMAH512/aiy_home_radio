@@ -8,7 +8,8 @@
 отдаёт сырой PCM в ``pacat`` (нативный клиент libpulse дренит буфер при EOF —
 хвост не обрезается и нет провалов на voiceHAT). Каждый запуск ограничен
 таймаутом, поэтому проигрывание не может «зависнуть». Целое
-объявление (:meth:`TTS.speak`) при наличии ``ffmpeg`` идёт ОДНИМ потоком
+объявление (:meth:`radio.audio.session.AudioSession.speak_text`) при наличии
+``ffmpeg`` идёт ОДНИМ потоком
 ``pacat`` (:meth:`TTS.stream_file`): отдельный процесс на фразу добавлял к её
 стыку латентность вывода ~200 мс. На время
 объявления приглушается sink-ВХОД MPD (его ``application.name``) через
@@ -30,7 +31,7 @@ import threading
 import time
 import weakref
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set
 
 from . import netutil
 from .audio.ducking import SharedDuck
@@ -43,7 +44,6 @@ from .audio.pacat import (
     build_play_command,
     build_sample_pipeline,
     process_stderr,
-    resolve_player,  # noqa: F401 - реэкспорт для radio.init/тестов
     run_pipeline,
 )
 from .audio.pulse import (
@@ -51,10 +51,8 @@ from .audio.pulse import (
     parse_sink_input_index,  # noqa: F401 - реэкспорт для radio.init/тестов
     parse_sink_input_volume,  # noqa: F401 - реэкспорт для тестов
 )
-from .audio.sequence import DEFAULT_GAP_MS, run_sequence
 from .audio.stream import PcmWriter
 from .config import AudioConfig, NetConfig
-from .text_split import split_sentences
 
 log = logging.getLogger(__name__)
 
@@ -500,50 +498,6 @@ class TTS:
 
     # --- воспроизведение -------------------------------------------------
 
-    def speak(
-        self,
-        text: str,
-        duck: bool = True,
-        volume: Optional[int] = None,
-        wait_pad: bool = True,
-        gap_ms: float = DEFAULT_GAP_MS,
-    ) -> None:
-        """Озвучивает текст пофразово: синтез N+1 идёт во время речи N.
-
-        ``volume`` — громкость объявления (0..100); ``None`` — использовать
-        ``audio.player_volume``. ``wait_pad=False`` — не ждать хвостовой пад
-        после конца фразы (нужно, когда следующая часть приветствия идёт следом).
-        ``gap_ms`` — пауза между фразами.
-
-        Порядок важен: пока gTTS синтезирует ПЕРВУЮ фразу (это долго), музыка
-        играет как обычно — пауза/дукинг наступают уже после её готовности и
-        держатся до конца последней фразы. Следующие фразы синтезируются
-        параллельно с проигрыванием предыдущей.
-        """
-        phrases = split_sentences(text)
-        if not phrases:
-            raise TTSError("Пустой текст для озвучки")
-
-        # Первая фраза — до ducking'а: музыка не должна замолкать на синтез.
-        first_path = self.synthesize(phrases[0])
-
-        def play(path: Path) -> None:
-            """Играет фразу без собственного ducking'а (он открыт снаружи)."""
-            self.play_file(path, duck=False, volume=volume, wait_pad=wait_pad)
-
-        # Первая фраза передаётся явным аргументом: замыкание synth не должно
-        # решать «кто первый вызвал» — при prefetch'е это могла быть фраза 1.
-        kwargs = {
-            "gap_ms": gap_ms,
-            "first_path": first_path,
-            "discard": self._discard_transient,
-        }
-        if duck:
-            with self._ducked():
-                run_sequence(phrases, self.synthesize, play, **kwargs)
-        else:
-            run_sequence(phrases, self.synthesize, play, **kwargs)
-
     def prepare(self, text: str) -> Optional[Path]:
         """Готовит фразу в кеше БЕЗ проигрывания (``None`` при сбое синтеза).
 
@@ -786,7 +740,7 @@ class TTS:
         Ducking/пауза MPD остаются обёрткой СНАРУЖИ воспроизведения: музыка
         приглушается/паузится до запуска пайплайна и восстанавливается ТОЛЬКО
         после завершения обоих процессов и хвостовой тишины. Иначе
-        ``MusicPauser`` снимает паузу MPD, а ``_DuckContext`` возвращает
+        ``MusicPauser`` снимает паузу MPD, а ducking возвращает
         громкость музыки раньше времени — последние слова затираются.
         Временный файл некешируемой (длинной) фразы удаляется после проигрывания.
         """
@@ -940,49 +894,10 @@ class TTS:
         """Публичный контекст общего приглушения (писк поверх эфира)."""
         return self._ducked()
 
-    def _ducked(self, restore: Optional[Callable[[int], None]] = None):
+    def _ducked(self):
         """Контекстный менеджер: приглушает sink-input MPD и восстанавливает его.
 
-        Обычный путь (``restore is None``) идёт через общий :attr:`_duck`:
-        вложенные входы не читают громкость повторно и не снимают приглушение
-        раньше последнего выхода.
+        Идёт через общий :attr:`_duck`: вложенные входы не читают громкость
+        повторно и не снимают приглушение раньше последнего выхода.
         """
-        return _DuckContext(self, restore)
-
-
-class _DuckContext:
-    """Фасад совместимости над общим рефкаунтом :class:`SharedDuck`.
-
-    ``restore is None`` — обычный путь через ``TTS._duck`` (общий счётчик).
-    Явный ``restore`` сохраняет прежнее поведение: независимый контекст,
-    который на СВОЁМ выходе вызывает колбэк вместо ``set_sink_input_volume``.
-    """
-
-    def __init__(self, tts: TTS, restore: Optional[Callable[[int], None]] = None) -> None:
-        self._tts = tts
-        self._restore = restore
-        self._index: Optional[int] = None
-        self._original: Optional[int] = None
-
-    def __enter__(self) -> "_DuckContext":
-        if self._restore is None:
-            self._tts._duck.__enter__()
-            return self
-        try:
-            self._index = self._tts.find_sink_input()
-        except Exception:  # noqa: BLE001 - доступ к PulseAudio не критичен
-            self._index = None
-        if self._index is None:
-            return self
-        self._original = self._tts.get_sink_input_volume(self._index)
-        if self._original is not None:
-            self._tts.set_sink_input_volume(self._index, self._tts.audio.duck_level)
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if self._restore is None:
-            self._tts._duck.__exit__(exc_type, exc, tb)
-            return
-        if self._index is None or self._original is None:
-            return
-        self._restore(self._original)
+        return self._duck

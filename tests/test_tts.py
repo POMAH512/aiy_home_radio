@@ -9,13 +9,14 @@ from pathlib import Path
 import pytest
 
 from radio import tts as tts_module
+from radio.audio import pacat as pacat_module
+from radio.audio.pacat import resolve_player
 from radio.config import AudioConfig, NetConfig
 from radio.tts import (
     SPEECH_NETWORK_BACKOFF,
     TTS,
     TTSError,
     build_play_command,
-    resolve_player,
 )
 
 
@@ -102,34 +103,34 @@ def _commands(monkeypatch) -> list:
 def test_resolve_player_auto_prefers_ffmpeg(monkeypatch) -> None:
     """В режиме auto первым выбирается ffmpeg (pulse-вывод дожимает буфер)."""
     available = {"ffmpeg": "/usr/bin/ffmpeg", "ffplay": "/usr/bin/ffplay"}
-    monkeypatch.setattr(tts_module.shutil, "which", lambda name: available.get(name))
+    monkeypatch.setattr(pacat_module.shutil, "which", lambda name: available.get(name))
     assert resolve_player("auto") == "ffmpeg"
 
 
 def test_resolve_player_auto_falls_back_to_ffplay(monkeypatch) -> None:
     """Без ffmpeg выбирается ffplay."""
     available = {"ffplay": "/usr/bin/ffplay", "paplay": "/usr/bin/paplay"}
-    monkeypatch.setattr(tts_module.shutil, "which", lambda name: available.get(name))
+    monkeypatch.setattr(pacat_module.shutil, "which", lambda name: available.get(name))
     assert resolve_player("auto") == "ffplay"
 
 
 def test_resolve_player_auto_falls_back_to_paplay(monkeypatch) -> None:
     """Без ffmpeg/ffplay выбирается paplay."""
     available = {"paplay": "/usr/bin/paplay"}
-    monkeypatch.setattr(tts_module.shutil, "which", lambda name: available.get(name))
+    monkeypatch.setattr(pacat_module.shutil, "which", lambda name: available.get(name))
     assert resolve_player("auto") == "paplay"
 
 
 def test_resolve_player_none_when_missing(monkeypatch) -> None:
     """Если ни одного плеера нет — None."""
-    monkeypatch.setattr(tts_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(pacat_module.shutil, "which", lambda name: None)
     assert resolve_player("auto") is None
 
 
 def test_resolve_player_explicit_override(monkeypatch) -> None:
     """Явно заданный плеер используется как есть (если доступен)."""
     monkeypatch.setattr(
-        tts_module.shutil,
+        pacat_module.shutil,
         "which",
         lambda name: "/usr/bin/" + name if name in {"aplay", "ffplay"} else None,
     )
@@ -495,86 +496,6 @@ def test_play_file_timeout_raises_tts_error(tmp_path, monkeypatch) -> None:
     engine = TTS(AudioConfig(), tmp_path)
     with pytest.raises(TTSError):
         engine.play_file(media)
-
-
-# --- громкость объявления ------------------------------------------------
-
-
-def test_speak_passes_volume_to_play_file(tmp_path, monkeypatch) -> None:
-    """``speak(volume=N)`` прокидывает громкость в play_file; duck — один раз."""
-    media = tmp_path / "tts.mp3"
-    media.write_bytes(b"x")
-    engine = TTS(AudioConfig(), tmp_path)
-    monkeypatch.setattr(engine, "synthesize", lambda text: media)
-    seen = {}
-    ducked = {"count": 0}
-
-    class _Duck:
-        def __enter__(self):
-            ducked["count"] += 1
-            return self
-
-        def __exit__(self, *exc_info):
-            return False
-
-    monkeypatch.setattr(engine, "_ducked", lambda: _Duck())
-    monkeypatch.setattr(
-        engine,
-        "play_file",
-        lambda path, duck=False, volume=None, wait_pad=True: seen.update(
-            duck=duck, volume=volume
-        ),
-    )
-    engine.speak("Погода", duck=True, volume=60)
-    assert seen == {"duck": False, "volume": 60}  # duck открыт снаружи, один раз
-    assert ducked["count"] == 1
-
-
-def test_speak_uses_sequence_and_ducks_once(tmp_path, monkeypatch) -> None:
-    """Длинный текст: несколько play_file подряд, ducking — один на всё."""
-    engine = TTS(AudioConfig(), tmp_path)
-    phrases = ["Первая длинная фраза целиком.", "Вторая длинная фраза целиком."]
-    monkeypatch.setattr(
-        tts_module, "split_sentences", lambda text, limit=200: list(phrases)
-    )
-    monkeypatch.setattr(engine, "synthesize", lambda text: tmp_path / f"{text}.mp3")
-    played = []
-    ducked = {"count": 0}
-
-    class _Duck:
-        def __enter__(self):
-            ducked["count"] += 1
-            return self
-
-        def __exit__(self, *exc_info):
-            return False
-
-    monkeypatch.setattr(engine, "_ducked", lambda: _Duck())
-    monkeypatch.setattr(
-        engine,
-        "play_file",
-        lambda path, duck=False, volume=None, wait_pad=True: played.append(
-            (str(path), duck)
-        ),
-    )
-    sleeps = []
-    real_run = tts_module.run_sequence
-    monkeypatch.setattr(
-        tts_module,
-        "run_sequence",
-        lambda phrases, synth, play, **kwargs: real_run(
-            phrases, synth, play, sleep=sleeps.append, **kwargs
-        ),
-    )
-
-    engine.speak("Длинный текст.", volume=40)
-
-    assert played == [
-        (str(tmp_path / f"{phrases[0]}.mp3"), False),
-        (str(tmp_path / f"{phrases[1]}.mp3"), False),
-    ]
-    assert ducked["count"] == 1
-    assert sleeps == [pytest.approx(0.0)]  # gap только между фразами
 
 
 # --- бипы вынесены в audio.beep (BeepService) -----------------------------
@@ -1255,8 +1176,8 @@ def test_play_prepared_routes_to_play_file(tmp_path, monkeypatch) -> None:
     assert seen == {"path": sample, "duck": True}
 
 
-def test_slow_speak_logs_warning(tmp_path, monkeypatch, caplog) -> None:
-    """Медленная озвучка (>2 с) пишет INFO, фазы — в DEBUG."""
+def test_slow_playback_logs_warning(tmp_path, monkeypatch, caplog) -> None:
+    """Медленное воспроизведение (>2 с) пишет INFO, фазы — в DEBUG."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
     cached = engine.cache_path("Громкость 5")
     cached.parent.mkdir(parents=True, exist_ok=True)
@@ -1264,38 +1185,20 @@ def test_slow_speak_logs_warning(tmp_path, monkeypatch, caplog) -> None:
     clock = _Clock(1000.0)
     monkeypatch.setattr(tts_module, "time", clock)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _path: 3.0)
+
     def fake_pipeline(*args, **kwargs):
         clock.t += 3.0
         return True
 
     monkeypatch.setattr(tts_module, "run_pipeline", fake_pipeline)
 
+    path = engine.synthesize("Громкость 5")
     with caplog.at_level(logging.DEBUG):
-        engine.speak("Громкость 5", duck=False)
+        engine.play_file(path)
 
     text = "\n".join(record.getMessage() for record in caplog.records)
     assert "TTS: синтез 0.00 с (кеш), проигрыш" in text
     assert "TTS: медленная озвучка" in text
-
-
-def test_speak_forwards_wait_pad(tmp_path, monkeypatch) -> None:
-    """``speak(wait_pad=False)`` прокидывается в ``play_file``."""
-    engine = TTS(AudioConfig(), tmp_path)
-    seen = {}
-    monkeypatch.setattr(engine, "synthesize", lambda text: tmp_path / "v.mp3")
-    monkeypatch.setattr(
-        engine,
-        "play_file",
-        lambda path, duck=False, volume=None, wait_pad=True, pad_ms=None: seen.update(
-            duck=duck, volume=volume, wait_pad=wait_pad
-        ),
-    )
-
-    engine.speak("привет", duck=False, volume=50, wait_pad=False)
-
-    assert seen == {"duck": False, "volume": 50, "wait_pad": False}
-
-
 
 
 # --- политика повторов синтеза и сигнал отказа -----------------------------
