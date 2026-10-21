@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Set
 
 from . import netutil
+from .audio.duration import DurationCache
 from .audio.ducking import SharedDuck
 from .audio.errors import TTSError
 from .audio.mixer import PulseMixer
@@ -113,6 +114,12 @@ def cache_filename(text: str, lang: str = "ru") -> str:
     return f"{text_hash(text, lang)}.mp3"
 
 
+#: Единый кэш длительностей: ``ffprobe`` зовётся только для нового/изменённого
+#: файла. ``lambda`` резолвит модульную функцию в момент вызова — так тесты,
+#: патчащие ``radio.tts._ffprobe_duration``, по-прежнему работают.
+_DURATION_CACHE = DurationCache(lambda path: _ffprobe_duration(path))
+
+
 def playback_timeout(
     path: Path,
     cap: float = _PLAY_TIMEOUT_CAP,
@@ -130,7 +137,7 @@ def playback_timeout(
     :func:`_playback_limit`: это избавляет от повторного запуска ffprobe
     (~0.5 с на Pi) перед каждым сэмплом.
     """
-    return _playback_limit(_ffprobe_duration(path), cap, pad_ms)
+    return _playback_limit(_DURATION_CACHE.duration(path), cap, pad_ms)
 
 
 class TTS:
@@ -380,7 +387,7 @@ class TTS:
         if not path.is_file():
             raise TTSError(f"Аудиофайл не найден: {path}")
 
-        duration = _ffprobe_duration(path)
+        duration = _DURATION_CACHE.duration(path)
         started = time.monotonic()
         try:
             if self._vlc is not None and self._vlc.available():
