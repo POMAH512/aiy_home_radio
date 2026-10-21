@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from radio import init
@@ -57,6 +58,22 @@ class FakeMPD:
     def set_volume(self, value):
         self.set_volumes.append(value)
         self._volume = value
+
+
+class FakeClock:
+    """Монотонные часы с ручным сдвигом (для проверки бюджета init)."""
+
+    def __init__(self, now: float = 0.0):
+        self.now = float(now)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += float(seconds)
+
+    def advance(self, seconds: float) -> None:
+        self.now += float(seconds)
 
 
 class FakeTTS:
@@ -604,6 +621,131 @@ def test_greeting_goes_through_audio_session_speak_text(tmp_path, monkeypatch) -
     assert volume == runner._greeting_volume()
     assert kwargs["duck"] is False
     assert [c[0] for c in tts.calls].count("synthesize") > 0
+
+
+# --- greeting budget ------------------------------------------------------
+
+
+def _greeting_runner(tmp_path, clock, tts, network_wait=None):
+    """Раннер для P7 с ручными часами и временным отчётом."""
+    cfg = Config()
+    cfg.paths.sounds_dir = tmp_path
+    return init.InitRunner(
+        cfg,
+        run=FakeRun(),
+        clock=clock,
+        sleep=clock.sleep,
+        boot_id="b",
+        report_path=tmp_path / "r.json",
+        tts=tts,
+        mpd=FakeMPD(),
+        network_wait=network_wait or (lambda **k: True),
+        ip_resolver=lambda: "1.2.3.4",
+    )
+
+
+def test_greeting_skipped_when_budget_exhausted(tmp_path, caplog) -> None:
+    """Остаток < минимума: WARNING, никакого TTS/сети, фаза завершается штатно."""
+    clock = FakeClock(100.0)
+    tts = FakeTTS()
+    waits = []
+    runner = _greeting_runner(
+        tmp_path, clock, tts, network_wait=lambda **k: waits.append(k)
+    )
+    deadline = clock.now + init._GREETING_MIN_BUDGET - 1.0
+
+    with caplog.at_level(logging.WARNING):
+        status = runner.p7_greeting(deadline=deadline)
+
+    assert status == "skipped"
+    assert waits == []  # сеть даже не трогали
+    assert tts.calls == []  # ни джинглов, ни синтеза
+    assert "приветствие пропущено: бюджет инициализации исчерпан" in caplog.text
+    greeting = runner.report["greeting"]
+    assert greeting["skipped"] is True
+    assert greeting["reason"] == "budget"
+
+
+def test_greeting_network_wait_capped_by_budget(tmp_path) -> None:
+    """Ожидание сети ограничено остатком бюджета за вычетом резерва на речь."""
+    clock = FakeClock(0.0)
+    waits = []
+    runner = _greeting_runner(
+        tmp_path, clock, FakeTTS(), network_wait=lambda **k: waits.append(k)
+    )
+
+    # Остаток 40 с: 10 с резервируем на фразу → ждём не 45, а 30 с.
+    runner.p7_greeting(deadline=clock.now + 40.0)
+
+    assert waits == [{"timeout": 30.0}]
+    assert runner.report["greeting"]["skipped"] is False
+
+
+def test_greeting_does_not_extend_budget_and_completes(tmp_path) -> None:
+    """Медленные синтез/проигрывание не продлевают бюджет, но фаза завершается."""
+    clock = FakeClock(0.0)
+    waits = []
+
+    class SlowTTS(FakeTTS):
+        """Каждый шаг «съедает» 16 с — больше остатка после старта P7."""
+
+        def play_file(
+            self, path, duck=False, volume=None, wait_pad=True, pad_ms=None
+        ):
+            clock.advance(16.0)
+            return super().play_file(
+                path,
+                duck=duck,
+                volume=volume,
+                wait_pad=wait_pad,
+                pad_ms=pad_ms,
+            )
+
+        def synthesize(self, text):
+            clock.advance(16.0)
+            return super().synthesize(text)
+
+    cfg = Config()
+    cfg.paths.sounds_dir = tmp_path
+    (tmp_path / "r2d2.mp3").write_bytes(b"x")  # джингл на месте
+    runner = _greeting_runner(
+        tmp_path, clock, SlowTTS(), network_wait=lambda **k: waits.append(k)
+    )
+
+    status = runner.p7_greeting(deadline=clock.now + init._GREETING_MIN_BUDGET + 1.0)
+
+    assert status == "ok"  # бюджет кончился, но фазу не обрываем
+    assert waits == []  # сеть уже не ждём: остаток ушёл на джингл
+    assert runner.report["greeting"]["skipped"] is False
+    assert runner.report["greeting"]["jingle2"] is True  # приветствие доиграно
+
+
+def test_run_passes_absolute_deadline_to_greeting(tmp_path, monkeypatch) -> None:
+    """run() передаёт P7 абсолютный дедлайн всего init (бюджет не продлевается)."""
+    clock = FakeClock(0.0)
+    runner = _greeting_runner(tmp_path, clock, FakeTTS())
+    for name in (
+        "p0_preflight",
+        "p1_card",
+        "p2_pa_sink",
+        "p3_amp",
+        "p4_mpd",
+        "p5_volume",
+        "p6_verify",
+    ):
+        monkeypatch.setattr(runner, name, lambda: "ok")
+    captured = {}
+
+    def fake_greeting(deadline=None):
+        captured["deadline"] = deadline
+        return "ok"
+
+    monkeypatch.setattr(runner, "p7_greeting", fake_greeting)
+
+    report = runner.run()
+
+    assert captured["deadline"] == runner._total_deadline
+    assert report["phases"]["p7"] == "ok"
 
 
 def test_probe_is_silent_without_pad_wait() -> None:

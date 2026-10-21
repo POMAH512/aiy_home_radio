@@ -1,7 +1,8 @@
 """Загрузка файла в «Мой плейлист»: потоковая запись и лимит размера.
 
-Проверяем оба уровня: менеджер плейлиста (``add_stream``) и веб-маршрут
-``POST /api/playlist`` (413 на превышение ``MAX_CONTENT_LENGTH``).
+Проверяем менеджер плейлиста (``add_stream``); сценарии веб-маршрута
+``POST /api/playlist`` (успех/расширение/413/traversal) — в
+``tests/test_webapp_routes.py``.
 """
 
 from __future__ import annotations
@@ -11,8 +12,6 @@ from pathlib import Path
 
 import pytest
 
-from radio import webapp as webapp_mod
-from radio.config import Config, PathsConfig
 from radio.playlist import (
     MAX_UPLOAD_BYTES,
     PlaylistError,
@@ -99,74 +98,3 @@ def test_add_bytes_still_works(tmp_path) -> None:
 
 def test_default_limit_is_256_mib() -> None:
     assert MAX_UPLOAD_BYTES == 256 * 1024 * 1024
-
-
-# --- Flask: POST /api/playlist --------------------------------------------
-
-
-def _app(tmp_path: Path):
-    cfg = Config()
-    cfg.paths = PathsConfig(
-        root=Path(tmp_path),
-        data_dir=Path(tmp_path) / "data",
-        music_dir=Path(tmp_path) / "library",
-        voice_cache_dir=Path(tmp_path) / "vc",
-        sounds_dir=Path(tmp_path) / "sounds",
-        holiday_file=Path(tmp_path) / "holidays.txt",
-        birthday_file=Path(tmp_path) / "birthdays.txt",
-        schedule_file=Path(tmp_path) / "schedule.txt",
-        log_dir=Path(tmp_path) / "logs",
-    )
-    cfg.autoplay.enabled = False
-    return webapp_mod.create_app(cfg), cfg
-
-
-def test_upload_endpoint_saves_file(tmp_path) -> None:
-    app, cfg = _app(tmp_path)
-    client = app.test_client()
-
-    response = client.post(
-        "/api/playlist",
-        data={"file": (io.BytesIO(b"mp3-payload"), "track.mp3")},
-        content_type="multipart/form-data",
-    )
-
-    assert response.status_code == 200
-    assert response.get_json() == {"ok": True, "name": "track.mp3"}
-    target = cfg.paths.music_dir / "track.mp3"
-    assert target.read_bytes() == b"mp3-payload"
-    assert _parts(cfg.paths.music_dir) == []
-
-
-def test_upload_endpoint_rejects_bad_extension(tmp_path) -> None:
-    app, cfg = _app(tmp_path)
-    client = app.test_client()
-
-    response = client.post(
-        "/api/playlist",
-        data={"file": (io.BytesIO(b"script"), "track.sh")},
-        content_type="multipart/form-data",
-    )
-
-    assert response.status_code == 400
-    assert "Неподдерживаемый формат" in response.get_json()["error"]
-    assert not cfg.paths.music_dir.exists() or list(cfg.paths.music_dir.iterdir()) == []
-
-
-def test_upload_endpoint_too_large_returns_json_413(tmp_path) -> None:
-    app, cfg = _app(tmp_path)
-    app.config["MAX_CONTENT_LENGTH"] = 1024  # не шлём реальные 256 МиБ в тесте
-    client = app.test_client()
-
-    response = client.post(
-        "/api/playlist",
-        data={"file": (io.BytesIO(b"x" * 4096), "huge.mp3")},
-        content_type="multipart/form-data",
-    )
-
-    assert response.status_code == 413
-    body = response.get_json()
-    assert body["ok"] is False
-    assert "слишком большой" in body["error"]
-    # Тело отклонено ДО маршрута: файла и .part нет.
-    assert not cfg.paths.music_dir.exists() or list(cfg.paths.music_dir.iterdir()) == []

@@ -24,6 +24,8 @@ best-effort, логируется в файл ``data/logs/init.log`` и попа
   с проверкой sink-input RUNNING и роста ``hw_ptr``; повтор только на ЯВНОМ провале.
 - **P7 greeting** (stage all) — ``probe → jingle1 → речь → jingle2``; шаги
   идемпотентны в пределах одного ``boot_id`` (нельзя озвучить дважды).
+  Приветствие best-effort: если до общего дедлайна init осталось меньше
+  :data:`_GREETING_MIN_BUDGET`, фаза пропускается с WARNING.
 
 Все операции инъектируемы (``run``, ``tts``, ``mpd``, ``clock``/``sleep`` …), поэтому
 фазы тестируются без реальных subprocess/PulseAudio/GPIO.
@@ -78,12 +80,26 @@ VOICEHAT_SINK = "alsa_output.platform-soc_sound.stereo-fallback"
 #: Таймаут одной команды, сек.
 _CMD_TIMEOUT = 5.0
 
-#: Общий жёсткий дедлайн init, сек.
+#: Общий жёсткий дедлайн init, сек. У юнита ``TimeoutStartSec=180``: 120 с
+#: оставляют запас на штатное завершение, запись отчёта и запас systemd.
 _TOTAL_DEADLINE = 120.0
 _CARD_WAIT = 30.0
 _CARD_MODPROBE_WAIT = 15.0
 _PA_WAIT = 20.0
 _MPD_WAIT = 15.0
+
+#: Минимальный остаток бюджета, при котором P7 вообще начинает приветствие, сек.
+#: Джингл + речь + финальный джингл длятся ~10-12 с; при меньшем остатке
+#: приветствие не успевает и только задерживает загрузку — лучше пропустить.
+_GREETING_MIN_BUDGET = 15.0
+
+#: Сколько секунд бюджета P7 резервируем под синтез и проигрывание фразы, сек.
+#: Ожидание сети не должно съедать время, необходимое на саму речь.
+_GREETING_SPEECH_RESERVE = 10.0
+
+#: Шаги приветствия (идемпотентность в пределах ``boot_id``).
+_GREETING_STEPS = ("jingle1", "speech", "jingle2")
+
 #: Фазы modprobe (порядок важен: CPU-DAI → кодек → машина).
 _CARD_MODULES = (
     "snd-soc-bcm2835-i2s",
@@ -404,32 +420,6 @@ def ensure_amp(config: Config) -> bool:
     return ok
 
 
-def audio_ready(player: str = "auto") -> bool:
-    """Готово ли аудио: плеер + РЕАЛЬНЫЙ sink (не ``auto_null``)."""
-    if resolve_player(player) is None:
-        return False
-    try:
-        result = subprocess.run(
-            ["pactl", "info"], capture_output=True, text=True, timeout=5
-        )
-        if result.returncode != 0:
-            return False
-        sinks = subprocess.run(
-            ["pactl", "list", "short", "sinks"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    names = [
-        line.split()[1]
-        for line in (sinks.stdout or "").splitlines()
-        if len(line.split()) > 1
-    ]
-    return any("auto_null" not in name for name in names)
-
-
 def wait_for_network(timeout: float = _NETWORK_WAIT_SECONDS) -> bool:
     """Ограниченно ждёт появления IPv4-адреса (сеть поднимается не сразу)."""
     deadline = time.monotonic() + timeout
@@ -530,6 +520,11 @@ class InitRunner:
 
     def _phase_deadline(self, seconds: float) -> float:
         return min(self._total_deadline, self._clock() + float(seconds))
+
+    def _remaining(self, deadline: Optional[float] = None) -> float:
+        """Сколько секунд осталось до дедлайна (не меньше нуля)."""
+        limit = self._total_deadline if deadline is None else float(deadline)
+        return max(0.0, limit - self._clock())
 
     def _at_total(self) -> bool:
         return self._clock() >= self._total_deadline
@@ -977,13 +972,49 @@ class InitRunner:
         if isinstance(prior, dict) and prior.get("boot_id") == self.boot_id:
             greeting = prior.get("greeting")
             if isinstance(greeting, dict):
-                return {str(k): bool(v) for k, v in greeting.items()}
+                # Только шаги: служебные поля skipped/reason не должны
+                # превращаться в «шаг выполнен» при чтении прошлого отчёта.
+                return {
+                    step: bool(greeting.get(step))
+                    for step in _GREETING_STEPS
+                    if step in greeting
+                }
         return {}
 
-    def p7_greeting(self) -> str:
+    def p7_greeting(self, deadline: Optional[float] = None) -> str:
+        """Приветствие; best-effort и в пределах общего бюджета init.
+
+        ``deadline`` — АБСОЛЮТНЫЙ дедлайн init (monotonic), который передаёт
+        :meth:`run`. Если остатка меньше :data:`_GREETING_MIN_BUDGET`, фаза
+        штатно пропускается: инициализация важнее приветствия. Ожидание сети
+        ограничено остатком бюджета, но синтез/проигрывание не прерываются —
+        после них фаза всё равно завершается (бюджет не продлевается).
+        """
         if not getattr(self.cfg.boot, "enabled", True):
             return "disabled"
-        done = self._greeting_done()
+        if deadline is None:
+            deadline = self._total_deadline
+        remaining = self._remaining(deadline)
+        done: Dict[str, Any] = {}
+        if remaining < _GREETING_MIN_BUDGET:
+            log.warning(
+                "init: приветствие пропущено: бюджет инициализации исчерпан "
+                "(осталось %.1f с, нужно %.1f с)",
+                remaining,
+                _GREETING_MIN_BUDGET,
+            )
+            done.update(self._greeting_done())
+            done.update(
+                {
+                    "skipped": True,
+                    "reason": "budget",
+                    "remaining": round(remaining, 1),
+                }
+            )
+            self.report["greeting"] = done
+            return "skipped"
+
+        done.update(self._greeting_done())
         volume = self._greeting_volume()
         jingle = Path(self.cfg.paths.sounds_dir) / str(self.cfg.boot.jingle)
         tts = self._lazy_tts()
@@ -995,10 +1026,18 @@ class InitRunner:
             done["jingle1"] = True
 
         if not done.get("speech"):
-            try:
-                self._network_wait()
-            except Exception as exc:  # noqa: BLE001
-                log.debug("init: сеть не дождались: %s", exc)
+            # Ждём сеть только на «свободный» остаток: резерв нужен на синтез
+            # и проигрывание фразы. При исчерпанном бюджете не ждём вовсе.
+            wait_budget = self._remaining(deadline) - _GREETING_SPEECH_RESERVE
+            if wait_budget > 0:
+                try:
+                    self._network_wait(
+                        timeout=min(_NETWORK_WAIT_SECONDS, wait_budget)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("init: сеть не дождались: %s", exc)
+            else:
+                log.debug("init: сеть не ждём — бюджет приветствия исчерпан")
             address = self._ip_resolver()
             try:
                 # Во время boot MPD не играет — пауза не нужна. Речь идёт без
@@ -1021,6 +1060,9 @@ class InitRunner:
             self._play_jingle(tts, jingle, volume)
             done["jingle2"] = True
 
+        # ``skipped`` фиксируется всегда: по отчёту видно, играло ли приветствие.
+        done["skipped"] = False
+        done["reason"] = None
         self.report["greeting"] = done
         return "ok"
 
@@ -1055,6 +1097,10 @@ class InitRunner:
 
     def run(self) -> Dict[str, Any]:
         """Выполняет все фазы для выбранного stage; возвращает отчёт."""
+        # Общий бюджет зафиксирован при создании раннера и НЕ продлевается
+        # аудио-шагами. P7 получает абсолютный дедлайн (а не своё окно),
+        # поэтому остаток считается от конца всей инициализации.
+        deadline = self._total_deadline
         self._safe("p0", self.p0_preflight)
         self._safe("p1", self.p1_card)
         self._safe("p2", self.p2_pa_sink)
@@ -1063,7 +1109,9 @@ class InitRunner:
             self._safe("p4", self.p4_mpd)
             self._safe("p5", self.p5_volume)
             self._safe("p6", self.p6_verify)
-            self._safe("p7", self.p7_greeting)
+            # Приветствие best-effort: при исчерпанном бюджете фаза сама
+            # вернёт "skipped", а run продолжится (фазы после неё не блокируются).
+            self._safe("p7", lambda: self.p7_greeting(deadline=deadline))
         self._write_report()
         return self.report
 
