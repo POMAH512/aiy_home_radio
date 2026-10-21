@@ -28,6 +28,7 @@ API:
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
@@ -103,6 +104,8 @@ def create_app(config: Optional[Config] = None) -> Flask:
     app.extensions["asset_version"] = _asset_version(app)
     # Долгоживущий фоновый поток: добор очереди + автопродление каждые poll_interval.
     sync_worker.start()
+    # Владелец потока: Flask не даёт штатного shutdown-hook — гасим при выходе.
+    atexit.register(sync_worker.stop)
 
     _register_pages(app, controller, cfg)
     _register_api(app, controller, cfg, wave_state, autoplay)

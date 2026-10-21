@@ -43,6 +43,7 @@ from . import logsetup
 from . import stations as station_catalog
 from .audio.beep import BeepService
 from .config import GPIOConfig
+from .workers import Workers
 
 if TYPE_CHECKING:  # pragma: no cover - только для типов, без рантайм-зависимости
     from .gpio_ports import ButtonActions, StatusSource
@@ -706,6 +707,7 @@ def run(
     led_device = None
     gesture = None
     indicator = None
+    workers = Workers()
     try:
         led_device = _make_led(led_factory, gpio_config)
         provider = make_state_provider(controller, gpio_config)
@@ -720,15 +722,13 @@ def run(
             stations_file=getattr(app_config.paths, "stations_file", None),
         )
         # Фразы удержания (gTTS) готовим в фоне: запуск сервиса не задерживаем.
-        threading.Thread(
-            target=gesture.prepare_hold_phrases,
-            name="gpio-phrases",
-            daemon=True,
-        ).start()
+        workers.spawn("gpio-phrases", gesture.prepare_hold_phrases)
+        workers.register("gesture", gesture.close)
         indicator = (indicator_factory or led.LedIndicator)(
             led_device, provider, feedback=gesture.feedback_active
         )
         indicator.start()
+        workers.register("indicator", indicator.stop)
         log.info(
             "GPIO: служба запущена (button=%s, led=%s, источник %.0f с, "
             "выключение %.0f с)",
@@ -742,14 +742,10 @@ def run(
         pass
     finally:
         log.info("GPIO: служба остановлена")
-        if indicator is not None:
-            try:
-                indicator.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        if gesture is not None:
-            gesture.close()
-        elif led_device is not None:
+        stragglers = workers.stop_all()
+        if stragglers:
+            log.warning("GPIO: не остановились потоки: %s", ", ".join(stragglers))
+        if gesture is None and led_device is not None:
             _safe_close(led_device)
     return 0
 
