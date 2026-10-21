@@ -253,8 +253,15 @@ class AutoplayConfig:
     enabled: bool = True
     #: Целевой размер живой очереди MPD (буфер), треков.
     list_target: int = 3
-    #: Период фонового такта (добор + автопродление), сек.
+    #: Период сетевого такта (добор + автопродление), сек.
     poll_interval: float = 30.0
+    #: Период такта расписания и пометки смены трека, сек. Свой ритм: SFTP и
+    #: объявления его не задерживают.
+    schedule_interval: float = 10.0
+    #: Период страховки усилителя voiceHAT, сек (не чаще прежних 30 с).
+    amp_interval: float = 30.0
+    #: Период страховки ``consume``/обслуживания очереди, сек (не зависит от SFTP).
+    consume_interval: float = 30.0
     #: Окно догона расписания объявлений, мин: событие играется, если опрос
     #: попал в ``[due, due + N]``. ``0`` — только точное совпадение ``HH:MM``.
     catch_up_minutes: int = 15
@@ -508,7 +515,14 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
     cfg.autoplay = AutoplayConfig(
         enabled=_as_bool(autoplay_data.get("enabled"), True),
         list_target=int(autoplay_data.get("list_target", 3)),
-        poll_interval=float(autoplay_data.get("poll_interval", 30.0)),
+        poll_interval=max(1.0, float(autoplay_data.get("poll_interval", 30.0))),
+        schedule_interval=max(
+            1.0, float(autoplay_data.get("schedule_interval", 10.0))
+        ),
+        amp_interval=max(1.0, float(autoplay_data.get("amp_interval", 30.0))),
+        consume_interval=max(
+            1.0, float(autoplay_data.get("consume_interval", 30.0))
+        ),
         catch_up_minutes=max(
             0, min(180, int(autoplay_data.get("catch_up_minutes", 15)))
         ),
@@ -738,7 +752,21 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     if get("RADIO_AUTOPLAY_LIST_TARGET"):
         cfg.autoplay.list_target = int(get("RADIO_AUTOPLAY_LIST_TARGET"))
     if get("RADIO_AUTOPLAY_POLL_INTERVAL"):
-        cfg.autoplay.poll_interval = float(get("RADIO_AUTOPLAY_POLL_INTERVAL"))
+        cfg.autoplay.poll_interval = max(
+            1.0, float(get("RADIO_AUTOPLAY_POLL_INTERVAL"))
+        )
+    if get("RADIO_AUTOPLAY_SCHEDULE_INTERVAL"):
+        cfg.autoplay.schedule_interval = max(
+            1.0, float(get("RADIO_AUTOPLAY_SCHEDULE_INTERVAL"))
+        )
+    if get("RADIO_AUTOPLAY_AMP_INTERVAL"):
+        cfg.autoplay.amp_interval = max(
+            1.0, float(get("RADIO_AUTOPLAY_AMP_INTERVAL"))
+        )
+    if get("RADIO_AUTOPLAY_CONSUME_INTERVAL"):
+        cfg.autoplay.consume_interval = max(
+            1.0, float(get("RADIO_AUTOPLAY_CONSUME_INTERVAL"))
+        )
     if get("RADIO_AUTOPLAY_CATCH_UP_MINUTES"):
         cfg.autoplay.catch_up_minutes = max(
             0, min(180, int(get("RADIO_AUTOPLAY_CATCH_UP_MINUTES")))

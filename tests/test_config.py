@@ -275,3 +275,34 @@ def test_audio_lock_timeout_validated(tmp_path) -> None:
     path.write_text("audio:\n  lock_timeout: мусор\n", encoding="utf-8")
     assert load_config(path).audio.lock_timeout == 5.0
 
+
+def test_autoplay_intervals_defaults(tmp_path) -> None:
+    """Периоды независимых циклов: сеть 30 с, расписание 10 с, amp/consume 30 с."""
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.autoplay.poll_interval == 30.0
+    assert cfg.autoplay.schedule_interval == 10.0
+    assert cfg.autoplay.amp_interval == 30.0
+    assert cfg.autoplay.consume_interval == 30.0
+
+
+def test_autoplay_intervals_from_yaml_and_env(tmp_path, monkeypatch) -> None:
+    """Периоды циклов читаются из yaml, env важнее, значения < 1 с — к 1 с."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "autoplay:\n"
+        "  schedule_interval: 5.0\n"
+        "  amp_interval: 0.2\n"
+        "  consume_interval: 15.0\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    assert cfg.autoplay.schedule_interval == 5.0
+    assert cfg.autoplay.amp_interval == 1.0  # валидация снизу
+    assert cfg.autoplay.consume_interval == 15.0
+
+    monkeypatch.setenv("RADIO_AUTOPLAY_SCHEDULE_INTERVAL", "2.5")
+    monkeypatch.setenv("RADIO_AUTOPLAY_AMP_INTERVAL", "45")
+    cfg = load_config(path)
+    assert cfg.autoplay.schedule_interval == 2.5
+    assert cfg.autoplay.amp_interval == 45.0
+

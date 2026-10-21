@@ -5,18 +5,27 @@
 получившего запрос, из-за чего MPD (тот же процессор) захлёбывался и эфир
 прерывался.
 
-Теперь это ОДИН долгоживущий демон-поток, который раз в ``autoplay.poll_interval``
-(и по требованию ``kick``) держит живую очередь MPD в размере
-``autoplay.list_target`` строго в порядке манифеста волны (порт rpi
-``WaveFetcher._replenish`` + ``_drain_when_full`` + cap библиотеки).
+Работы разведены по независимым циклам-потокам (единый владелец —
+:class:`radio.workers.Workers`), чтобы медленная работа не задерживала
+чувствительные ко времени:
+
+- ``wave-sync`` — сеть/autoplay: ``top_up_tick``, отложенные заказы и
+  ``autoplay.tick`` раз в ``autoplay.poll_interval`` (30 с) и по ``kick``;
+- ``wave-schedule`` — пометка смены трека и опрос расписания объявлений раз в
+  ``autoplay.schedule_interval`` (10 с): SFTP и объявления его не ждут;
+- ``wave-amp`` — страховка усилителя voiceHAT раз в ``autoplay.amp_interval``
+  (30 с, не чаще прежнего; дополнительно разрежается ``AmpBackoff``);
+- ``wave-maintenance`` — страховка ``consume``/обслуживание очереди раз в
+  ``autoplay.consume_interval`` (30 с), независимо от SFTP.
 
 Гарантии:
 
-- **ровно один воркер** (замок): повторные ``kick`` во время идущего такта не
-  запускают второй забор;
+- **ровно один сетевой такт** (замок): повторные ``kick`` во время идущего
+  такта не запускают второй забор;
 - **не блокирует** вызывающий поток: ``kick`` возвращается немедленно;
-- поток понижает приоритет (``os.nice(19)``) и спит ``poll_interval`` между
-  автоматическими тактами;
+- каждый поток понижает приоритет (``os.nice(19)``) и спит свой интервал;
+- ошибка одной работы логируется и не завершает её цикл и не валит остальные;
+- при остановке все циклы завершаются, потоки зарегистрированы в ``Workers``;
 - никаких бесконечных циклов: такт ограничен флагом pending и курсором волны, а
   SFTP-вызовы ограничены таймаутами/повторами.
 """
@@ -42,6 +51,7 @@ from .scheduler import (
     resolve_sound,
 )
 from .weather import get_weather_text
+from .workers import Workers
 from .yt_fetcher import YtFetcher
 
 log = logging.getLogger(__name__)
@@ -52,6 +62,12 @@ NICE_LEVEL = 19
 #: Значения по умолчанию, если конфигурация их не задала.
 DEFAULT_LIST_TARGET = 3
 DEFAULT_POLL_INTERVAL = 30.0
+DEFAULT_SCHEDULE_INTERVAL = 10.0
+DEFAULT_AMP_INTERVAL = 30.0
+DEFAULT_CONSUME_INTERVAL = 30.0
+
+#: Сколько ждать остановки собственных потоков при вызове ``stop``.
+DEFAULT_STOP_TIMEOUT = 5.0
 
 
 def _renice(level: int = NICE_LEVEL) -> None:
@@ -97,6 +113,7 @@ class WaveSyncWorker:
         schedule_path: Optional[Any] = None,
         sleep: Callable[[float], None] = time.sleep,
         nice: bool = True,
+        workers: Optional[Workers] = None,
     ) -> None:
         self._cfg = cfg
         self._wave = wave
@@ -115,12 +132,18 @@ class WaveSyncWorker:
         self._schedule_signature: Optional[Tuple[int, int]] = None
         self._sleep = sleep
         self._nice = nice
+        #: Владелец потоков: сервисный ``Workers`` либо собственный (для
+        #: автономного использования/тестов). Новые потоки заводятся только
+        #: через него, поэтому ``stop_all`` сервиса не оставит их живыми.
+        self._workers = workers if workers is not None else Workers()
+        self._owns_workers = workers is None
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._threads: List[threading.Thread] = []
         self._started = False
         self._running = False
         self._added: List[str] = []
@@ -143,30 +166,67 @@ class WaveSyncWorker:
         except (TypeError, ValueError):
             return DEFAULT_LIST_TARGET
 
+    def _interval(self, name: str, default: float) -> float:
+        """Целочисленно-безопасный период из конфига (не меньше 1 с)."""
+        value = getattr(self._autoplay, name, None)
+        if value is None:
+            return default
+        try:
+            return max(1.0, float(value))
+        except (TypeError, ValueError):
+            return default
+
     @property
     def poll_interval(self) -> float:
-        try:
-            return max(1.0, float(getattr(self._autoplay, "poll_interval", DEFAULT_POLL_INTERVAL)))
-        except (TypeError, ValueError):
-            return DEFAULT_POLL_INTERVAL
+        return self._interval("poll_interval", DEFAULT_POLL_INTERVAL)
+
+    @property
+    def schedule_interval(self) -> float:
+        return self._interval("schedule_interval", DEFAULT_SCHEDULE_INTERVAL)
+
+    @property
+    def amp_interval(self) -> float:
+        return self._interval("amp_interval", DEFAULT_AMP_INTERVAL)
+
+    @property
+    def consume_interval(self) -> float:
+        return self._interval("consume_interval", DEFAULT_CONSUME_INTERVAL)
 
     # --- жизненный цикл ---------------------------------------------------
 
     def start(self) -> None:
-        """Запускает долгоживущий поток (идемпотентно; уважает ``enabled``)."""
+        """Запускает циклы (идемпотентно; уважает ``enabled``).
+
+        Все потоки заводятся через :class:`~radio.workers.Workers`, поэтому
+        сервисный ``stop_all`` видит их и дожидается завершения.
+        """
         with self._lock:
             if self._started or not self.enabled:
                 return
             self._started = True
-            self._thread = threading.Thread(
-                target=self._loop, name="wave-sync", daemon=True
-            )
-            self._thread.start()
 
-    def stop(self) -> None:
-        """Просит поток завершиться после текущего такта."""
+        self._workers.register("wave-sync", self._request_stop)
+        network = self._workers.spawn("wave-sync", self._network_loop)
+        threads = [
+            network,
+            self._workers.spawn("wave-schedule", self._schedule_loop),
+            self._workers.spawn("wave-amp", self._amp_loop),
+            self._workers.spawn("wave-maintenance", self._maintenance_loop),
+        ]
+        with self._lock:
+            self._thread = network
+            self._threads = threads
+
+    def _request_stop(self) -> None:
+        """Будит все циклы; сам поток не ждёт (стоппер для ``Workers``)."""
         self._stop.set()
         self._wake.set()
+
+    def stop(self) -> None:
+        """Просит все циклы завершиться и (для своего ``Workers``) ждёт их."""
+        self._request_stop()
+        if self._owns_workers:
+            self._workers.stop_all(timeout=DEFAULT_STOP_TIMEOUT)
 
     def kick(self) -> Dict[str, Any]:
         """Просит немедленный такт и сразу возвращает снимок (не блокирует)."""
@@ -197,10 +257,18 @@ class WaveSyncWorker:
         return self.snapshot()
 
     def join(self, timeout: Optional[float] = None) -> None:
-        """Дожидается завершения потока (после :meth:`stop`)."""
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout)
+        """Дожидается завершения всех циклов (после :meth:`stop`)."""
+        with self._lock:
+            threads = list(self._threads)
+        current = threading.current_thread()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for thread in threads:
+            if thread is current:
+                continue
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                break
+            thread.join(remaining)
 
     # --- внутреннее -------------------------------------------------------
 
@@ -213,18 +281,59 @@ class WaveSyncWorker:
             "target": self.list_target,
         }
 
-    def _loop(self) -> None:
+    def _loop(
+        self,
+        name: str,
+        interval: Callable[[], float],
+        work: Callable[[], None],
+        *,
+        wake: Optional[threading.Event] = None,
+    ) -> None:
+        """Общий драйвер цикла: спит ``interval`` и повторяет ``work``.
+
+        Ошибка работы логируется и НЕ завершает цикл: следующий такт снова
+        попробует. ``wake`` (для сетевого цикла) позволяет разбудить поток
+        через :meth:`kick`.
+        """
         if self._nice:
             _renice()
         while not self._stop.is_set():
-            self._wake.wait(timeout=self.poll_interval)
-            self._wake.clear()
+            if wake is not None:
+                wake.wait(timeout=interval())
+                wake.clear()
+            else:
+                self._stop.wait(timeout=interval())
             if self._stop.is_set():
                 break
-            self._tick_once()
+            try:
+                work()
+            except Exception as exc:  # noqa: BLE001 - цикл должен жить дальше
+                log.warning("Фоновая работа %s завершилась ошибкой: %s", name, exc)
 
-    def _tick_once(self) -> None:
-        """Один такт: собрать статус, выполнить добор, опубликовать результат."""
+    def _network_loop(self) -> None:
+        """Цикл сети/autoplay: добор очереди, отложенные заказы, продление."""
+        self._loop(
+            "wave-sync", lambda: self.poll_interval, self._network_once, wake=self._wake
+        )
+
+    def _schedule_loop(self) -> None:
+        """Цикл расписания и истории треков (не ждёт SFTP и объявления)."""
+        self._loop(
+            "wave-schedule", lambda: self.schedule_interval, self._schedule_once
+        )
+
+    def _amp_loop(self) -> None:
+        """Цикл страховки усилителя voiceHAT (свой ритм, не чаще прежнего)."""
+        self._loop("wave-amp", lambda: self.amp_interval, self._amp_once)
+
+    def _maintenance_loop(self) -> None:
+        """Цикл обслуживания очереди: страховка ``consume`` независимо от SFTP."""
+        self._loop(
+            "wave-maintenance", lambda: self.consume_interval, self._maintenance_once
+        )
+
+    def _network_once(self) -> None:
+        """Сетевой такт: собрать статус, выполнить добор, опубликовать результат."""
         with self._lock:
             self._running = True
             self._added = []
@@ -234,17 +343,6 @@ class WaveSyncWorker:
         error: Optional[str] = None
         fetcher = None
         try:
-            # Обслуживание истории треков — ДО сетевых работ такта: GET-запросы
-            # состояние не меняют, поэтому пометка «проигран» и отложенные
-            # удаления дожимаются здесь. Сбой не должен мешать остальному такту.
-            self._poll_track_change()
-            # Объявления — ДО сетевых работ такта: SFTP-добор и autoplay могут
-            # занять десятки секунд и «съесть» окно догона расписания. Сбой
-            # расписания не должен мешать остальному такту.
-            try:
-                self._dispatch_schedule()
-            except Exception as exc:  # noqa: BLE001 - расписание не ломает такт
-                log.warning("Расписание: такт диспетчера не удался: %s", exc)
             fetcher = self._fetcher_factory()
             result = self._tick(
                 self._cfg, self._wave, fetcher, self._queue, self.list_target
@@ -260,10 +358,6 @@ class WaveSyncWorker:
                 log.warning("Отложенный заказ: отправка не удалась: %s", exc)
             if self._autoplay_engine is not None:
                 self._autoplay_engine.tick()
-            self._ensure_amp()
-            # Страховка ``consume``: в режиме плейлиста проигранное обязано уходить
-            # из живой очереди, иначе топ-ап видит «полно» и волна замирает.
-            self._reassert_consume()
         except Exception as exc:  # noqa: BLE001 - воркер не должен падать наружу
             error = str(exc)
             log.warning("Фоновый такт волны завершился ошибкой: %s", exc)
@@ -278,6 +372,29 @@ class WaveSyncWorker:
                 self._error = error
                 self._running = False
                 self._cond.notify_all()
+
+    def _schedule_once(self) -> None:
+        """Такт расписания: пометка смены трека, затем назревшие объявления.
+
+        Сбой каждой части ловится отдельно: расписание не мешает истории, а
+        ошибка одного такта не останавливает цикл.
+        """
+        try:
+            self._poll_track_change()
+        except Exception as exc:  # noqa: BLE001 - история не ломает расписание
+            log.warning("Треки: такт истории не удался: %s", exc)
+        try:
+            self._dispatch_schedule()
+        except Exception as exc:  # noqa: BLE001 - расписание не ломает цикл
+            log.warning("Расписание: такт диспетчера не удался: %s", exc)
+
+    def _amp_once(self) -> None:
+        """Такт страховки усилителя (ошибки только логируются)."""
+        self._ensure_amp()
+
+    def _maintenance_once(self) -> None:
+        """Такт обслуживания очереди: идемпотентная страховка ``consume``."""
+        self._reassert_consume()
 
     # --- расписание объявлений -------------------------------------------
 

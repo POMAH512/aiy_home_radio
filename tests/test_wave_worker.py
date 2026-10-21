@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from radio import wave_worker as ww
 from radio.scheduler import ScheduleEntry, Scheduler
 from radio.wave_worker import WaveSyncWorker
+from radio.workers import Workers
 
 
 class FakeWave:
@@ -29,12 +30,23 @@ class RecordingFetcher:
         self.closed = True
 
 
-def _cfg(list_target: int = 3, poll_interval: float = 30.0, enabled: bool = True) -> SimpleNamespace:
+def _cfg(
+    list_target: int = 3,
+    poll_interval: float = 30.0,
+    enabled: bool = True,
+    *,
+    schedule_interval: float = 10.0,
+    amp_interval: float = 30.0,
+    consume_interval: float = 30.0,
+) -> SimpleNamespace:
     return SimpleNamespace(
         autoplay=SimpleNamespace(
             enabled=enabled,
             list_target=list_target,
             poll_interval=poll_interval,
+            schedule_interval=schedule_interval,
+            amp_interval=amp_interval,
+            consume_interval=consume_interval,
             wave_stall_seconds=120.0,
         ),
         youtubot=SimpleNamespace(),
@@ -84,23 +96,31 @@ def test_kick_is_non_blocking_and_single_instance(monkeypatch) -> None:
 
 
 def test_worker_renices(monkeypatch) -> None:
-    """Поток понижает приоритет (``os.nice``); ошибки не критичны."""
+    """Каждый цикл понижает приоритет (``os.nice``); ошибки не критичны."""
     levels = []
-    monkeypatch.setattr(ww, "_renice", lambda level=None: levels.append(level or ww.NICE_LEVEL))
+    done = threading.Event()
+
+    def note(level=None):
+        levels.append(level or ww.NICE_LEVEL)
+        if len(levels) >= 4:
+            done.set()
+
+    monkeypatch.setattr(ww, "_renice", note)
     worker = WaveSyncWorker(
         _cfg(), FakeWave(), object(),
         fetcher_factory=RecordingFetcher,
         tick_fn=lambda cfg, wave, fetcher, queue, target: {"added": []},
     )
-    worker.kick()
-    worker.wait_idle(timeout=5)
-    assert levels == [ww.NICE_LEVEL]
+    worker.start()
+    assert done.wait(2)
+    assert set(levels) == {ww.NICE_LEVEL}
+    assert len(levels) == 4  # все четыре цикла
     worker.stop()
     worker.join(timeout=5)
 
 
-def test_tick_polls_track_change_before_top_up(monkeypatch) -> None:
-    """Такт сначала обслуживает историю треков, затем сетевой добор."""
+def test_schedule_tick_polls_track_change_before_top_up(monkeypatch) -> None:
+    """Историю треков ведёт такт расписания, сетевой такт делает добор."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     order = []
     queue = SimpleNamespace(
@@ -119,12 +139,10 @@ def test_tick_polls_track_change_before_top_up(monkeypatch) -> None:
         fetcher_factory=RecordingFetcher,
         tick_fn=tick_fn,
     )
-    worker.kick()
-    worker.wait_idle(timeout=5)
-    worker.stop()
-    worker.join(timeout=5)
-
+    worker._schedule_once()  # история — в такте расписания
+    worker._network_once()  # сетевой такт — только добор
     assert order == ["poll", "top_up"]
+    assert worker.snapshot()["running"] is False
 
 
 def test_worker_swallows_errors(monkeypatch) -> None:
@@ -186,7 +204,7 @@ def test_worker_runs_autoplay_after_topup(monkeypatch) -> None:
 
 
 def test_worker_ensures_amp_when_playing(monkeypatch) -> None:
-    """Каждый такт при живом MPD проверяет/включает усилитель voiceHAT."""
+    """Такт страховки при живом MPD проверяет/включает усилитель voiceHAT."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     calls = []
 
@@ -205,13 +223,9 @@ def test_worker_ensures_amp_when_playing(monkeypatch) -> None:
         fetcher_factory=RecordingFetcher,
         tick_fn=lambda *a, **k: {"added": []},
     )
-    worker.kick()
-    worker.wait_idle(timeout=5)
+    worker._amp_once()
 
     assert calls == [16]  # cfg без gpio -> дефолтный пин 16
-
-    worker.stop()
-    worker.join(timeout=5)
 
 
 def test_worker_skips_amp_when_not_playing(monkeypatch) -> None:
@@ -234,13 +248,9 @@ def test_worker_skips_amp_when_not_playing(monkeypatch) -> None:
         fetcher_factory=RecordingFetcher,
         tick_fn=lambda *a, **k: {"added": []},
     )
-    worker.kick()
-    worker.wait_idle(timeout=5)
+    worker._amp_once()
 
     assert calls == []
-
-    worker.stop()
-    worker.join(timeout=5)
 
 
 # --- расписание объявлений ------------------------------------------------
@@ -290,6 +300,9 @@ def _sched_cfg(tmp_path) -> SimpleNamespace:
             enabled=True,
             list_target=3,
             poll_interval=30.0,
+            schedule_interval=10.0,
+            amp_interval=30.0,
+            consume_interval=30.0,
             catch_up_minutes=15,
         ),
         youtubot=SimpleNamespace(),
@@ -328,7 +341,7 @@ def test_tick_dispatches_weather(monkeypatch, tmp_path) -> None:
         queue,
         scheduler=ScriptedScheduler([[ScheduleEntry("08:00", "weather")]]),
     )
-    worker._tick_once()
+    worker._schedule_once()
     assert queue.spoken == ["Погода: ясно"]
     assert queue.samples == []
 
@@ -343,7 +356,7 @@ def test_tick_dispatches_holiday(monkeypatch, tmp_path) -> None:
         queue,
         scheduler=ScriptedScheduler([[ScheduleEntry("08:35", "holyday")]]),
     )
-    worker._tick_once()
+    worker._schedule_once()
     assert queue.spoken == ["Сегодня праздник"]
 
 
@@ -360,7 +373,7 @@ def test_tick_skips_empty_text(monkeypatch, tmp_path) -> None:
             [[ScheduleEntry("08:00", "weather"), ScheduleEntry("08:01", "holiday")]]
         ),
     )
-    worker._tick_once()
+    worker._schedule_once()
     assert queue.spoken == []
 
 
@@ -374,13 +387,13 @@ def test_tick_dispatches_sample(monkeypatch, tmp_path) -> None:
     worker = _sched_worker(
         cfg, queue, scheduler=ScriptedScheduler([[ScheduleEntry("08:00", "08.mp3")]])
     )
-    worker._tick_once()
+    worker._schedule_once()
     assert queue.samples == [cfg.paths.sounds_dir / "08.mp3"]
     assert queue.spoken == []
 
 
-def test_schedule_dispatched_before_network_before_amp(monkeypatch, tmp_path) -> None:
-    """Порядок такта: расписание → добор → автопродление → усилитель."""
+def test_work_groups_are_independent(monkeypatch, tmp_path) -> None:
+    """Работы разведены: расписание, сеть, усилитель, consume — свои такты."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
     order = []
@@ -405,8 +418,15 @@ def test_schedule_dispatched_before_network_before_amp(monkeypatch, tmp_path) ->
         scheduler=OrderScheduler([[ScheduleEntry("08:00", "weather")]]),
     )
     monkeypatch.setattr(worker, "_ensure_amp", lambda: order.append("amp"))
-    worker._tick_once()
-    assert order == ["schedule", "topup", "autoplay", "amp"]
+    monkeypatch.setattr(worker, "_reassert_consume", lambda: order.append("consume"))
+
+    worker._schedule_once()
+    assert order == ["schedule"]  # сеть/усилитель не участвуют
+    worker._network_once()
+    assert order == ["schedule", "topup", "autoplay"]
+    worker._amp_once()
+    worker._maintenance_once()
+    assert order == ["schedule", "topup", "autoplay", "amp", "consume"]
     assert queue.spoken == ["Погода"]
 
 
@@ -503,7 +523,7 @@ def test_schedule_reparsed_when_file_changes(tmp_path) -> None:
 
 
 def test_raising_dispatcher_does_not_break_tick(monkeypatch, tmp_path) -> None:
-    """Исключение в диспетчере расписания не ломает такт (усилитель всё равно)."""
+    """Исключение в диспетчере не ломает такт и остальные работы."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     order = []
 
@@ -521,12 +541,14 @@ def test_raising_dispatcher_does_not_break_tick(monkeypatch, tmp_path) -> None:
     )
     monkeypatch.setattr(worker, "_ensure_amp", lambda: order.append("amp"))
 
-    worker._tick_once()  # не должно бросить наружу
+    worker._schedule_once()  # не должно бросить наружу
+    worker._network_once()  # сеть живёт своим циклом
+    worker._amp_once()
 
     snapshot = worker.snapshot()
     assert snapshot["running"] is False
     assert snapshot["error"] is None
-    assert order == ["autoplay", "amp"]  # такт дошёл до конца
+    assert order == ["autoplay", "amp"]
 
 
 def test_failing_entry_does_not_stop_others(monkeypatch, tmp_path) -> None:
@@ -548,7 +570,7 @@ def test_failing_entry_does_not_stop_others(monkeypatch, tmp_path) -> None:
             [[ScheduleEntry("08:00", "weather"), ScheduleEntry("08:01", "08.mp3")]]
         ),
     )
-    worker._tick_once()
+    worker._schedule_once()
     assert queue.spoken == []
     assert queue.samples == [cfg.paths.sounds_dir / "08.mp3"]
 
@@ -586,7 +608,7 @@ def test_tick_reasserts_consume_in_playlist_mode(monkeypatch) -> None:
     controller = ConsumeController("playlist")
     worker = _consume_worker(controller)
 
-    worker._tick_once()
+    worker._maintenance_once()
 
     assert controller.calls == 1
     assert worker.snapshot()["error"] is None
@@ -598,7 +620,7 @@ def test_tick_does_not_reassert_consume_in_radio_mode(monkeypatch) -> None:
     controller = ConsumeController("radio")
     worker = _consume_worker(controller)
 
-    worker._tick_once()
+    worker._maintenance_once()
 
     assert controller.calls == 0
     assert worker.snapshot()["error"] is None
@@ -610,7 +632,139 @@ def test_reassert_consume_failure_does_not_break_tick(monkeypatch) -> None:
     controller = ConsumeController("playlist", fail=True)
     worker = _consume_worker(controller)
 
-    worker._tick_once()
+    worker._maintenance_once()
 
     assert controller.calls == 1
     assert worker.snapshot()["error"] is None
+
+
+# --- независимость циклов -------------------------------------------------
+
+def test_schedule_ticks_while_network_hangs(monkeypatch, tmp_path) -> None:
+    """Расписание тикает, пока сетевой такт «висит» на SFTP."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
+    queue = RecordingController()
+    started = threading.Event()
+    blocked = threading.Event()
+    spoken = threading.Event()
+
+    def speak(text):
+        queue.spoken.append(text)
+        spoken.set()
+
+    monkeypatch.setattr(queue, "speak", speak)
+
+    def hanging_tick(cfg, wave, fetcher, q, target):
+        started.set()
+        blocked.wait(timeout=5)
+        return {"added": []}
+
+    cfg = _sched_cfg(tmp_path)
+    cfg.autoplay.schedule_interval = 1.0
+    worker = WaveSyncWorker(
+        cfg,
+        FakeWave(),
+        queue,
+        fetcher_factory=RecordingFetcher,
+        tick_fn=hanging_tick,
+        scheduler=ScriptedScheduler([[ScheduleEntry("08:00", "weather")]]),
+    )
+    worker.kick()  # запускает циклы и будит сетевой такт
+    assert started.wait(2)
+    assert spoken.wait(3)  # расписание не ждёт зависший SFTP
+    assert not blocked.is_set()
+    assert worker._thread is not None and worker._thread.is_alive()
+
+    blocked.set()
+    worker.stop()
+    worker.join(timeout=5)
+    assert queue.spoken == ["Погода"]
+
+
+def test_consume_does_not_wait_for_network(monkeypatch) -> None:
+    """Страховка consume тикает, пока сетевой SFTP-такт «висит»."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    started = threading.Event()
+    blocked = threading.Event()
+    consumed = threading.Event()
+
+    class WatchConsumeController(ConsumeController):
+        def _apply_consume(self):
+            super()._apply_consume()
+            consumed.set()
+
+    def hanging_tick(cfg, wave, fetcher, q, target):
+        started.set()
+        blocked.wait(timeout=5)
+        return {"added": []}
+
+    controller = WatchConsumeController("playlist")
+    worker = WaveSyncWorker(
+        _cfg(consume_interval=1.0),
+        FakeWave(),
+        controller,
+        fetcher_factory=RecordingFetcher,
+        tick_fn=hanging_tick,
+    )
+    worker.kick()
+    assert started.wait(2)
+    assert consumed.wait(3)  # consume не ждёт SFTP
+    assert not blocked.is_set()
+
+    blocked.set()
+    worker.stop()
+    worker.join(timeout=5)
+    assert controller.calls >= 1
+
+
+def test_stop_terminates_all_threads(monkeypatch) -> None:
+    """Остановка воркера завершает все циклы, зарегистрированные в Workers."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    workers = Workers()
+    worker = WaveSyncWorker(
+        _cfg(),
+        FakeWave(),
+        object(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: {"added": []},
+        workers=workers,
+    )
+    worker.start()
+    assert set(workers.alive()) == {
+        "wave-sync",
+        "wave-schedule",
+        "wave-amp",
+        "wave-maintenance",
+    }
+
+    worker.stop()
+    worker.join(timeout=5)
+
+    assert workers.alive() == []
+    assert [t.name for t in worker._threads if t.is_alive()] == []
+
+
+def test_error_in_one_work_does_not_stop_its_loop(monkeypatch, tmp_path) -> None:
+    """Сбой работы логируется, но следующие такты того же цикла выполняются."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    cfg = _sched_cfg(tmp_path)
+    cfg.autoplay.schedule_interval = 1.0
+    worker = _sched_worker(cfg, RecordingController())
+    calls = []
+    recovered = threading.Event()
+
+    def flaky_schedule():
+        calls.append("tick")
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        recovered.set()
+
+    monkeypatch.setattr(worker, "_dispatch_schedule", flaky_schedule)
+    worker.start()
+    assert recovered.wait(4)  # второй такт состоялся после сбоя первого
+    assert len(calls) >= 2
+    assert any(t.name == "wave-schedule" and t.is_alive() for t in worker._threads)
+
+    worker.stop()
+    worker.join(timeout=5)
