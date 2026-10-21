@@ -23,6 +23,8 @@ import wave
 from pathlib import Path
 from typing import Optional
 
+from .audio.pulse import parse_sink_input_by_pid
+
 log = logging.getLogger(__name__)
 
 #: Частота тона (Гц) и параметры WAV по умолчанию.
@@ -92,19 +94,7 @@ def find_player() -> Optional[str]:
 
 def parse_sink_input(text: str, pid: int) -> Optional[int]:
     """Id sink-input процесса ``pid`` из ``pactl list sink-inputs``; иначе ``None``."""
-    import re
-
-    current = None
-    pattern = re.compile(r'application\.process\.id\s*=\s*"?%d"?\s*$' % int(pid))
-    for raw in str(text or "").splitlines():
-        line = raw.strip()
-        match = re.match(r"Sink Input #(\d+)", line)
-        if match:
-            current = int(match.group(1))
-            continue
-        if current is not None and pattern.search(line):
-            return current
-    return None
+    return parse_sink_input_by_pid(text, pid)
 
 
 def make_beep(directory=None) -> Optional["Tone"]:
