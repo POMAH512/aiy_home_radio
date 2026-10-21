@@ -108,7 +108,7 @@ class FakeTTS:
 
         return _Duck()
 
-    def play_file(self, path, duck=False, volume=None):
+    def play_file(self, path, duck=False, volume=None, **kwargs):
         self.ops.append(("play_file", str(path)))
         self.spoken.append((self._last_text, duck, volume))
 
@@ -396,7 +396,7 @@ def test_speak_synthesizes_before_pausing_playlist() -> None:
         order.append(("synthesize", ctrl.mpd.paused))
         return FakeTTS.sample
 
-    def fake_play_file(path, duck=False, volume=None):
+    def fake_play_file(path, duck=False, volume=None, **kwargs):
         order.append(("play_file", ctrl.mpd.paused))
 
     ctrl.tts.synthesize = fake_synthesize
@@ -433,7 +433,7 @@ def test_is_announcing_true_during_speak_and_resets() -> None:
     ctrl = _controller()
     seen = []
 
-    def fake_play_file(path, duck=False, volume=None):
+    def fake_play_file(path, duck=False, volume=None, **kwargs):
         seen.append(ctrl.is_announcing())
 
     ctrl.tts.play_file = fake_play_file
@@ -473,7 +473,7 @@ def test_is_announcing_true_during_play_sample(tmp_path) -> None:
     sample.write_bytes(b"x")
     seen = []
 
-    def fake_play_file(path, duck=False, volume=None):
+    def fake_play_file(path, duck=False, volume=None, **kwargs):
         seen.append(ctrl.is_announcing())
 
     ctrl.tts.play_file = fake_play_file

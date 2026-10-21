@@ -129,7 +129,16 @@ class AudioSession:
                             phrases,
                             synth,
                             lambda path: self._player.play_file(
-                                path, duck=False, volume=volume
+                                path,
+                                duck=False,
+                                volume=volume,
+                                # Фраза — часть последовательности: хвостовой пад
+                                # (1200 мс) и sample_tail_ms здесь не нужны, иначе
+                                # между фразами получается пауза в 1.5 с вместо
+                                # заданных gap_ms. Тишину между фразами задаёт
+                                # run_sequence, а конец объявления — duck.
+                                pad_ms=0,
+                                wait_pad=False,
                             ),
                             gap_ms=gap_ms,
                         )

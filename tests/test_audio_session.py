@@ -126,7 +126,7 @@ class _Player:
     def __init__(self) -> None:
         self.events = []
 
-    def play_file(self, path, duck=False, volume=None) -> None:
+    def play_file(self, path, duck=False, volume=None, **kwargs) -> None:
         self.events.append(("play_file", str(path), duck, volume))
 
 
@@ -170,7 +170,7 @@ def test_session_announcing_visible_during_play() -> None:
     seen = []
 
     class _Player:
-        def play_file(self, path, duck=False, volume=None) -> None:
+        def play_file(self, path, duck=False, volume=None, **kwargs) -> None:
             seen.append(session.is_announcing)
 
     session = AudioSession(
@@ -209,7 +209,7 @@ class _MultiPlayer:
     def ducked(self):
         return self.duck
 
-    def play_file(self, path, duck=False, volume=None) -> None:
+    def play_file(self, path, duck=False, volume=None, **kwargs) -> None:
         self.played.append((path, duck, volume))
 
 
@@ -250,9 +250,9 @@ def test_speak_text_synthesizes_first_phrase_before_pausing() -> None:
 
     original_play = player.play_file
 
-    def play(path, duck=False, volume=None) -> None:
+    def play(path, duck=False, volume=None, **kwargs) -> None:
         order.append(("play", pauser.enters))
-        original_play(path, duck=duck, volume=volume)
+        original_play(path, duck=duck, volume=volume, **kwargs)
 
     player.play_file = play
 
