@@ -7,7 +7,7 @@
   (`snd_rpi_googlevoicehat_soundcard`), единственный sink
   `alsa_output.platform-soc_sound.stereo-fallback`, 48 кГц.
 - Git: тег `known-good-2026-10-20` (коммит с этим файлом), ветка `master`.
-- Тесты: `645 passed`.
+- Тесты: `691 passed`.
 
 ## Аудио-путь сэмплов: ffmpeg → pacat
 
@@ -64,7 +64,6 @@ audio:
   sample_volume: 20
   sink_volume: 100
   duck_level: 0
-  beep_file: data/sounds/beep.mp3
 gpio:
   hold_time: 0.7
   click_window: 0.7
