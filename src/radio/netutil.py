@@ -111,6 +111,7 @@ def retry(
     exceptions: Tuple[Type[BaseException], ...] = (Exception,),
     description: str = "сетевой вызов",
     attempts_for: Optional[Callable[[BaseException], int]] = None,
+    backoff_for: Optional[Callable[[BaseException], float]] = None,
 ) -> T:
     """Повторяет ``fn`` при ошибках с экспоненциальной задержкой.
 
@@ -124,6 +125,8 @@ def retry(
     :param attempts_for: пересчёт числа попыток по типу ошибки (например,
         сетевые ошибки повторяем 3 раза, остальные — 5). Пересчёт идёт после
         каждой неудачи; ``None`` — всегда ``attempts``.
+    :param backoff_for: пересчёт базы задержки по типу ошибки (сетевой обрыв
+        лечится дольше, чем 429). ``None`` — всегда ``backoff``.
     :raises RetryError: если все попытки исчерпаны.
     """
     total = max(1, int(attempts))
@@ -141,7 +144,13 @@ def retry(
                     pass
             if attempt >= total:
                 break
-            delay = float(backoff) ** (attempt - 1)
+            base = float(backoff)
+            if backoff_for is not None:
+                try:
+                    base = max(0.0, float(backoff_for(exc)))
+                except Exception:  # noqa: BLE001 - классификатор не должен ломать retry
+                    base = float(backoff)
+            delay = base ** (attempt - 1)
             log.warning(
                 "%s: попытка %d/%d не удалась (%s), повтор через %.1f с",
                 description,

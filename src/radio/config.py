@@ -175,7 +175,7 @@ class AudioConfig:
     speech_attempts: int = 5
     #: Сколько попыток для сетевых ошибок (DNS, отказ соединения, обрыв):
     #: Wi-Fi может вернуться, но ждать минутами нельзя.
-    speech_network_attempts: int = 3
+    speech_network_attempts: int = 5
     #: Таймаут одной попытки синтеза фразы, сек.
     speech_timeout: float = 8.0
     #: Сигнал при отказе синтеза: файл в ``paths.sounds_dir`` (``None`` — без
@@ -544,7 +544,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         announce_max=max(0, min(100, int(audio_data.get("announce_max", 60)))),
         speech_attempts=max(1, int(audio_data.get("speech_attempts", 5))),
         speech_network_attempts=max(
-            1, int(audio_data.get("speech_network_attempts", 3))
+            1, int(audio_data.get("speech_network_attempts", 5))
         ),
         speech_timeout=max(1.0, float(audio_data.get("speech_timeout", 8.0))),
         error_sound=(

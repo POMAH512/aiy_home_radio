@@ -10,7 +10,13 @@ import pytest
 
 from radio import tts as tts_module
 from radio.config import AudioConfig, NetConfig
-from radio.tts import TTS, TTSError, build_play_command, resolve_player
+from radio.tts import (
+    SPEECH_NETWORK_BACKOFF,
+    TTS,
+    TTSError,
+    build_play_command,
+    resolve_player,
+)
 
 
 class _Clock:
@@ -1717,24 +1723,29 @@ def test_speak_forwards_wait_pad(tmp_path, monkeypatch) -> None:
 # --- политика повторов синтеза и сигнал отказа -----------------------------
 
 def test_speech_retry_policy_network_vs_other(tmp_path) -> None:
-    """Сеть — 3 попытки, обычные сбои — 5, таймаут попытки 8 с."""
+    """Попыток 5 у всех, но сетевым даём более длинные паузы."""
     import socket
 
     engine = TTS(
         AudioConfig(
-            speech_attempts=5, speech_network_attempts=3, speech_timeout=8.0
+            speech_attempts=5, speech_network_attempts=5, speech_timeout=8.0
         ),
         tmp_path,
-        NetConfig(),
+        NetConfig(backoff=1.0),
     )
-    attempts, attempts_for, timeout = engine._speech_retry_policy()
+    attempts, attempts_for, timeout, backoff_for = engine._speech_retry_policy()
 
     assert attempts == 5
     assert timeout == 8.0
-    assert attempts_for(socket.gaierror(-2, "Name or service not known")) == 3
-    assert attempts_for(ConnectionRefusedError(111, "refused")) == 3
+    assert attempts_for(socket.gaierror(-2, "Name or service not known")) == 5
+    assert attempts_for(ConnectionRefusedError(111, "refused")) == 5
     assert attempts_for(TimeoutError("8 с")) == 5
     assert attempts_for(ValueError("429")) == 5
+    # Сеть ждёт дольше: 1.5/2.25/3.4/5.1 с против 1/1/1/1 у обычных сбоев.
+    assert backoff_for(ConnectionRefusedError(111, "refused")) == pytest.approx(
+        SPEECH_NETWORK_BACKOFF
+    )
+    assert backoff_for(TimeoutError("8 с")) == pytest.approx(1.0)
 
 
 def test_error_sound_path_is_none_when_missing(tmp_path) -> None:

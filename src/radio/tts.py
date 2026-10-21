@@ -93,6 +93,10 @@ CACHE_TRIM_INTERVAL = 300.0
 #: Устаревшее имя порога: раньше кешировались только короткие фразы.
 SHORT_PHRASE_MAX_LEN = 40
 
+#: База задержки между попытками для СЕТЕВОГО сбоя: обрыв Wi-Fi лечится дольше,
+#: чем 429/5xx. 1.5 с даёт паузы 1.5/2.25/3.4/5.1 — около 12 с на пять попыток.
+SPEECH_NETWORK_BACKOFF = 1.5
+
 
 def should_cache(text: str) -> bool:
     """Кешировать ли фразу: да для любой непустой не длиннее :data:`CACHE_MAX_LEN`.
@@ -246,13 +250,14 @@ class TTS:
             target = None
             tmp_path = Path(name)
 
-        attempts, attempts_for, timeout = self._speech_retry_policy()
+        attempts, attempts_for, timeout, backoff_for = self._speech_retry_policy()
         try:
             netutil.retry(
                 lambda: self._synthesize_attempt(text, lang, tmp_path),
                 attempts=attempts,
                 attempts_for=attempts_for,
                 backoff=self.net.backoff,
+                backoff_for=backoff_for,
                 timeout=timeout,
                 description="синтез gTTS",
             )
@@ -351,17 +356,24 @@ class TTS:
             log.info("TTS: медленная озвучка %.2f с (%r)", total, text)
 
     def _speech_retry_policy(self):
-        """Попытки и таймаут для синтеза ОДНОЙ фразы.
+        """Попытки, таймаут и задержки для синтеза ОДНОЙ фразы.
 
-        Обычные сбои (таймаут, 429, 5xx) — ``audio.speech_attempts`` (5):
-        сервис может «отдышаться». Сетевые (DNS/отказ/обрыв) —
-        ``audio.speech_network_attempts`` (3): Wi-Fi может вернуться, но ждать
-        минутами нельзя. Таймаут одной попытки — ``audio.speech_timeout``
-        (8 с), а не общий ``net.timeout``.
+        Попыток — ``audio.speech_attempts`` (5) на любой тип сбоя. Разница
+        только в паузах: обычный сбой (таймаут, 429, 5xx) лечится одной
+        секундой, сетевой обрыв (DNS/отказ/обрыв Wi-Fi) — дольше, поэтому база
+        задержки у него ``SPEECH_NETWORK_BACKOFF`` (1.5 с, до ~5 с между
+        попытками, всего ~12 с ожидания). ``audio.speech_network_attempts``
+        ограничивает сетевые попытки отдельно, если понадобится сдаваться
+        раньше. Таймаут одной попытки — ``audio.speech_timeout`` (8 с), а не
+        общий ``net.timeout``.
         """
         attempts = max(1, int(getattr(self.audio, "speech_attempts", 5) or 5))
         network_attempts = max(
-            1, int(getattr(self.audio, "speech_network_attempts", 3) or 3)
+            1,
+            int(
+                getattr(self.audio, "speech_network_attempts", None)
+                or attempts
+            ),
         )
         timeout = float(getattr(self.audio, "speech_timeout", 8.0) or 8.0)
 
@@ -369,7 +381,13 @@ class TTS:
             """Сколько попыток дать этому типу ошибки."""
             return network_attempts if netutil.is_network_error(exc) else attempts
 
-        return attempts, attempts_for, timeout
+        def backoff_for(exc: BaseException) -> float:
+            """База экспоненциальной паузы для этого типа ошибки."""
+            if netutil.is_network_error(exc):
+                return SPEECH_NETWORK_BACKOFF
+            return float(getattr(self.net, "backoff", 1.0) or 1.0)
+
+        return attempts, attempts_for, timeout, backoff_for
 
     @property
     def error_sound_path(self) -> Optional[Path]:
