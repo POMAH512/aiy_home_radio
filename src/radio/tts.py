@@ -34,8 +34,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set
 
 from . import netutil
-from .audio.duration import DurationCache
 from .audio.ducking import SharedDuck
+from .audio.duration import DurationCache
 from .audio.errors import TTSError
 from .audio.mixer import PulseMixer
 from .audio.pacat import (

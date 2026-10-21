@@ -7,8 +7,6 @@ import sys
 import time
 from types import SimpleNamespace
 
-import pytest
-
 _END = "MediaPlayerEndReached"
 _ERROR = "MediaPlayerEncounteredError"
 

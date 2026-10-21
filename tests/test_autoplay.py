@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
-from radio.autoplay import Autoplay, is_user_paused, set_user_paused
+from radio.autoplay import Autoplay, set_user_paused
 from radio.control import SOURCE_PLAYLIST, SOURCE_RADIO
 
 

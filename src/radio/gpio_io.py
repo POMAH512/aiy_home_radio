@@ -36,10 +36,9 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from . import led
-from . import logsetup
+from . import led, logsetup
 from . import stations as station_catalog
 from .audio.beep import BeepService
 from .config import GPIOConfig
@@ -690,8 +689,8 @@ def run(
 
     ``iterations``/``sleep`` нужны только тестам (не «крутиться» вечно).
     """
-    from .control import RadioController
     from .config import load_config
+    from .control import RadioController
 
     app_config = app_config or load_config()
     gpio_config = config or app_config.gpio

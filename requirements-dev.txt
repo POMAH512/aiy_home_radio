@@ -1,0 +1,7 @@
+# Development / CI-only tooling (not needed on the Raspberry Pi itself).
+# Versions must stay compatible with Python 3.9 (target runtime on the Pi).
+
+# pytest 8.x is the last line supporting Python 3.9 (9.x requires >=3.10).
+pytest==8.4.2
+# Pinned to the version the lint configuration was validated against.
+ruff==0.17.1

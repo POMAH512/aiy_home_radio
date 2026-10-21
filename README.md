@@ -1,5 +1,7 @@
 # aiy_home_radio
 
+[![CI](https://github.com/POMAH512/aiy_home_radio/actions/workflows/ci.yml/badge.svg)](https://github.com/POMAH512/aiy_home_radio/actions/workflows/ci.yml)
+
 Софт управления «интернет-радио» на Raspberry Pi 3: веб-интерфейс (Flask,
 порт 8083), аудио-движок MPD (`python-mpd2`, вывод через PulseAudio на звуковую
 карту voiceHAT), интернет-радиостанции, погода (Open-Meteo), праздники и дни
@@ -28,10 +30,12 @@
 
 ## Рабочая конфигурация
 
-Состояние, проверенное на устройстве 20.10.2026 (тег `known-good-2026-10-20`):
-сэмплы идут `ffmpeg → pacat` (0 провалов против 7–16 у libvlc), буфер
-PulseAudio 500 мс, `sample_latency_ms: 500`, писк кнопки +40 к громкости плеера.
-Замеры, ключевые значения конфига и порядок отката — `docs/WORKING.md`.
+Состояние, проверенное на устройстве 21.10.2026 (тег `known-good-2026-10-20` как
+точка отката): сэмплы идут `ffmpeg → pacat` (0 провалов против 7–16 у libvlc),
+латентность зафиксирована на 200 мс (`sample_latency_ms: 200` и
+`default-fragments = 8` в `daemon.conf`), объявление пишется одним процессом
+`pacat` в один PCM-поток. Замеры, ключевые значения конфига и порядок отката —
+`docs/WORKING.md`, устройство системы — `docs/ARCHITECTURE.md`.
 
 ## Структура
 
@@ -60,12 +64,27 @@ tests/                 pytest для логических модулей
 
 ## Установка (на Raspberry Pi)
 
+Raspberry Pi OS (Buster и новее), Python 3.9+, звуковая карта voiceHAT.
+
 ```bash
-cd /home/pi/radio
+git clone https://github.com/POMAH512/aiy_home_radio.git ~/radio
+cd ~/radio
+sh deploy/install.sh
+```
+
+Скрипт ставит системные пакеты (mpd, ffmpeg, pulseaudio, alsa-utils, venv),
+создаёт `.venv`, копирует и включает user-юниты из `deploy/systemd/`, создаёт
+`config.yaml` из `config.example.yaml` (дальше нужно заполнить координаты
+погоды, доступ к youtubot и т.п.) и каталоги данных. Пути в юнитах
+переписываются под фактический каталог чекаута, поэтому установка не обязана
+жить в `/home/pi/radio`.
+
+Вручную (если нужен контроль над каждым шагом):
+
+```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp config.example.yaml config.yaml
-# заполнить config.yaml: координаты погоды, доступ к youtubot и т.п.
 mkdir -p library data/voice_cache data/sounds data/schedule
 ```
 
@@ -262,14 +281,24 @@ nashe-radio | Наше Радио | http://nashe1.hostingradio.ru/nashe-128.mp3 
 `min(100, громкость MPD + audio.announce_headroom)`. При `boot.silent: true`
 эфир после загрузки молчит (флаг `user_paused`), пока не нажать «play».
 
-## Тесты
+## Тесты и качество
 
 ```bash
-pip install pytest
-PYTHONPATH=src python -m pytest
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest      # конфиг pytest в pyproject.toml (pythonpath = src)
+python -m ruff check .
 ```
 
-Тесты покрывают только «чистую» логику (без MPD, сети и GPIO).
+786 тестов: логика (расписание, погода, праздники, плейлист, MPD-обёртки,
+конфиг), контракты аудио-цепочки (один PCM-поток на объявление, дедлайны
+записи и закрытия, восстановление громкости) и веб-маршруты. Внешние
+зависимости (MPD, PulseAudio, сеть, GPIO) в тестах подменены фейками, поэтому
+набор идёт без устройства. Те же команды гоняет CI (`.github/workflows/ci.yml`)
+на Python 3.9 и 3.12.
+
+## Лицензия
+
+MIT — см. `LICENSE`.
 
 ## Безопасность
 

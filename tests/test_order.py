@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from radio import wave_store
 from radio import order as order_module
+from radio import wave_store
 from radio.order import (
     disk_first_titles,
     disk_known_titles,
@@ -389,7 +389,6 @@ def test_playable_tail_counts_only_resolvable(tmp_path) -> None:
 
 def test_playable_tail_respects_cursor(tmp_path) -> None:
     """``playable_tail`` смотрит от текущего курсора, а не с начала волны."""
-    cfg = make_config(tmp_path)
     wave = WaveState(tmp_path / "ws.json")
     wave.set_wave("s", ["Alpha", "Beta"])
     wave.advance(1)

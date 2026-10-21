@@ -198,7 +198,7 @@ def test_beep_file_is_ignored_with_warning(tmp_path, caplog) -> None:
     beep = tmp_path / "beep.mp3"
     beep.write_bytes(b"x")
     with caplog.at_level(logging.WARNING):
-        ctrl = RadioController(Config(audio=AudioConfig(beep_file=beep)))
+        RadioController(Config(audio=AudioConfig(beep_file=beep)))
     assert any("beep_file" in rec.message for rec in caplog.records)
 
 

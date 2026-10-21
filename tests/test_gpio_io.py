@@ -15,7 +15,9 @@ from typing import Optional
 
 import pytest
 
-from radio import gpio_io, led as led_mod, stations as station_catalog
+from radio import gpio_io
+from radio import led as led_mod
+from radio import stations as station_catalog
 from radio.config import (
     PROJECT_ROOT,
     RAMP_PHASES,
@@ -24,7 +26,6 @@ from radio.config import (
     _build_config,
 )
 from radio.gpio_io import GESTURES, GestureController
-
 
 # --- фиктивное «железо» ---------------------------------------------------
 

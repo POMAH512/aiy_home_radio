@@ -5,7 +5,6 @@ from __future__ import annotations
 from radio import wave_store
 from radio.wave import WaveState
 
-
 # --- wave_store (dict helpers) -------------------------------------------
 
 def test_wave_read_empty() -> None:

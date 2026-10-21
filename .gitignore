@@ -39,3 +39,11 @@ downloads/
 .idea/
 Thumbs.db
 desktop.ini
+# coverage / misc
+.coverage
+htmlcov/
+.env
+*.bak
+*.orig
+*.rej
+.DS_Store

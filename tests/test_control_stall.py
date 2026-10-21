@@ -13,7 +13,6 @@ from radio.config import Config, MPDConfig, PathsConfig
 from radio.control import SOURCE_PLAYLIST, RadioController
 from radio.mpdctl import MPDBusyError, MPDController
 
-
 # --- 1. _skip_playlist атомарен (одна секция locked) ---------------------
 
 class LockLogMPD:

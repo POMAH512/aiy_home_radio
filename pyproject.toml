@@ -1,0 +1,63 @@
+# Tool configuration only: this project is deployed as a source tree
+# (src-layout, no packaging / build backend).
+
+[tool.ruff]
+# 3.9 is the target runtime (Raspberry Pi OS); keep syntax py39-compatible.
+target-version = "py39"
+line-length = 88
+
+exclude = [
+    ".bzr",
+    ".direnv",
+    ".eggs",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".ipynb_checkpoints",
+    ".mypy_cache",
+    ".nox",
+    ".pants.d",
+    ".pyenv",
+    ".pytest_cache",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".tox",
+    ".venv",
+    ".vscode",
+    "__pypackages__",
+    "_build",
+    "buck-out",
+    "build",
+    "dist",
+    "node_modules",
+    "site-packages",
+    "venv",
+    # Generated at runtime by the application (voice cache, logs, MPD state).
+    "data",
+]
+
+[tool.ruff.lint]
+# Deliberately narrow: bug-catchers only (syntax errors, undefined names,
+# bad comparisons) plus import sorting. Stylistic/modernization rules
+# (UP, SIM, BLE, ...) are intentionally not enabled: the codebase is
+# legacy Python 3.9 code and rewriting it is out of scope.
+select = [
+    "E9",   # syntax / IO errors (E902, ...)
+    "F63",  # invalid comparison / assertion
+    "F7",   # syntax errors in statements
+    "F82",  # undefined names
+    "F",    # pyflakes: unused imports/vars, redefinitions, ...
+    "I",    # isort: import order
+]
+
+[tool.ruff.lint.per-file-ignores]
+# tts.py deliberately re-exports player helpers from radio.audio.pacat so
+# that existing imports (`from radio.tts import build_pacat_command`, ...)
+# keep working for tools and tests. Those imports look unused to pyflakes.
+"src/radio/tts.py" = ["F401"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Make `pytest` work from a fresh checkout / CI without PYTHONPATH.
+pythonpath = ["src"]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from radio.config import Config, PROJECT_ROOT, WebConfig, load_config
+from radio.config import PROJECT_ROOT, Config, WebConfig, load_config
 
 
 def test_defaults_when_file_missing(tmp_path) -> None:

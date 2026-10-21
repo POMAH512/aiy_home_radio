@@ -119,7 +119,8 @@ class MPDController:
         как есть. Любую другую ошибку (обрыв, таймаут, рассинхрон протокола) считаем
         потерей соединения: закрываем сокет и переподключаемся, повторяя вызов.
         """
-        from mpd import CommandError, ConnectionError as MPDConnectionError
+        from mpd import CommandError
+        from mpd import ConnectionError as MPDConnectionError
 
         with self._lock:
             last: Optional[Exception] = None
