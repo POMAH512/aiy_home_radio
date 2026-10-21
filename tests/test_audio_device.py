@@ -53,7 +53,7 @@ def test_stream_command_uses_same_rule() -> None:
 def test_tts_sample_pipeline_uses_config_sink(tmp_path, monkeypatch) -> None:
     media = tmp_path / "phrase.mp3"
     media.write_bytes(b"x")
-    engine = TTS(AudioConfig(sink=SINK, sample_player="ffmpeg"), tmp_path)
+    engine = TTS(AudioConfig(sink=SINK), tmp_path)
     seen = []
 
     def fake_run(ffmpeg_command, pacat_command, timeout=None):

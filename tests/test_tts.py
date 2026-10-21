@@ -97,57 +97,7 @@ def _commands(monkeypatch) -> list:
     return seen
 
 
-# --- VLC-движок: по умолчанию считаем недоступным -------------------------
-
-class _UnavailableVlc:
-    """Заглушка VLC-плеера: недоступен (тесты идут прежним ffmpeg-путём)."""
-
-    def __init__(self, *args, **kwargs) -> None:
-        self.error = "нет libvlc"
-
-    def available(self) -> bool:
-        return False
-
-    def play(self, *args, **kwargs) -> bool:
-        return False
-
-    def stop(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-
-@pytest.fixture(autouse=True)
-def _no_real_vlc(monkeypatch):
-    """Тесты не зависят от того, установлен ли python-vlc на машине."""
-    monkeypatch.setattr(tts_module, "VlcSamplePlayer", _UnavailableVlc)
-
-
-class _FakeVlc:
-    """Фейковый VLC-плеер: пишет вызовы и возвращает заданный результат."""
-
-    def __init__(self, ok: bool = True) -> None:
-        self.ok = ok
-        self.calls = []
-        self.error = None
-
-    def available(self) -> bool:
-        return True
-
-    def play(self, path, volume=None, timeout=10.0) -> bool:
-        self.calls.append((Path(path), volume, timeout))
-        return self.ok
-
-    def stop(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-
-
-# --- выбор плеера --------------------------------------------------------
+# --- выбор плеера (проверка готовности в radio.init) ---------------------
 
 def test_resolve_player_auto_prefers_ffmpeg(monkeypatch) -> None:
     """В режиме auto первым выбирается ffmpeg (pulse-вывод дожимает буфер)."""
@@ -362,7 +312,7 @@ def test_build_play_command_ffmpeg_writes_pcm_to_stdout() -> None:
 
 def test_build_pacat_command_latency() -> None:
     """``pacat`` читает сырой PCM; ``--latency-msec`` только при N > 0."""
-    from radio.tts import build_pacat_command
+    from radio.audio.pacat import build_pacat_command
 
     base = [
         "pacat", "--playback", "--raw", "--format=s16le",
@@ -376,7 +326,7 @@ def test_build_pacat_command_latency() -> None:
 
 def test_build_sample_pipeline_pairs_ffmpeg_with_pacat() -> None:
     """Пара команд: ffmpeg в stdout, pacat с латентностью из аргумента."""
-    from radio.tts import build_sample_pipeline
+    from radio.audio.pacat import build_sample_pipeline
 
     path = Path("/tmp/a.mp3")
     ffmpeg_command, pacat_command = build_sample_pipeline(path, latency_ms=300)
@@ -386,141 +336,27 @@ def test_build_sample_pipeline_pairs_ffmpeg_with_pacat() -> None:
     assert pacat_command[-2:] == ["--latency-msec", "300"]
 
 
-def test_pulse_device_helper() -> None:
-    """Прямая проверка хелпера _pulse_device."""
-    from radio.tts import _pulse_device
-
-    assert _pulse_device(None) == "default"
-    assert _pulse_device("") == "default"
-    assert _pulse_device("@DEFAULT_SINK@") == "default"
-    assert _pulse_device("alsa_output.platform-soc_sound.stereo-fallback") == (
-        "alsa_output.platform-soc_sound.stereo-fallback"
-    )
-
-
-# --- лимит проигрывания (включает хвостовой пад) -------------------------
-
-def _stub_duration(monkeypatch, value) -> None:
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _path: value)
-
-
-def test_playback_timeout_includes_pad(monkeypatch) -> None:
-    """Известная длительность → duration + margin + pad (пад учтён)."""
+def test_build_play_command_rejects_native_players() -> None:
+    """ffplay/paplay/aplay больше не путь воспроизведения: только ffmpeg."""
     path = Path("/tmp/a.mp3")
-    _stub_duration(monkeypatch, 18.0)
-
-    assert tts_module.playback_timeout(path, 30.0) == 18.0 + 5.0 + 1.2
-    assert tts_module.playback_timeout(path, 30.0, pad_ms=0) == 18.0 + 5.0 + 0.0
-    assert tts_module.playback_timeout(path, 30.0, pad_ms=2000) == 18.0 + 5.0 + 2.0
-
-
-def test_playback_timeout_never_below_duration_plus_margin(monkeypatch) -> None:
-    """Лимит НИКОГДА не меньше duration + margin (пад только увеличивает)."""
-    path = Path("/tmp/a.mp3")
-    _stub_duration(monkeypatch, 18.0)
-
-    for pad in (None, 0, 3000, 9000):
-        assert tts_module.playback_timeout(path, 30.0, pad_ms=pad) >= 18.0 + 5.0
-
-
-def test_playback_timeout_never_kills_long_phrase(monkeypatch) -> None:
-    """Длинная фраза: лимит не урезается ``cap`` (иначе хвост обрезался бы)."""
-    path = Path("/tmp/long.mp3")
-    _stub_duration(monkeypatch, 120.0)
-
-    timeout = tts_module.playback_timeout(path, 30.0)
-
-    assert timeout >= 120.0 + 5.0          # не меньше duration + margin
-    assert timeout == 120.0 + 5.0 + 1.2    # и включает пад
-
-
-def test_playback_timeout_unknown_duration_returns_cap(monkeypatch) -> None:
-    """Неизвестная длительность → щедрый таймаут (cap), не меньше минимума."""
-    path = Path("/tmp/unknown.mp3")
-    _stub_duration(monkeypatch, None)
-
-    assert tts_module.playback_timeout(path, 30.0) == 30.0
-    # Без явного cap берётся щедрый дефолт.
-    assert tts_module.playback_timeout(path) == tts_module._PLAY_TIMEOUT_CAP
-    assert tts_module._PLAY_TIMEOUT_CAP >= 120.0
-    # Совсем маленький/нулевой cap поднимается до минимума.
-    assert tts_module.playback_timeout(path, 0) == tts_module._PLAY_TIMEOUT_CAP
-    assert tts_module.playback_timeout(path, 1.0) == tts_module._PLAY_TIMEOUT_MIN
-
-
-def test_build_play_command_ffplay() -> None:
-    """Базовый ffplay без громкости (явный плеер — команда прежняя)."""
-    path = Path("/tmp/a.mp3")
-    command = build_play_command("ffplay", path)
-    assert command == ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", str(path)]
-
-
-def test_build_play_command_ffplay_with_volume() -> None:
-    """ffplay с явной громкостью (и клампом 0..100)."""
-    path = Path("/tmp/a.mp3")
-    command = build_play_command("ffplay", path, volume=80)
-    assert command[:5] == ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]
-    assert "-volume" in command and "80" in command
-    assert command[-1] == str(path)
-    assert "100" in build_play_command("ffplay", path, volume=250)
-
-
-def test_build_play_command_paplay_and_aplay() -> None:
-    """Команды для paplay и aplay."""
-    path = Path("/tmp/a.mp3")
-    assert build_play_command("paplay", path) == ["paplay", str(path)]
-    assert build_play_command("aplay", path) == ["aplay", "-q", str(path)]
+    for player in ("ffplay", "paplay", "aplay"):
+        with pytest.raises(ValueError):
+            build_play_command(player, path)
 
 
 # --- воспроизведение -----------------------------------------------------
 
-def test_play_file_uses_vlc_when_configured(tmp_path, monkeypatch) -> None:
-    """``sample_player=vlc``: играет VLC, ffmpeg-команда не собирается."""
+def test_play_file_builds_ffmpeg_pacat_pipeline(tmp_path, monkeypatch) -> None:
+    """play_file всегда строит пару ``ffmpeg | pacat`` (PCM в stdout)."""
     media = tmp_path / "phrase.mp3"
     media.write_bytes(b"x")
-    fake = _FakeVlc(ok=True)
-    monkeypatch.setattr(tts_module, "VlcSamplePlayer", lambda: fake)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
-
-    def boom(*args, **kwargs):
-        raise AssertionError("ffmpeg-путь не должен вызываться при VLC")
-
-    monkeypatch.setattr(tts_module, "build_play_command", boom)
-    monkeypatch.setattr(tts_module, "resolve_player", boom)
-    monkeypatch.setattr(tts_module.subprocess, "Popen", boom)
-
-    clock = _Clock()
-    monkeypatch.setattr(tts_module, "time", clock)
-
-    engine = TTS(AudioConfig(sample_player="vlc", sample_tail_ms=250), tmp_path)
-    engine.play_file(media, volume=40)
-
-    assert fake.calls == [(media, 40, pytest.approx(7.0))]  # duration + 5 с
-    assert clock.slept == [pytest.approx(0.25)]  # sample_tail_ms
-
-
-def test_play_file_uses_ffmpeg_when_configured(tmp_path, monkeypatch) -> None:
-    """``sample_player=ffmpeg``: VLC не создаётся, строится ffmpeg|pacat."""
-    media = tmp_path / "phrase.mp3"
-    media.write_bytes(b"x")
-    created = []
-
-    class _SpyVlc(_FakeVlc):
-        def __init__(self) -> None:
-            created.append(self)
-            super().__init__()
-
-    monkeypatch.setattr(tts_module, "VlcSamplePlayer", _SpyVlc)
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 5.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
 
     seen = _commands(monkeypatch)
 
-    engine = TTS(AudioConfig(sample_player="ffmpeg"), tmp_path)
+    engine = TTS(AudioConfig(), tmp_path)
     engine.play_file(media)
 
-    assert created == []  # VLC-плеер не создавался
     assert [command[0] for command in seen] == ["ffmpeg", "pacat"]
     assert seen[0][-1] == "-"
 
@@ -529,15 +365,11 @@ def test_play_file_ffmpeg_pipeline_latency_from_config(tmp_path, monkeypatch) ->
     """``audio.sample_latency_ms`` попадает в ``pacat --latency-msec``."""
     media = tmp_path / "phrase.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 5.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
 
     seen = _commands(monkeypatch)
 
-    engine = TTS(
-        AudioConfig(sample_player="ffmpeg", sample_latency_ms=350), tmp_path
-    )
+    engine = TTS(AudioConfig(sample_latency_ms=350), tmp_path)
     engine.play_file(media)
 
     pacat_command = seen[1]
@@ -550,7 +382,6 @@ def test_play_file_ffmpeg_probes_duration_once(tmp_path, monkeypatch) -> None:
     media = tmp_path / "phrase.mp3"
     media.write_bytes(b"x")
     probes = []
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
     monkeypatch.setattr(
         tts_module,
         "_ffprobe_duration",
@@ -558,7 +389,7 @@ def test_play_file_ffmpeg_probes_duration_once(tmp_path, monkeypatch) -> None:
     )
     _commands(monkeypatch)
 
-    engine = TTS(AudioConfig(sample_player="ffmpeg"), tmp_path)
+    engine = TTS(AudioConfig(), tmp_path)
     engine.play_file(media)
 
     assert len(probes) == 1
@@ -568,109 +399,20 @@ def test_play_file_ffmpeg_pipeline_without_latency(tmp_path, monkeypatch) -> Non
     """``sample_latency_ms=0`` — ``--latency-msec`` не передаётся."""
     media = tmp_path / "phrase.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 5.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
 
     seen = _commands(monkeypatch)
 
-    engine = TTS(
-        AudioConfig(sample_player="ffmpeg", sample_latency_ms=0), tmp_path
-    )
+    engine = TTS(AudioConfig(sample_latency_ms=0), tmp_path)
     engine.play_file(media)
 
     assert "--latency-msec" not in seen[1]
-
-
-def test_play_file_falls_back_when_vlc_unavailable(tmp_path, monkeypatch) -> None:
-    """VLC выбран, но недоступен (нет libvlc) — работает ffmpeg с падом."""
-    media = tmp_path / "phrase.mp3"
-    media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 5.0)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
-
-    seen = _commands(monkeypatch)
-
-    engine = TTS(AudioConfig(sample_player="vlc"), tmp_path)
-    assert engine._vlc is None
-
-    engine.play_file(media)
-
-    ffmpeg_command = next(c for c in seen if c[0] == "ffmpeg")
-    filters = ffmpeg_command[ffmpeg_command.index("-af") + 1]
-    assert "apad=pad_len=" in filters
-
-
-def test_vlc_ducking_removed_only_after_tail(tmp_path, monkeypatch) -> None:
-    """Ducking снимается после возврата VLC и хвостовой тишины, не раньше."""
-    import contextlib
-
-    media = tmp_path / "phrase.mp3"
-    media.write_bytes(b"x")
-    events = []
-    clock = _Clock()
-    monkeypatch.setattr(tts_module, "time", clock)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
-
-    class _EventVlc(_FakeVlc):
-        def play(self, path, volume=None, timeout=10.0) -> bool:
-            events.append("play")
-            return True
-
-    monkeypatch.setattr(tts_module, "VlcSamplePlayer", _EventVlc)
-
-    engine = TTS(AudioConfig(sample_player="vlc", sample_tail_ms=250), tmp_path)
-    monkeypatch.setattr(
-        clock,
-        "sleep",
-        lambda seconds: (events.append("sleep"), setattr(clock, "t", clock.t + seconds)),
-    )
-
-    @contextlib.contextmanager
-    def fake_ducked():
-        events.append("duck")
-        try:
-            yield
-        finally:
-            events.append("unduck")
-
-    monkeypatch.setattr(engine, "_ducked", fake_ducked)
-    engine.play_file(media, duck=True)
-
-    assert events == ["duck", "play", "sleep", "unduck"]
-
-
-def test_play_file_uses_resolved_player_and_timeout(tmp_path, monkeypatch) -> None:
-    """play_file запускает выбранный плеер с ограничением времени."""
-    media = tmp_path / "jingle.mp3"
-    media.write_bytes(b"fake")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _path, _cap, **_kw: 7.5)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
-
-    calls = {}
-
-    def fake_run(command, **kwargs):
-        calls["command"] = command
-        calls["kwargs"] = kwargs
-        return None
-
-    _patch_player(monkeypatch, fake_run)
-    engine = TTS(AudioConfig(), tmp_path)
-    engine.play_file(media)
-
-    assert calls["command"][0] == "ffplay"
-    assert calls["command"][-1] == str(media)
-    assert calls["kwargs"]["timeout"] == 7.5
 
 
 def test_pipeline_connects_ffmpeg_stdout_to_pacat_stdin(tmp_path, monkeypatch) -> None:
     """PIPE ffmpeg.stdout → pacat.stdin закрывается в родителе, оба дожидаются."""
     media = tmp_path / "a.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _path, _cap, **_kw: 5.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
 
     procs = []
@@ -684,7 +426,7 @@ def test_pipeline_connects_ffmpeg_stdout_to_pacat_stdin(tmp_path, monkeypatch) -
 
     monkeypatch.setattr(tts_module.subprocess, "Popen", factory)
 
-    engine = TTS(AudioConfig(sample_player="ffmpeg"), tmp_path)
+    engine = TTS(AudioConfig(), tmp_path)
     engine.play_file(media)
 
     assert [p.command[0] for p in procs] == ["ffmpeg", "pacat"]
@@ -697,8 +439,6 @@ def test_play_file_waits_sample_tail_after_pipeline(tmp_path, monkeypatch) -> No
     """ffmpeg|pacat: после завершения обоих процессов ждём ``sample_tail_ms``."""
     media = tmp_path / "a.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 10.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
 
     clock = _Clock()
@@ -719,8 +459,6 @@ def test_play_file_no_tail_when_disabled(tmp_path, monkeypatch) -> None:
     """``sample_tail_ms=0`` — после пайплайна не спим."""
     media = tmp_path / "a.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 10.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
 
     clock = _Clock()
@@ -737,61 +475,6 @@ def test_play_file_no_tail_when_disabled(tmp_path, monkeypatch) -> None:
     assert clock.slept == []
 
 
-def test_play_file_no_wait_when_duration_unknown(tmp_path, monkeypatch) -> None:
-    """Неизвестная длительность (нет ffprobe) — старый путь не ждёт вовсе."""
-    media = tmp_path / "a.mp3"
-    media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "paplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 10.0)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
-
-    clock = _Clock()
-    monkeypatch.setattr(tts_module, "time", clock)
-
-    _patch_player(monkeypatch, lambda command, **kw: None)
-
-    engine = TTS(AudioConfig(play_pad_ms=1500), tmp_path)
-    engine.play_file(media)
-
-    assert clock.slept == []
-
-
-def test_play_file_waits_even_on_error(tmp_path, monkeypatch) -> None:
-    """При ошибке плеера всё равно дожидаемся конца (finally) и пробрасываем."""
-    import subprocess
-
-    media = tmp_path / "a.mp3"
-    media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "paplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 10.0)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
-
-    clock = _Clock()
-    monkeypatch.setattr(tts_module, "time", clock)
-
-    def fake_run(command, **kwargs):
-        clock.t += 0.5
-        raise subprocess.CalledProcessError(1, command)
-
-    _patch_player(monkeypatch, fake_run)
-
-    engine = TTS(AudioConfig(play_pad_ms=1500), tmp_path)
-    with pytest.raises(TTSError):
-        engine.play_file(media)
-
-    assert clock.slept == [pytest.approx(3.0)]
-
-
-def test_play_file_raises_without_player(tmp_path, monkeypatch) -> None:
-    """Без доступного плеера поднимается TTSError."""
-    media = tmp_path / "beep.mp3"
-    media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: None)
-    engine = TTS(AudioConfig(), tmp_path)
-    with pytest.raises(TTSError):
-        engine.play_file(media)
-
-
 def test_play_file_missing_file(tmp_path) -> None:
     """Отсутствующий файл — TTSError."""
     engine = TTS(AudioConfig(), tmp_path)
@@ -800,125 +483,21 @@ def test_play_file_missing_file(tmp_path) -> None:
 
 
 def test_play_file_timeout_raises_tts_error(tmp_path, monkeypatch) -> None:
-    """Превышение лимита превращается в TTSError (никогда не висим)."""
-    import subprocess
-
+    """Ошибка пайплайна (лимит) превращается в TTSError."""
     media = tmp_path / "long.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _path, _cap, **_kw: 1.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
 
-    def fake_run(command, **kwargs):
-        raise subprocess.TimeoutExpired(command, 1.0)
+    def boom(*args, **kwargs):
+        raise TTSError("Проигрывание превысило лимит")
 
-    _patch_player(monkeypatch, fake_run)
+    monkeypatch.setattr(tts_module, "run_pipeline", boom)
     engine = TTS(AudioConfig(), tmp_path)
     with pytest.raises(TTSError):
         engine.play_file(media)
 
 
 # --- громкость объявления ------------------------------------------------
-
-def test_play_file_waits_pad_after_successful_drain(
-    tmp_path, monkeypatch, caplog
-) -> None:
-    """После успешного дренажа пад всё равно добирается: итог duration + pad."""
-    media = tmp_path / "phrase.mp3"
-    media.write_bytes(b"x")
-    clock = _Clock(1000.0)
-    monkeypatch.setattr(tts_module, "time", clock)
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "paplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda *a, **k: 10.0)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
-    _patch_player(
-        monkeypatch, lambda command, **kw: setattr(clock, "t", clock.t + 2.0)
-    )
-
-    engine = TTS(AudioConfig(play_pad_ms=1500), tmp_path)
-    monkeypatch.setattr(engine, "_pulse_sink_input_id", lambda _pid: 7)
-    present = iter([True, False])
-    monkeypatch.setattr(engine, "_sink_input_present", lambda _i: next(present))
-
-    with caplog.at_level(logging.DEBUG):
-        engine.play_file(media)
-
-    elapsed = clock.t - 1000.0
-    # 2.0 с плеер + 0.05 с опрос дренажа + 1.45 с пада = 3.5 с.
-    assert elapsed == pytest.approx(2.0 + 0.05 + 1.45)
-    messages = "\n".join(r.getMessage() for r in caplog.records)
-    assert "TTS: дренаж PA" in messages
-    assert "TTS: пад" in messages
-
-
-def test_play_file_pad_is_lower_bound_even_when_drain_fast(
-    tmp_path, monkeypatch
-) -> None:
-    """Быстрый дренаж не отменяет пад: спим до ``duration + pad`` от старта."""
-    media = tmp_path / "phrase.mp3"
-    media.write_bytes(b"x")
-    clock = _Clock(1000.0)
-    monkeypatch.setattr(tts_module, "time", clock)
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "paplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda *a, **k: 10.0)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 3.0)
-    _patch_player(
-        monkeypatch, lambda command, **kw: setattr(clock, "t", clock.t + 3.0)
-    )
-
-    engine = TTS(AudioConfig(play_pad_ms=1200), tmp_path)
-    monkeypatch.setattr(engine, "_pulse_sink_input_id", lambda _pid: 7)
-    monkeypatch.setattr(engine, "_sink_input_present", lambda _i: False)
-
-    engine.play_file(media)
-
-    # 3.0 с аудио + 1.2 с пада − 3.0 с плеера = 1.2 с сна.
-    assert clock.slept == [pytest.approx(1.2)]
-
-
-def test_play_file_falls_back_to_pad_without_sink(tmp_path, monkeypatch) -> None:
-    """pactl недоступен/пусто — прежний пад, без падения."""
-    media = tmp_path / "phrase.mp3"
-    media.write_bytes(b"x")
-    clock = _Clock(1000.0)
-    monkeypatch.setattr(tts_module, "time", clock)
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "paplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda *a, **k: 10.0)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
-    _patch_player(
-        monkeypatch, lambda command, **kw: setattr(clock, "t", clock.t + 0.5)
-    )
-
-    engine = TTS(AudioConfig(play_pad_ms=300), tmp_path)
-    monkeypatch.setattr(engine, "_pulse_sink_input_id", lambda _pid: None)
-
-    engine.play_file(media)  # не бросает
-
-    # 2.0 + 0.3 − 0.5 = 1.8 с фолбэка на пад
-    assert clock.slept == [pytest.approx(1.8)]
-
-
-def test_play_file_pa_drain_has_upper_bound(tmp_path, monkeypatch) -> None:
-    """Sink-input не исчезает — ждём не дольше min(3 с, duration+1 с)."""
-    media = tmp_path / "phrase.mp3"
-    media.write_bytes(b"x")
-    clock = _Clock(1000.0)
-    monkeypatch.setattr(tts_module, "time", clock)
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "paplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda *a, **k: 10.0)
-    monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
-    _patch_player(
-        monkeypatch, lambda command, **kw: setattr(clock, "t", clock.t + 0.5)
-    )
-
-    engine = TTS(AudioConfig(play_pad_ms=300), tmp_path)
-    monkeypatch.setattr(engine, "_pulse_sink_input_id", lambda _pid: 7)
-    monkeypatch.setattr(engine, "_sink_input_present", lambda _i: True)
-
-    engine.play_file(media)
-
-    elapsed = clock.t - 1000.0
-    assert 3.4 <= elapsed <= 3.65  # 0.5 с плеер + предел дренажа 3.0 с
 
 
 def test_speak_passes_volume_to_play_file(tmp_path, monkeypatch) -> None:
@@ -1376,8 +955,6 @@ def test_phrase_longer_than_cache_limit_is_transient(tmp_path, monkeypatch) -> N
     assert second != engine.cache_path(long_text)
 
     # Временный файл длинной фразы удаляется после проигрывания.
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffplay")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _path, _cap, **_kw: 3.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
     _patch_player(monkeypatch, lambda *a, **k: None)
     engine.play_file(second)
@@ -1437,7 +1014,7 @@ def test_config_play_pad_ms_default(tmp_path) -> None:
 
 def test_play_pad_seconds_default_and_override() -> None:
     """``_play_pad_seconds(None)`` → 1200 мс; явное значение как есть, кламп >= 0."""
-    from radio.tts import _play_pad_seconds
+    from radio.audio.pacat import _play_pad_seconds
 
     assert _play_pad_seconds(None) == 1.2
     assert _play_pad_seconds(2000) == 2.0
@@ -1449,8 +1026,6 @@ def test_apad_default_uses_1200ms(tmp_path, monkeypatch) -> None:
     """``apad=pad_len`` по умолчанию считается от 1200 мс (57600 сэмплов)."""
     media = tmp_path / "a.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 5.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
 
     seen = _commands(monkeypatch)
@@ -1495,43 +1070,38 @@ def test_config_start_delay_yaml(tmp_path) -> None:
     assert cfg.audio.play_pad_ms == 900
 
 
-def test_config_sample_player_defaults(tmp_path) -> None:
-    """Движок сэмплов по умолчанию ffmpeg, хвост 250 мс, громкость 40."""
+def test_config_sample_defaults(tmp_path) -> None:
+    """Хвост сэмпла по умолчанию 250 мс, громкость 40."""
     from radio.config import load_config
 
     cfg = load_config(tmp_path / "нет.yaml")
-    assert cfg.audio.sample_player == "ffmpeg"
     assert cfg.audio.sample_tail_ms == 250
     assert cfg.audio.sample_volume == 40
 
 
-def test_config_sample_player_env_override(tmp_path, monkeypatch) -> None:
-    """``RADIO_AUDIO_SAMPLE_*`` переопределяют движок/хвост/громкость."""
+def test_config_sample_env_override(tmp_path, monkeypatch) -> None:
+    """``RADIO_AUDIO_SAMPLE_*`` переопределяют хвост/громкость."""
     from radio.config import load_config
 
-    monkeypatch.setenv("RADIO_AUDIO_SAMPLE_PLAYER", "ffmpeg")
     monkeypatch.setenv("RADIO_AUDIO_SAMPLE_TAIL_MS", "500")
     monkeypatch.setenv("RADIO_AUDIO_SAMPLE_VOLUME", "70")
     cfg = load_config(tmp_path / "нет.yaml")
-    assert cfg.audio.sample_player == "ffmpeg"
     assert cfg.audio.sample_tail_ms == 500
     assert cfg.audio.sample_volume == 70
 
 
-def test_config_sample_player_yaml(tmp_path) -> None:
-    """Три поля ``audio.sample_*`` читаются из yaml."""
+def test_config_sample_yaml(tmp_path) -> None:
+    """Поля ``audio.sample_tail_ms``/``sample_volume`` читаются из yaml."""
     from radio.config import load_config
 
     path = tmp_path / "config.yaml"
     path.write_text(
         "audio:\n"
-        "  sample_player: ffmpeg\n"
         "  sample_tail_ms: 0\n"
         "  sample_volume: 55\n",
         encoding="utf-8",
     )
     cfg = load_config(path)
-    assert cfg.audio.sample_player == "ffmpeg"
     assert cfg.audio.sample_tail_ms == 0
     assert cfg.audio.sample_volume == 55
 
@@ -1590,7 +1160,7 @@ def test_config_play_fade_ms_env_override(tmp_path, monkeypatch) -> None:
 
 def test_play_fade_seconds_default_and_guard() -> None:
     """``_play_fade_seconds(None)`` → 40 мс; отрицательные обнуляются."""
-    from radio.tts import _play_fade_seconds
+    from radio.audio.pacat import _play_fade_seconds
 
     assert _play_fade_seconds(None) == 0.040
     assert _play_fade_seconds(100) == 0.100
@@ -1604,8 +1174,6 @@ def test_play_file_wait_pad_false_skips_tail(tmp_path, monkeypatch) -> None:
     """``wait_pad=False``: пайплайн доигрывается, но хвостовая тишина не держится."""
     media = tmp_path / "jingle.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 10.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
 
     clock = _Clock()
@@ -1626,8 +1194,6 @@ def test_play_file_wait_pad_default_keeps_tail(tmp_path, monkeypatch) -> None:
     """По умолчанию (``wait_pad=True``) после пайплайна держим ``sample_tail_ms``."""
     media = tmp_path / "jingle.mp3"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 10.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
 
     clock = _Clock()
@@ -1647,8 +1213,6 @@ def test_play_file_pad_ms_override_reaches_command(tmp_path, monkeypatch) -> Non
     """``pad_ms=0`` → ``apad=pad_len=0`` в ``-af`` (пад можно выключить точечно)."""
     media = tmp_path / "probe.wav"
     media.write_bytes(b"x")
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffmpeg")
-    monkeypatch.setattr(tts_module, "playback_timeout", lambda _p, _c, **_kw: 5.0)
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
 
     seen = _commands(monkeypatch)
@@ -1699,9 +1263,12 @@ def test_slow_speak_logs_warning(tmp_path, monkeypatch, caplog) -> None:
     cached.write_bytes(b"cached")
     clock = _Clock(1000.0)
     monkeypatch.setattr(tts_module, "time", clock)
-    monkeypatch.setattr(tts_module, "resolve_player", lambda _pref: "ffplay")
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _path: 3.0)
-    _patch_player(monkeypatch, lambda *a, **k: None)
+    def fake_pipeline(*args, **kwargs):
+        clock.t += 3.0
+        return True
+
+    monkeypatch.setattr(tts_module, "run_pipeline", fake_pipeline)
 
     with caplog.at_level(logging.DEBUG):
         engine.speak("Громкость 5", duck=False)

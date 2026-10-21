@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from radio import tts
 from radio.audio.duration import DurationCache
 
 
@@ -93,21 +92,3 @@ def test_clear_forgets_everything(tmp_path) -> None:
 
     assert len(probe.calls) == 2
 
-
-def test_playback_timeout_uses_cache(tmp_path, monkeypatch) -> None:
-    """``playback_timeout`` берёт длительность из кэша, а не из ffprobe."""
-    calls = []
-
-    def fake_probe(path):
-        calls.append(str(path))
-        return 2.0
-
-    monkeypatch.setattr(tts, "_ffprobe_duration", fake_probe)
-    tts._DURATION_CACHE.clear()
-    path = _touch(tmp_path / "a.mp3")
-
-    first = tts.playback_timeout(path)
-    second = tts.playback_timeout(path)
-
-    assert first == second
-    assert len(calls) == 1

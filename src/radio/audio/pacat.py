@@ -40,12 +40,9 @@ _PLAY_TIMEOUT_MARGIN = 5.0
 #: буфера PulseAudio: при закрытии потока PA выбрасывает ещё не отданный буфер
 #: (до ~1.9 с). Пад в аудиопотоке теряется вместо последних сэмплов/слов.
 #: 1200 мс — компромисс «слышно целиком / не слишком долго». Пад — нижняя
-#: граница ожидания и после успешного дренажа (см. :meth:`TTS._wait_after_player`).
+#: граница ожидания после завершения ``pacat``.
 #: Заменяется ``audio.play_pad_ms`` (env ``RADIO_AUDIO_PLAY_PAD_MS``).
 _PLAY_PAD_MS = 1200
-
-#: Плееры, которые выводят звук через PulseAudio (sink-input ищется по pid).
-_PULSE_PLAYERS = ("ffmpeg", "ffplay", "paplay", "parec")
 
 #: Затухание в конце ИСХОДНОГО аудио, мс: короткий fade-out убирает резкий шаг
 #: последнего сэмпла (щелчок) у коротких джинглов/бипов. Для коротких файлов
@@ -68,10 +65,10 @@ _FFPROBE_TIMEOUT = 5.0
 def resolve_player(preference: str = "auto") -> Optional[str]:
     """Возвращает доступный плеер или ``None``.
 
+    Оставлен для проверки готовности аудио в ``radio.init`` (``audio.player``).
     ``preference`` равное ``auto`` (или пустое) — первый доступный из
-    ``ffmpeg`` → ``ffplay`` → ``paplay`` → ``aplay`` (ffmpeg первым: его
-    pulse-вывод дожимает буфер при закрытии, хвост не обрезается). Иначе
-    используется заданный плеер, если он есть в PATH.
+    ``ffmpeg`` → ``ffplay`` → ``paplay`` → ``aplay``. Иначе используется
+    заданный плеер, если он есть в PATH.
     """
     if preference and preference != "auto":
         return preference if shutil.which(preference) else None
@@ -79,18 +76,6 @@ def resolve_player(preference: str = "auto") -> Optional[str]:
         if shutil.which(name):
             return name
     return None
-
-
-def _pulse_device(device: Optional[str]) -> str:
-    """PA-устройство для ffmpeg ``-f pulse``.
-
-    ``@DEFAULT_SINK@`` (конфиг-синтаксис pactl) и пустое значение → ``default``
-    (ffmpeg ждёт имя устройства/``default``, а не ``@DEFAULT_SINK@``). Реальное
-    имя sink (напр. ``alsa_output....stereo-fallback``) возвращается как есть.
-    """
-    if not device or str(device).startswith("@"):
-        return "default"
-    return str(device)
 
 
 def _explicit_device(device: Optional[str]) -> Optional[str]:
@@ -164,66 +149,56 @@ def build_play_command(
     выключает затухание); ``duration`` — длительность файла, сек (для коротких
     файлов не используется, см. п.4); ``start_delay_ms`` — тишина в начале, мс
     (``None``/``0`` — без задержки); ``device`` — оставлен для совместимости
-    вызовов и в ffmpeg-пути игнорируется (устройство задаёт ``pacat``/дефолт
-    PulseAudio). Для ``ffplay``/``paplay``/``aplay`` команда прежняя.
+    вызовов и игнорируется (устройство задаёт ``pacat``/дефолт PulseAudio).
+    ``player`` также оставлен для совместимости: единственный поддерживаемый
+    проигрыватель — ``ffmpeg`` (PCM в stdout для ``pacat``).
     """
-    target = str(path)
-    if player == "ffmpeg":
-        command = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-            target,
-        ]
-        filters: List[str] = []
-        if volume is not None:
-            filters.append(f"volume={max(0, min(100, int(volume))) / 100:.2f}")
-        filters.append(f"aresample={_PCM_RATE}")
-        delay_ms = max(0, int(start_delay_ms)) if start_delay_ms is not None else 0
-        if delay_ms > 0:
-            filters.append(f"adelay={delay_ms}|{delay_ms}")
-        fade_s = _play_fade_seconds(fade_ms)
-        if fade_s > 0:
-            known = float(duration) if duration is not None else None
-            if known is None or known <= _REVERSE_FADE_MAX_S:
-                # Длительность для коротких сэмплов ненадёжна (mp3-заголовок
-                # врёт) — гасим хвост реверсом, не вычисляя позицию конца.
-                filters += [
-                    "areverse",
-                    f"afade=t=in:st=0:d={fade_s:.3f}",
-                    "areverse",
-                ]
-            elif known > fade_s:
-                start = max(0.0, known - fade_s)
-                filters.append(f"afade=t=out:st={start:.3f}:d={fade_s:.3f}")
-        pad_len = int(_PCM_RATE * _play_pad_seconds(pad_ms))
-        filters.append(f"apad=pad_len={pad_len}")
-        command += [
-            "-af",
-            ",".join(filters),
-            "-f",
-            _PCM_FORMAT,
-            "-ac",
-            str(_PCM_CHANNELS),
-            "-ar",
-            str(_PCM_RATE),
-            "-",
-        ]
-        return command
-    if player == "ffplay":
-        command = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]
-        if volume is not None:
-            command += ["-volume", str(max(0, min(100, int(volume))))]
-        command.append(target)
-        return command
-    if player == "paplay":
-        return ["paplay", target]
-    if player == "aplay":
-        return ["aplay", "-q", target]
-    return [player, target]
+    if player != "ffmpeg":
+        raise ValueError(f"неподдерживаемый проигрыватель: {player}")
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+        str(path),
+    ]
+    filters: List[str] = []
+    if volume is not None:
+        filters.append(f"volume={max(0, min(100, int(volume))) / 100:.2f}")
+    filters.append(f"aresample={_PCM_RATE}")
+    delay_ms = max(0, int(start_delay_ms)) if start_delay_ms is not None else 0
+    if delay_ms > 0:
+        filters.append(f"adelay={delay_ms}|{delay_ms}")
+    fade_s = _play_fade_seconds(fade_ms)
+    if fade_s > 0:
+        known = float(duration) if duration is not None else None
+        if known is None or known <= _REVERSE_FADE_MAX_S:
+            # Длительность для коротких сэмплов ненадёжна (mp3-заголовок
+            # врёт) — гасим хвост реверсом, не вычисляя позицию конца.
+            filters += [
+                "areverse",
+                f"afade=t=in:st=0:d={fade_s:.3f}",
+                "areverse",
+            ]
+        elif known > fade_s:
+            start = max(0.0, known - fade_s)
+            filters.append(f"afade=t=out:st={start:.3f}:d={fade_s:.3f}")
+    pad_len = int(_PCM_RATE * _play_pad_seconds(pad_ms))
+    filters.append(f"apad=pad_len={pad_len}")
+    command += [
+        "-af",
+        ",".join(filters),
+        "-f",
+        _PCM_FORMAT,
+        "-ac",
+        str(_PCM_CHANNELS),
+        "-ar",
+        str(_PCM_RATE),
+        "-",
+    ]
+    return command
 
 
 def build_pacat_command(
@@ -231,8 +206,8 @@ def build_pacat_command(
 ) -> List[str]:
     """Команда ``pacat``: приём сырого PCM из stdin и вывод в PulseAudio.
 
-    Нативный клиент libpulse дренит буфер при EOF (в отличие от muxer
-    ``-f pulse`` в ffmpeg и aout libvlc, которые на voiceHAT теряют звук).
+    Нативный клиент libpulse дренит буфер при EOF (muxer ``-f pulse`` в
+    ffmpeg на voiceHAT терял звук).
     ``latency_ms`` > 0 добавляет ``--latency-msec N``; ``0``/``None`` — не
     передаём (дефолт PulseAudio). ``device``- sink из конфига: флаг
     ``--device=<sink>`` добавляется ТОЛЬКО для реального имени. Для

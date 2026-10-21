@@ -9,7 +9,3 @@ paramiko==5.0.0
 gTTS==2.5.4
 gpiozero==2.0.1.post3
 PyYAML==6.0.3
-
-# Опционально: `sample_player: vlc` требует ещё python-vlc и системный libvlc
-# (на устройстве стоит python-vlc==3.0.21203). По умолчанию используется
-# ffmpeg | pacat, без libvlc.

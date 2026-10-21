@@ -139,14 +139,11 @@ class AudioConfig:
     duck_input_name: str = "Music Player Daemon"
     volume_min: int = 0
     volume_max: int = 100
-    #: Плеер: ``auto`` (ffplay -> paplay -> aplay) либо явное имя/путь.
+    #: Плеер: ``auto`` либо явное имя/путь (проверка готовности в ``init``).
     player: str = "auto"
-    #: Громкость для ffplay (``-volume`` 0..100); ``None`` — не задавать.
+    #: Громкость проигрывания по умолчанию (0..100); ``None`` — не задавать.
     player_volume: Optional[int] = None
-    #: Движок сэмплов: ``ffmpeg`` (``ffmpeg | pacat``, по умолчанию) либо
-    #: ``vlc`` (libvlc, реальный конец по событию).
-    sample_player: str = "ffmpeg"
-    #: Явная тишина после сэмпла в VLC-пути, мс (пад в ffmpeg-пути — play_pad_ms).
+    #: Явная тишина после сэмпла, мс (пад в аудиопотоке — ``play_pad_ms``).
     sample_tail_ms: int = 250
     #: Громкость сэмплов расписания (звуковые образцы), 0..100.
     sample_volume: int = 40
@@ -171,7 +168,7 @@ class AudioConfig:
     #: сигнала). По умолчанию — ``r2d2.mp3`` (тот же джингл, что на загрузке).
     error_sound: Optional[Path] = Path("r2d2.mp3")
     #: Предохранитель проигрывания, сек (для НЕИЗВЕСТНОЙ длительности; известная
-    #: длительность не урезается — см. ``tts.playback_timeout``).
+    #: длительность не урезается — см. ``audio.pacat._playback_limit``).
     play_timeout: float = 30.0
     #: Страховочный пад, мс: ГАРАНТИЯ против сброса буфера PulseAudio при
     #: закрытии потока (PA выбрасывает недоигранное до ~1.9 с). Пад — нижняя
@@ -448,8 +445,6 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         volume_max=int(audio_data.get("volume_max", 100)),
         player=str(audio_data.get("player", "auto")),
         player_volume=_to_int_or_none(audio_data.get("player_volume")),
-        sample_player=str(audio_data.get("sample_player", "ffmpeg")).strip().lower()
-        or "ffmpeg",
         sample_tail_ms=max(0, int(audio_data.get("sample_tail_ms", 250))),
         sample_volume=max(0, min(100, int(audio_data.get("sample_volume", 40)))),
         sample_latency_ms=_to_non_negative_int_or_none(
@@ -680,8 +675,6 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.audio.player = get("RADIO_AUDIO_PLAYER")
     if get("RADIO_AUDIO_PLAYER_VOLUME"):
         cfg.audio.player_volume = int(get("RADIO_AUDIO_PLAYER_VOLUME"))
-    if get("RADIO_AUDIO_SAMPLE_PLAYER"):
-        cfg.audio.sample_player = get("RADIO_AUDIO_SAMPLE_PLAYER").strip().lower()
     if get("RADIO_AUDIO_SAMPLE_TAIL_MS"):
         cfg.audio.sample_tail_ms = max(
             0, int(get("RADIO_AUDIO_SAMPLE_TAIL_MS"))

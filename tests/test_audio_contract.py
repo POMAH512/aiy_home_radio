@@ -109,7 +109,6 @@ def test_duck_restores_exact_volume_even_if_playback_fails(tmp_path) -> None:
 def test_tail_after_pacat_is_only_sample_tail(monkeypatch, tmp_path) -> None:
     """После выхода pacat спим ровно ``sample_tail_ms``, без «магических» секунд."""
     audio = SimpleNamespace(
-        sample_player="ffmpeg",
         sample_latency_ms=200,
         sample_tail_ms=250,
         play_timeout=30,

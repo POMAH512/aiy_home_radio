@@ -245,14 +245,6 @@ def test_audio_defaults_match_config_example(tmp_path) -> None:
     assert cfg.audio.player == example["player"] == "auto"
 
 
-def test_empty_sample_player_falls_back_to_ffmpeg(tmp_path) -> None:
-    """Пустая строка sample_player — это ffmpeg, а не vlc."""
-    path = tmp_path / "config.yaml"
-    path.write_text("audio:\n  sample_player: ''\n", encoding="utf-8")
-
-    assert load_config(path).audio.sample_player == "ffmpeg"
-
-
 def test_audio_lock_defaults(tmp_path) -> None:
     """Межпроцессный замок: путь по умолчанию None, таймаут 30 с."""
     cfg = load_config(tmp_path / "нет.yaml")

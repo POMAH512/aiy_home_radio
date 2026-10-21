@@ -66,7 +66,6 @@ default-fragment-size-msec = 25      # 200 мс буфер
 
 ```yaml
 audio:
-  sample_player: ffmpeg
   sample_latency_ms: 200
   sample_tail_ms: 250
   sample_volume: 20
