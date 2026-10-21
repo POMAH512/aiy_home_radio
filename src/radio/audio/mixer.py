@@ -69,12 +69,31 @@ class PulseMixer:
         match = _VOLUME_RE.search(output)
         return int(match.group(1)) if match else None
 
-    def set_volume(self, index: int, percent: int) -> None:
-        """Устанавливает громкость sink-input в процентах (кламп 0..150)."""
+    def set_volume(self, index: int, percent: int) -> bool:
+        """Устанавливает громкость sink-input в процентах (кламп 0..150).
+
+        Возвращает ``True`` только при успешном коде возврата ``pactl``.
+        Ненулевой код или исключение — ``False`` и WARNING с ``stderr``:
+        вызывающий (ducking) обязан увидеть отказ, а не считать его успехом.
+        """
         level = max(0, min(150, int(percent)))
         try:
-            self._run(["set-sink-input-volume", str(index), f"{level}%"])
+            result = self._run(
+                ["set-sink-input-volume", str(index), f"{level}%"]
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             log.warning(
                 "Не удалось изменить громкость sink-input %s: %s", index, exc
             )
+            return False
+        code = getattr(result, "returncode", 0)
+        if code:
+            stderr = str(getattr(result, "stderr", "") or "").strip()
+            log.warning(
+                "Не удалось изменить громкость sink-input %s (код %s): %s",
+                index,
+                code,
+                stderr,
+            )
+            return False
+        return True

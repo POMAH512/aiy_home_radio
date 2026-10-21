@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from radio.audio.ducking import SharedDuck
@@ -34,11 +36,14 @@ class _FakeMixer(PulseMixer):
 
     def get_volume(self, index: int):
         self.get_calls += 1
-        return self.volume if self.volume_known else None
+        if self.missing or not self.volume_known:
+            return None
+        return self.volume
 
-    def set_volume(self, index: int, percent: int) -> None:
+    def set_volume(self, index: int, percent: int) -> bool:
         self.set_calls.append((index, percent))
         self.volume = percent
+        return True
 
 
 def test_nested_duck_reads_once_ducks_once_restores_once() -> None:
@@ -55,8 +60,8 @@ def test_nested_duck_reads_once_ducks_once_restores_once() -> None:
         assert mixer.set_calls == [(7, 25)]
 
     assert mixer.set_calls == [(7, 25), (7, 100)]
-    # get: вход + проверка после восстановления (она же ловит «осталось 0»).
-    assert mixer.get_calls == 2
+    # get: вход + проверка duck'а, затем перечитывание перед restore + проверка.
+    assert mixer.get_calls == 4
     assert mixer.find_calls == 1
     assert duck.depth == 0
     assert not duck.active
@@ -68,14 +73,14 @@ def test_second_entry_does_not_reread_current_volume() -> None:
     duck = SharedDuck(mixer, 30)
 
     with duck:
-        assert mixer.get_calls == 1
+        assert mixer.get_calls == 2
         with duck:
-            assert mixer.get_calls == 1
+            assert mixer.get_calls == 2
             with duck:
-                assert mixer.get_calls == 1
+                assert mixer.get_calls == 2
 
-    # Внутри блока get ровно один (проверки нет), плюс один на выходе.
-    assert mixer.get_calls == 2
+    # Внутри блока get: исходная + проверка duck'а; на выходе — ещё две.
+    assert mixer.get_calls == 4
     assert mixer.set_calls == [(7, 30), (7, 90)]
 
 
@@ -136,7 +141,8 @@ def test_sequential_pairs_read_and_restore_each_time() -> None:
         pass
 
     assert mixer.find_calls == 2
-    assert mixer.get_calls == 4
+    # На цикл: исходная + проверка duck'а, перечитывание + проверка restore.
+    assert mixer.get_calls == 8
     assert mixer.set_calls == [(7, 25), (7, 100), (7, 25), (7, 100)]
 
 
@@ -156,10 +162,12 @@ def test_custom_restore_called_once_on_last_exit() -> None:
 
 
 class _Proc:
-    def __init__(self, stdout: str = "") -> None:
+    def __init__(
+        self, stdout: str = "", returncode: int = 0, stderr: str = ""
+    ) -> None:
         self.stdout = stdout
-        self.stderr = ""
-        self.returncode = 0
+        self.stderr = stderr
+        self.returncode = returncode
 
 
 def test_pulse_mixer_uses_injected_run() -> None:
@@ -187,8 +195,21 @@ def test_pulse_mixer_uses_injected_run() -> None:
     assert mixer.find_sink_input() == 7
     assert mixer.get_volume(7) == 42
     assert mixer.get_volume(8) == 55  # резерв get-sink-input-volume
-    mixer.set_volume(7, 999)
+    assert mixer.set_volume(7, 999) is True
     assert calls[-1] == ["set-sink-input-volume", "7", "150%"]
+
+
+def test_pulse_mixer_set_volume_nonzero_returns_false(caplog) -> None:
+    """Ненулевой код ``pactl`` → False и WARNING с stderr, а не тихий успех."""
+    caplog.set_level(logging.WARNING)
+
+    def run(args, timeout=5.0):
+        return _Proc("", returncode=1, stderr="Failure: Invalid volume")
+
+    mixer = PulseMixer(run, "Music Player Daemon")
+    assert mixer.set_volume(7, 50) is False
+    warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any("Invalid volume" in rec.message for rec in warnings)
 
 
 def _fake_pactl_run(state: dict, calls: list[list[str]]):
@@ -241,16 +262,22 @@ def test_tts_nested_ducked_restores_original_volume(tmp_path, monkeypatch) -> No
 class _StubbornMixer(_FakeMixer):
     """Первый set_volume после ducking не доходит (гонка с пересозданием потока)."""
 
-    def __init__(self, **kwargs: object) -> None:
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        sink: int = 7,
+        volume: int = 100,
+        missing: bool = False,
+        volume_known: bool = True,
+    ) -> None:
+        super().__init__(sink, volume, missing, volume_known)
         self.ignored = 0
 
-    def set_volume(self, index: int, percent: int) -> None:
+    def set_volume(self, index: int, percent: int) -> bool:
         if self.set_calls and percent != self.volume and self.ignored == 0:
             self.ignored += 1
             self.set_calls.append((index, percent))
-            return
-        super().set_volume(index, percent)
+            return True
+        return super().set_volume(index, percent)
 
 
 def test_restore_is_verified_and_retried(caplog) -> None:
@@ -262,3 +289,99 @@ def test_restore_is_verified_and_retried(caplog) -> None:
     assert mixer.set_calls == [(7, 0), (7, 100), (7, 100)]
     assert mixer.volume == 100
     assert any("не вернулась" in rec.message for rec in caplog.records)
+
+
+class _RefusingMixer(_FakeMixer):
+    """duck-set отвергнут (``PulseMixer.set_volume`` вернул False)."""
+
+    def set_volume(self, index: int, percent: int) -> bool:
+        self.set_calls.append((index, percent))
+        return False
+
+
+def test_duck_rejected_is_warning_and_announcement_survives(caplog) -> None:
+    """Отказ set не поднимает исключение, но пишет WARNING и делает один повтор."""
+    caplog.set_level(logging.WARNING)
+    mixer = _RefusingMixer(volume=100)
+
+    with SharedDuck(mixer, 0):
+        pass  # объявление не должно падать
+
+    assert mixer.set_calls[:2] == [(7, 0), (7, 0)]  # ровно одна повторная попытка
+    assert mixer.volume == 100
+    warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any("duck не применился" in rec.message for rec in warnings)
+    assert any("100" in rec.message for rec in warnings)
+
+
+class _IgnoringMixer(_FakeMixer):
+    """set_volume «успешен», но громкость фактически не меняется."""
+
+    def set_volume(self, index: int, percent: int) -> bool:
+        self.set_calls.append((index, percent))
+        return True
+
+
+def test_duck_not_applied_is_warning(caplog) -> None:
+    """Фактическая громкость после duck'а не 0 → WARNING, а не DEBUG."""
+    caplog.set_level(logging.WARNING)
+    mixer = _IgnoringMixer(volume=100)
+
+    with SharedDuck(mixer, 0):
+        assert mixer.volume == 100
+
+    assert mixer.set_calls[0] == (7, 0)
+    warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any("duck не применился" in rec.message for rec in warnings)
+    assert any("100" in rec.message for rec in warnings)
+
+
+def test_user_volume_change_during_announcement_is_not_overwritten(caplog) -> None:
+    """Правка громкости во время объявления не затирается восстановлением."""
+    caplog.set_level(logging.INFO)
+    mixer = _FakeMixer(volume=100)
+
+    with SharedDuck(mixer, 0):
+        mixer.volume = 55  # MPD/пользователь уже выставил новую громкость
+
+    assert mixer.volume == 55
+    assert (7, 100) not in mixer.set_calls
+    assert any("восстановление пропущено" in rec.message for rec in caplog.records)
+    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+
+
+def test_restore_skipped_when_sink_input_disappeared(caplog) -> None:
+    """Sink-input исчез — восстанавливать нечего, поэтому нет ни set, ни WARNING."""
+    caplog.set_level(logging.INFO)
+    mixer = _FakeMixer(volume=100)
+
+    with SharedDuck(mixer, 0):
+        mixer.missing = True
+
+    assert (7, 100) not in mixer.set_calls
+    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+
+
+class _DeadRestoreMixer(_FakeMixer):
+    """duck применяется, а любой последующий set игнорируется."""
+
+    def set_volume(self, index: int, percent: int) -> bool:
+        self.set_calls.append((index, percent))
+        if len(self.set_calls) == 1:
+            self.volume = percent
+        return True
+
+
+def test_restore_mismatch_after_retry_logs_actual(caplog) -> None:
+    """После одной повторной попытки расхождение видно в WARNING с фактом."""
+    caplog.set_level(logging.WARNING)
+    mixer = _DeadRestoreMixer(volume=100)
+
+    with SharedDuck(mixer, 0):
+        pass
+
+    assert mixer.set_calls == [(7, 0), (7, 100), (7, 100)]  # duck + restore + retry
+    assert mixer.volume == 0
+    warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any("после повтора" in rec.message for rec in warnings)
+    assert any("фактическая 0" in rec.message for rec in warnings)

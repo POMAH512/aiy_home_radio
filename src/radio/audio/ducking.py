@@ -155,7 +155,13 @@ class SharedDuck:
                 self._unduck()
 
     def _duck(self) -> None:
-        """Первый вход: запоминает исходную громкость и глушит."""
+        """Первый вход: запоминает исходную громкость и глушит.
+
+        После ``set`` фактическая громкость ПЕРЕЧИТЫВАЕТСЯ: отказ PulseAudio
+        (или гонка с пересозданием sink-input) не должен оставаться невидимым.
+        Исключение не поднимаем — объявление важнее, но WARNING показывает
+        причину. Повтор ``set`` — не более одного.
+        """
         try:
             sink = self._mixer.find_sink_input()
         except Exception as exc:  # noqa: BLE001 - доступ к PA не критичен
@@ -163,18 +169,32 @@ class SharedDuck:
             sink = None
         if sink is None:
             return
-        try:
-            original = self._mixer.get_volume(sink)
-        except Exception as exc:  # noqa: BLE001 - без громкости нечего восстанавливать
-            log.debug("Ducking: не удалось прочитать громкость #%s: %s", sink, exc)
-            original = None
+        original = self._read_volume(sink)
         self._sink = sink
         self._original = original
-        if original is not None:
-            self._mixer.set_volume(sink, self._level)
+        if original is None:
+            # Без исходной громкости восстанавливать нечего — не глушим.
+            return
+        if self._set_volume(sink, self._level) is False:
+            log.warning(
+                "Ducking: не удалось применить duck к #%s — повтор", sink
+            )
+            self._set_volume(sink, self._level)
+        actual = self._read_volume(sink)
+        if actual is None or int(actual) != self._level:
+            log.warning(
+                "Ducking: duck не применился (фактическая громкость %s)",
+                actual,
+            )
 
     def _unduck(self) -> None:
-        """Последний выход: восстанавливает ровно один раз и обнуляет состояние."""
+        """Последний выход: восстанавливает ровно один раз и обнуляет состояние.
+
+        Перед восстановлением текущая громкость перечитывается. Если она уже
+        не равна duck-уровню и не равна запомненной исходной, значит громкостью
+        уже управляет кто-то другой (MPD применил новый volume, пользователь
+        нажал кнопку) — чужую правку не затираем.
+        """
         sink, original = self._sink, self._original
         self._sink = None
         self._original = None
@@ -187,8 +207,53 @@ class SharedDuck:
                 log.warning("Ducking: не удалось восстановить громкость: %s", exc)
             # Кастомный колбэк может писать в другой пульт — проверить нечем.
             return
-        self._mixer.set_volume(sink, original)
+        current = self._read_volume(sink)
+        if current is None:
+            if self._sink_gone():
+                log.info(
+                    "Ducking: sink-input #%s исчез — восстанавливать нечего",
+                    sink,
+                )
+                return
+        elif int(current) != self._level and int(current) != int(original):
+            log.info(
+                "Ducking: громкость уже изменена во время объявления (%s) — "
+                "восстановление пропущено",
+                current,
+            )
+            return
+        if self._set_volume(sink, original) is False:
+            log.warning(
+                "Ducking: не удалось восстановить громкость sink-input #%s",
+                sink,
+            )
         self._verify_restore(sink, original)
+
+    def _read_volume(self, sink: int) -> Optional[int]:
+        """Громкость sink-input или ``None``; исключения не пробрасываются."""
+        try:
+            return self._mixer.get_volume(sink)
+        except Exception as exc:  # noqa: BLE001 - проверка не критична
+            log.debug("Ducking: не удалось прочитать громкость #%s: %s", sink, exc)
+            return None
+
+    def _set_volume(self, sink: int, level: int) -> Any:
+        """``set_volume`` с защитой от исключений; ``False`` — явный отказ."""
+        try:
+            return self._mixer.set_volume(sink, level)
+        except Exception as exc:  # noqa: BLE001 - ducking не должен ронять поток
+            log.warning(
+                "Ducking: не удалось изменить громкость #%s: %s", sink, exc
+            )
+            return False
+
+    def _sink_gone(self) -> bool:
+        """Исчез ли sink-input. Неудачный поиск не считаем исчезновением."""
+        try:
+            return self._mixer.find_sink_input() is None
+        except Exception as exc:  # noqa: BLE001 - проверка не критична
+            log.debug("Ducking: не удалось перепроверить sink-input: %s", exc)
+            return False
 
     def _verify_restore(self, sink: int, expected: int) -> None:
         """Проверяет, что громкость реально вернулась, и повторяет попытку.
@@ -196,20 +261,49 @@ class SharedDuck:
         Один раз на устройстве поток MPD остался на ``duck_level`` (0): музыка
         играет, но её не слышно, а UI показывает прежнюю громкость. Повтор
         дешёвый и лечит гонку с пересозданием sink-input.
+
+        ``None`` — не успех: если sink-input исчез, это норма (INFO), а если он
+        есть, но громкость не прочиталась — WARNING. После одного повтора
+        расхождение логируется с фактическим значением.
         """
-        try:
-            actual = self._mixer.get_volume(sink)
-        except Exception as exc:  # noqa: BLE001 - проверка не критична
-            log.debug("Ducking: не удалось перечитать громкость: %s", exc)
+        actual = self._read_volume(sink)
+        if actual is None:
+            if self._sink_gone():
+                log.info(
+                    "Ducking: sink-input #%s исчез — восстановление не требуется",
+                    sink,
+                )
+            else:
+                log.warning(
+                    "Ducking: не удалось перечитать громкость #%s после "
+                    "восстановления",
+                    sink,
+                )
             return
-        if actual is None or int(actual) == int(expected):
+        if int(actual) == int(expected):
             return
         log.warning(
             "Ducking: громкость не вернулась (%s вместо %s) — повтор",
             actual,
             expected,
         )
-        try:
-            self._mixer.set_volume(sink, expected)
-        except Exception as exc:  # noqa: BLE001 - уже нечего терять
-            log.warning("Ducking: повтор не удался: %s", exc)
+        self._set_volume(sink, expected)
+        actual = self._read_volume(sink)
+        if actual is None:
+            if self._sink_gone():
+                log.info(
+                    "Ducking: sink-input #%s исчез — восстановление не требуется",
+                    sink,
+                )
+            else:
+                log.warning(
+                    "Ducking: после повтора громкость #%s не читается", sink
+                )
+            return
+        if int(actual) != int(expected):
+            log.warning(
+                "Ducking: после повтора громкость не вернулась "
+                "(фактическая %s вместо %s)",
+                actual,
+                expected,
+            )
