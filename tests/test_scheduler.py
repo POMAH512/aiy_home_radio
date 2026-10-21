@@ -9,6 +9,8 @@ legacy-абсолютный путь сводится к имени файла; 
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime
 from pathlib import Path
 
 from radio import scheduler
@@ -179,3 +181,131 @@ def test_config_yaml_file_wins_over_schedule_dir_env(tmp_path, monkeypatch) -> N
     assert cfg.paths.schedule_dir == target
     assert cfg.paths.holiday_file == PROJECT_ROOT / "custom" / "yaml_holidays.txt"
     assert cfg.paths.schedule_file == target / "schedule.txt"
+
+
+# --- Scheduler: окно догона и контракт «сработало после успеха» ---------
+
+def _make_scheduler(entries, catch_up: int = 15) -> scheduler.Scheduler:
+    """Планировщик без кулдауна (он проверяется отдельно)."""
+    return scheduler.Scheduler(
+        entries, cooldown=0.0, clock=lambda: 0.0, catch_up_minutes=catch_up
+    )
+
+
+def _poll_and_fire(
+    sched: scheduler.Scheduler, now: datetime
+) -> list[scheduler.ScheduleEntry]:
+    """Опрос + отметка об успехе (так делает воркер после проигрывания)."""
+    due = sched.poll(now)
+    for entry in due:
+        sched.mark_fired(entry)
+    return due
+
+
+def test_long_ticks_fire_event_exactly_once() -> None:
+    """08:00:59, 08:01:01 и 08:12: событие 08:01 срабатывает ровно один раз."""
+    entry = scheduler.ScheduleEntry("08:01", "weather")
+    sched = _make_scheduler([entry])
+
+    assert _poll_and_fire(sched, datetime(2026, 10, 17, 8, 0, 59)) == []
+    assert _poll_and_fire(sched, datetime(2026, 10, 17, 8, 1, 1)) == [entry]
+    # Долгий такт (SFTP/погода) не должен давать повтор.
+    assert _poll_and_fire(sched, datetime(2026, 10, 17, 8, 12, 0)) == []
+
+
+def test_event_fires_when_late_within_window() -> None:
+    """Событие 08:00, первый опрос 08:07, окно 15 мин — срабатывает."""
+    entry = scheduler.ScheduleEntry("08:00", "weather")
+    sched = _make_scheduler([entry], catch_up=15)
+
+    assert sched.poll(datetime(2026, 10, 17, 8, 7, 0)) == [entry]
+
+
+def test_event_too_late_for_small_window_warns(caplog) -> None:
+    """Окно 3 мин, опрос 08:07 — не играем, пишем WARNING об опоздании."""
+    entry = scheduler.ScheduleEntry("08:00", "weather")
+    sched = _make_scheduler([entry], catch_up=3)
+
+    with caplog.at_level(logging.WARNING, logger="radio.scheduler"):
+        assert sched.poll(datetime(2026, 10, 17, 8, 7, 0)) == []
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "08:00" in message and "пропущено" in message and "7 мин" in message
+        for message in messages
+    )
+
+
+def test_missed_warning_logged_once_per_day(caplog) -> None:
+    """Опоздание 40 мин: не играем и предупреждаем один раз за сутки."""
+    entry = scheduler.ScheduleEntry("08:00", "weather")
+    sched = _make_scheduler([entry], catch_up=15)
+
+    with caplog.at_level(logging.WARNING, logger="radio.scheduler"):
+        assert sched.poll(datetime(2026, 10, 17, 8, 40, 0)) == []
+        assert sched.poll(datetime(2026, 10, 17, 8, 41, 0)) == []
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "пропущено" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "40 мин" in warnings[0]
+
+
+def test_midnight_event_fires_after_date_change() -> None:
+    """Событие 23:58, опрос 00:03 — срабатывает как «вчерашнее», один раз."""
+    entry = scheduler.ScheduleEntry("23:58", "weather")
+    sched = _make_scheduler([entry], catch_up=15)
+
+    assert sched.poll(datetime(2026, 10, 19, 0, 3, 0)) == [entry]
+    sched.mark_fired(entry)
+    # Всё ещё в окне, но событие уже отработало за вчерашнюю дату.
+    assert sched.poll(datetime(2026, 10, 19, 0, 10, 0)) == []
+    # Новое наступление сегодня вечером — снова можно.
+    assert sched.poll(datetime(2026, 10, 19, 23, 59, 0)) == [entry]
+
+
+def test_failed_playback_repeats_only_inside_window() -> None:
+    """Без mark_fired (сбой) опрос в окне повторяет, вне окна — уже нет."""
+    entry = scheduler.ScheduleEntry("08:00", "weather")
+    sched = _make_scheduler([entry], catch_up=15)
+
+    assert sched.poll(datetime(2026, 10, 17, 8, 5, 0)) == [entry]
+    # Сбой проигрывания: отметки нет, следующий опрос в окне повторяет.
+    assert sched.poll(datetime(2026, 10, 17, 8, 6, 0)) == [entry]
+    # Опоздание больше окна: попытки нет.
+    assert sched.poll(datetime(2026, 10, 17, 8, 20, 0)) == []
+
+
+def test_zero_catch_up_matches_exact_hh_mm(caplog) -> None:
+    """catch_up_minutes=0 — прежнее точное совпадение HH:MM, без WARNING."""
+    entry = scheduler.ScheduleEntry("08:00", "weather")
+
+    with caplog.at_level(logging.WARNING, logger="radio.scheduler"):
+        exact_minute = _make_scheduler([entry], catch_up=0)
+        assert exact_minute.poll(datetime(2026, 10, 17, 8, 0, 59)) == [entry]
+
+        later = _make_scheduler([entry], catch_up=0)
+        assert later.poll(datetime(2026, 10, 17, 8, 1, 0)) == []
+
+    assert not [r for r in caplog.records if "пропущено" in r.getMessage()]
+
+
+# --- config: autoplay.catch_up_minutes ----------------------------------
+
+def test_config_catch_up_minutes_default(tmp_path) -> None:
+    """По умолчанию окно догона — 15 минут."""
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.autoplay.catch_up_minutes == 15
+
+
+def test_config_catch_up_minutes_clamped(tmp_path) -> None:
+    """Значение из yaml ограничивается диапазоном 0..180."""
+    path = tmp_path / "config.yaml"
+    path.write_text("autoplay:\n  catch_up_minutes: 300\n", encoding="utf-8")
+    assert load_config(path).autoplay.catch_up_minutes == 180
+
+    path.write_text("autoplay:\n  catch_up_minutes: -5\n", encoding="utf-8")
+    assert load_config(path).autoplay.catch_up_minutes == 0

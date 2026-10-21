@@ -251,3 +251,35 @@ def test_empty_sample_player_falls_back_to_ffmpeg(tmp_path) -> None:
     path.write_text("audio:\n  sample_player: ''\n", encoding="utf-8")
 
     assert load_config(path).audio.sample_player == "ffmpeg"
+
+
+def test_audio_lock_defaults(tmp_path) -> None:
+    """Межпроцессный замок: путь по умолчанию None, таймаут 30 с."""
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.audio.lock_path is None
+    assert cfg.audio.lock_timeout == 30.0
+
+
+def test_audio_lock_from_yaml(tmp_path) -> None:
+    """``audio.lock_path``/``audio.lock_timeout`` читаются из yaml."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "audio:\n"
+        "  lock_path: /tmp/radio-test.lock\n"
+        "  lock_timeout: 2.5\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    assert cfg.audio.lock_path == "/tmp/radio-test.lock"
+    assert cfg.audio.lock_timeout == 2.5
+
+
+def test_audio_lock_timeout_validated(tmp_path) -> None:
+    """Отрицательный/мусорный таймаут замка заменяется дефолтом."""
+    path = tmp_path / "config.yaml"
+    path.write_text("audio:\n  lock_timeout: -5\n", encoding="utf-8")
+    assert load_config(path).audio.lock_timeout == 30.0
+
+    path.write_text("audio:\n  lock_timeout: мусор\n", encoding="utf-8")
+    assert load_config(path).audio.lock_timeout == 30.0
+

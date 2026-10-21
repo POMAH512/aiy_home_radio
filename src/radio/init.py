@@ -631,7 +631,18 @@ class InitRunner:
             if self._have_card():
                 return "ok"
         for module in _CARD_MODULES:
-            self._run(["sudo", "modprobe", module])
+            result = self._run(["sudo", "modprobe", module])
+            # Код возврата обязателен: без passwordless-правила sudo rc≠0, и
+            # без проверки причина «карта не собралась» терялась бы в логе.
+            rc = _rc(result)
+            if rc != 0:
+                detail = (getattr(result, "stderr", "") or "").strip()
+                log.error(
+                    "init: sudo modprobe %s завершился с кодом %s%s",
+                    module,
+                    rc,
+                    f": {detail}" if detail else "",
+                )
         deadline = self._phase_deadline(_CARD_MODPROBE_WAIT)
         while self._clock() < deadline and not self._at_total():
             if self._have_card():

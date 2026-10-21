@@ -33,7 +33,13 @@ from . import amp
 from .control import SOURCE_PLAYLIST
 from .holidays import get_holiday_text
 from .order import flush_pending_orders, top_up_tick
-from .scheduler import Scheduler, parse_schedule, resolve_sound
+from .scheduler import (
+    DEFAULT_CATCH_UP_MINUTES,
+    MAX_CATCH_UP_MINUTES,
+    Scheduler,
+    parse_schedule,
+    resolve_sound,
+)
 from .weather import get_weather_text
 from .yt_fetcher import YtFetcher
 
@@ -227,6 +233,13 @@ class WaveSyncWorker:
         error: Optional[str] = None
         fetcher = None
         try:
+            # Объявления — ДО сетевых работ такта: SFTP-добор и autoplay могут
+            # занять десятки секунд и «съесть» окно догона расписания. Сбой
+            # расписания не должен мешать остальному такту.
+            try:
+                self._dispatch_schedule()
+            except Exception as exc:  # noqa: BLE001 - расписание не ломает такт
+                log.warning("Расписание: такт диспетчера не удался: %s", exc)
             fetcher = self._fetcher_factory()
             result = self._tick(
                 self._cfg, self._wave, fetcher, self._queue, self.list_target
@@ -242,12 +255,6 @@ class WaveSyncWorker:
                 log.warning("Отложенный заказ: отправка не удалась: %s", exc)
             if self._autoplay_engine is not None:
                 self._autoplay_engine.tick()
-            # Объявления по расписанию — ПОСЛЕ автопродления и ДО страховки
-            # усилителя: сбой расписания не должен мешать ни тому, ни другому.
-            try:
-                self._dispatch_schedule()
-            except Exception as exc:  # noqa: BLE001 - расписание не ломает такт
-                log.warning("Расписание: такт диспетчера не удался: %s", exc)
             self._ensure_amp()
             # Страховка ``consume``: в режиме плейлиста проигранное обязано уходить
             # из живой очереди, иначе топ-ап видит «полно» и волна замирает.
@@ -302,15 +309,33 @@ class WaveSyncWorker:
 
         signature = self._stat_signature(path)
         if self._scheduler is None or signature != self._schedule_signature:
-            self._scheduler = Scheduler(parse_schedule(path))
+            self._scheduler = Scheduler(
+                parse_schedule(path),
+                catch_up_minutes=self.catch_up_minutes,
+            )
             self._schedule_signature = signature
         return self._scheduler
+
+    @property
+    def catch_up_minutes(self) -> int:
+        """Окно догона расписания из конфига (по умолчанию 15 мин)."""
+        value = getattr(self._autoplay, "catch_up_minutes", None)
+        if value is None:
+            return DEFAULT_CATCH_UP_MINUTES
+        try:
+            return max(0, min(MAX_CATCH_UP_MINUTES, int(value)))
+        except (TypeError, ValueError):
+            return DEFAULT_CATCH_UP_MINUTES
 
     def _dispatch_schedule(self) -> None:
         """Отправляет назревшие объявления расписания (best-effort).
 
         Любые сбои (разбор файла, получение текста, воспроизведение) логируются и
         НЕ прерывают такт воркера; одно сбойное событие не мешает остальным.
+
+        Отметка «сработало» ставится планировщику только после успешной
+        обработки события: сбой проигрывания оставляет его в окне догона, и
+        следующий опрос повторит попытку.
         """
         try:
             scheduler = self._get_scheduler()
@@ -327,29 +352,52 @@ class WaveSyncWorker:
             return
 
         for entry in due:
-            self._dispatch_entry(entry)
+            if self._dispatch_entry(entry):
+                self._mark_fired(scheduler, entry)
 
-    def _dispatch_entry(self, entry: Any) -> None:
-        """Обрабатывает одно событие расписания (погода/праздник/образец)."""
+    def _dispatch_entry(self, entry: Any) -> bool:
+        """Обрабатывает одно событие расписания (погода/праздник/образец).
+
+        Возвращает ``True``, если событие обработано успешно (включая случай,
+        когда озвучивать нечего), и ``False`` при исключении — тогда отметку
+        «сработало» не ставим и следующий опрос в окне повторит попытку.
+        """
         action = getattr(entry, "action", "")
         try:
             if getattr(entry, "is_weather", False):
                 text = get_weather_text(self._cfg.weather)
                 if text:
                     self._queue.speak(text)
-                return
+                return True
             if getattr(entry, "is_holiday", False):
                 paths = self._cfg.paths
                 text = get_holiday_text(paths.holiday_file, paths.birthday_file)
                 if text:
                     self._queue.speak(text)
-                return
+                return True
 
             sound = resolve_sound(action, self._cfg.paths.sounds_dir)
             if sound is not None:
                 self._queue.play_sample(sound)
+            return True
         except Exception as exc:  # noqa: BLE001 - одно событие не рвёт остальные
             log.warning("Расписание: событие %r не обработано: %s", action, exc)
+            return False
+
+    @staticmethod
+    def _mark_fired(scheduler: Any, entry: Any) -> None:
+        """Отмечает событие сработавшим, если планировщик это поддерживает."""
+        mark = getattr(scheduler, "mark_fired", None)
+        if not callable(mark):
+            return
+        try:
+            mark(entry)
+        except Exception as exc:  # noqa: BLE001 - отметка не критична для такта
+            log.warning(
+                "Расписание: не удалось отметить событие %r: %s",
+                getattr(entry, "action", ""),
+                exc,
+            )
 
     def _ensure_amp(self) -> None:
         """Страховка усилителя voiceHAT: если MPD играет, а пин низкий — включить.

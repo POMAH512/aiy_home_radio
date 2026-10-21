@@ -203,6 +203,13 @@ class AudioConfig:
     boot_volume: Optional[int] = None
     mixer: str = "pactl"
     beep_file: Optional[Path] = None
+    #: Путь к межпроцессному файлу-замку объявлений (radio-web ↔ radio-gpio).
+    #: ``None`` — ``/run/radio/audio.lock`` с фолбэком ``data/audio.lock``;
+    #: переменная окружения ``RADIO_AUDIO_LOCK`` переопределяет путь.
+    lock_path: Optional[str] = None
+    #: Сколько ждать освобождения чужого объявления, сек. Не дождались — текущее
+    #: объявление/писк пропускается (вызывающие не должны зависать/падать).
+    lock_timeout: float = 30.0
 
 
 @dataclass
@@ -268,6 +275,9 @@ class AutoplayConfig:
     list_target: int = 3
     #: Период фонового такта (добор + автопродление), сек.
     poll_interval: float = 30.0
+    #: Окно догона расписания объявлений, мин: событие играется, если опрос
+    #: попал в ``[due, due + N]``. ``0`` — только точное совпадение ``HH:MM``.
+    catch_up_minutes: int = 15
     #: Запросить новую пачку, когда в обменной папке осталось <= N незабранных аудио.
     server_refill_at: int = 1
     #: Заказ уходит ТОЛЬКО когда хвост исчерпан: от курсора не осталось ни
@@ -412,6 +422,25 @@ def _parse_ramp_phases(value: Any) -> tuple:
             )
             return RAMP_PHASES
     return tuple(phases)
+
+
+def _as_non_negative_float(value: Any, default: float) -> float:
+    """Приводит значение к неотрицательному float; иначе warning и дефолт."""
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        log.warning(
+            "config: ожидалось неотрицательное число, беру %.1f", default
+        )
+        return default
+    if parsed < 0:
+        log.warning(
+            "config: значение должно быть >= 0, беру %.1f", default
+        )
+        return default
+    return parsed
 
 
 def _as_positive_float(value: Any, default: float) -> float:
@@ -562,6 +591,10 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         boot_volume=_to_int_or_none(audio_data.get("boot_volume")),
         mixer=str(audio_data.get("mixer", "pactl")),
         beep_file=_resolve_path(beep, root) if beep else None,
+        lock_path=_as_optional_str(audio_data.get("lock_path")),
+        lock_timeout=_as_non_negative_float(
+            audio_data.get("lock_timeout"), 30.0
+        ),
     )
 
     gpio_data = data.get("gpio") or {}
@@ -602,6 +635,9 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         enabled=_as_bool(autoplay_data.get("enabled"), True),
         list_target=int(autoplay_data.get("list_target", 3)),
         poll_interval=float(autoplay_data.get("poll_interval", 30.0)),
+        catch_up_minutes=max(
+            0, min(180, int(autoplay_data.get("catch_up_minutes", 15)))
+        ),
         server_refill_at=int(autoplay_data.get("server_refill_at", 1)),
         request_margin=int(autoplay_data.get("request_margin", 0)),
         cooldown_seconds=float(autoplay_data.get("cooldown_seconds", 180.0)),
@@ -839,6 +875,10 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.autoplay.list_target = int(get("RADIO_AUTOPLAY_LIST_TARGET"))
     if get("RADIO_AUTOPLAY_POLL_INTERVAL"):
         cfg.autoplay.poll_interval = float(get("RADIO_AUTOPLAY_POLL_INTERVAL"))
+    if get("RADIO_AUTOPLAY_CATCH_UP_MINUTES"):
+        cfg.autoplay.catch_up_minutes = max(
+            0, min(180, int(get("RADIO_AUTOPLAY_CATCH_UP_MINUTES")))
+        )
     if get("RADIO_AUTOPLAY_SERVER_REFILL_AT"):
         cfg.autoplay.server_refill_at = int(get("RADIO_AUTOPLAY_SERVER_REFILL_AT"))
     if get("RADIO_AUTOPLAY_REQUEST_MARGIN"):

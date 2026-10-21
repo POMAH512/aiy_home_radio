@@ -258,7 +258,12 @@ class MutableNowScheduler(Scheduler):
 def _sched_cfg(tmp_path) -> SimpleNamespace:
     """Конфиг с путями расписания/образцов и блоком погоды."""
     return SimpleNamespace(
-        autoplay=SimpleNamespace(enabled=True, list_target=3, poll_interval=30.0),
+        autoplay=SimpleNamespace(
+            enabled=True,
+            list_target=3,
+            poll_interval=30.0,
+            catch_up_minutes=15,
+        ),
         youtubot=SimpleNamespace(),
         net=SimpleNamespace(),
         weather=SimpleNamespace(),
@@ -346,8 +351,8 @@ def test_tick_dispatches_sample(monkeypatch, tmp_path) -> None:
     assert queue.spoken == []
 
 
-def test_schedule_dispatched_after_autoplay_before_amp(monkeypatch, tmp_path) -> None:
-    """Порядок такта: добор → автопродление → расписание → усилитель."""
+def test_schedule_dispatched_before_network_before_amp(monkeypatch, tmp_path) -> None:
+    """Порядок такта: расписание → добор → автопродление → усилитель."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
     order = []
@@ -355,6 +360,11 @@ def test_schedule_dispatched_after_autoplay_before_amp(monkeypatch, tmp_path) ->
     class FakeAutoplay:
         def tick(self):
             order.append("autoplay")
+
+    class OrderScheduler(ScriptedScheduler):
+        def poll(self, now=None):
+            order.append("schedule")
+            return super().poll(now)
 
     queue = RecordingController()
     worker = WaveSyncWorker(
@@ -364,12 +374,43 @@ def test_schedule_dispatched_after_autoplay_before_amp(monkeypatch, tmp_path) ->
         fetcher_factory=RecordingFetcher,
         tick_fn=lambda *a, **k: (order.append("topup") or {"added": []}),
         autoplay=FakeAutoplay(),
-        scheduler=ScriptedScheduler([[ScheduleEntry("08:00", "weather")]]),
+        scheduler=OrderScheduler([[ScheduleEntry("08:00", "weather")]]),
     )
     monkeypatch.setattr(worker, "_ensure_amp", lambda: order.append("amp"))
     worker._tick_once()
-    assert order == ["topup", "autoplay", "amp"]
+    assert order == ["schedule", "topup", "autoplay", "amp"]
     assert queue.spoken == ["Погода"]
+
+
+def test_failed_playback_retried_within_window_only(monkeypatch, tmp_path) -> None:
+    """Сбой speak не ставит флаг: в окне повтор, вне окна — уже нет."""
+    monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
+    queue = RecordingController()
+    calls = []
+
+    def flaky_speak(text):
+        calls.append(text)
+        if len(calls) == 1:
+            raise RuntimeError("gTTS недоступен")
+        queue.spoken.append(text)
+
+    monkeypatch.setattr(queue, "speak", flaky_speak)
+    scheduler = MutableNowScheduler(
+        [ScheduleEntry("08:00", "weather")], datetime(2026, 10, 17, 8, 5, 0)
+    )
+    worker = _sched_worker(_sched_cfg(tmp_path), queue, scheduler=scheduler)
+
+    worker._dispatch_schedule()  # сбой: очередь пуста, отметки нет
+    assert queue.spoken == []
+
+    scheduler.now = datetime(2026, 10, 17, 8, 6, 0)  # внутри окна — повтор
+    worker._dispatch_schedule()
+    assert queue.spoken == ["Погода"]
+
+    scheduler.now = datetime(2026, 10, 17, 8, 40, 0)  # вне окна — не повторяем
+    worker._dispatch_schedule()
+    assert queue.spoken == ["Погода"]
+    assert len(calls) == 2
 
 
 def test_entry_fires_at_most_once_per_day(monkeypatch, tmp_path) -> None:

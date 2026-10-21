@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from flask import Flask, jsonify, render_template, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import logsetup
 from . import stations as station_catalog
@@ -51,7 +52,7 @@ from .order import (
     place_order_now,
     wave_payload,
 )
-from .playlist import PlaylistError
+from .playlist import MAX_UPLOAD_BYTES, PlaylistError
 from .wave import WaveState
 from .wave_worker import WaveSyncWorker
 from .weather import get_weather_text
@@ -92,6 +93,9 @@ def create_app(config: Optional[Config] = None) -> Flask:
     station_catalog.load(cfg.paths.stations_file)
 
     app = Flask(__name__)
+    #: Жёсткий предел тела запроса: Flask отвергает более крупное тело ДО
+    #: чтения (413), не отдавая его в память процесса.
+    app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
     controller = RadioController(cfg)
     wave_state = WaveState(cfg.paths.data_dir / "wave_state.json")
     autoplay = Autoplay(cfg, wave_state, controller)
@@ -799,7 +803,10 @@ def _register_api_media(
         if uploaded is None or not uploaded.filename:
             return _error("Файл не передан")
         try:
-            target = controller.playlist.add_bytes(uploaded.filename, uploaded.read())
+            # Потоковая запись: файл не читается в память целиком.
+            target = controller.playlist.add_stream(
+                uploaded.filename, uploaded.stream
+            )
         except PlaylistError as exc:
             return _error(str(exc))
         return _ok(name=target.name)
@@ -822,6 +829,13 @@ def _register_api_media(
 
 def _register_api_errors(app: Flask) -> None:
     """404: JSON для ``/api/``, HTML-страница — для остальных путей."""
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def too_large(_error_obj) -> Any:
+        """Превышен ``MAX_CONTENT_LENGTH``: JSON 413 вместо обрыва соединения."""
+        return _error(
+            f"Файл слишком большой (предел {MAX_UPLOAD_BYTES} байт)", 413
+        )
 
     @app.errorhandler(404)
     def not_found(_error_obj) -> Any:

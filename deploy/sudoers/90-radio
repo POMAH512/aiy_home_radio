@@ -1,0 +1,13 @@
+# AIY radio: минимальные sudo-права для сервисов radio-init / radio-gpio.
+#
+# Устанавливается deploy/install.sh --with-sudo в /etc/sudoers.d/90-radio
+# (владелец root, права 0440, синтаксис проверяется `visudo -cf`).
+#
+# Разрешены РОВНО две команды (без wildcard и без shell):
+#   * systemctl poweroff — control.RadioController.poweroff;
+#   * modprobe <модуль>  — init.p1_card собирает ALSA-карту voiceHAT.
+# /sbin/shutdown намеренно НЕ разрешён: код его не вызывает.
+#
+# На Debian /bin и /sbin — симлинки на /usr/bin и /usr/sbin, поэтому sudo
+# сверяет фактический путь; перечислены оба варианта одной и той же команды.
+__RADIO_USER__ ALL=(root) NOPASSWD: /bin/systemctl poweroff, /usr/bin/systemctl poweroff, /sbin/modprobe, /usr/sbin/modprobe

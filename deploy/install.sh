@@ -3,6 +3,7 @@
 #
 #   ./deploy/install.sh                     # user services only
 #   ./deploy/install.sh --with-inetmonitor  # + root Wi-Fi supervisor
+#   ./deploy/install.sh --with-sudo         # + /etc/sudoers.d/90-radio
 #
 # The script is idempotent: re-running it upgrades the venv dependencies and
 # rewrites the systemd units. Python 3.9 runtime, POSIX sh.
@@ -10,7 +11,7 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: deploy/install.sh [--with-inetmonitor]
+Usage: deploy/install.sh [--with-inetmonitor] [--with-sudo]
 
 Installs system packages, creates .venv, installs requirements.txt,
 generates config.yaml from config.example.yaml (if missing) and installs
@@ -19,14 +20,20 @@ the systemd --user units.
 Options:
   --with-inetmonitor   also install/enable radio-inetmonitor.service
                        as a system unit (requires root; needs sudo)
+  --with-sudo          install /etc/sudoers.d/90-radio: NOPASSWD только для
+                       `systemctl poweroff` и `modprobe` (нужно radio-init /
+                       radio-gpio; выполняется через sudo, права root нужны
+                       только этому шагу)
   -h, --help           show this help
 EOF
 }
 
 WITH_INETMONITOR=0
+WITH_SUDO=0
 for arg in "$@"; do
     case "$arg" in
         --with-inetmonitor) WITH_INETMONITOR=1 ;;
+        --with-sudo) WITH_SUDO=1 ;;
         -h|--help) usage; exit 0 ;;
         *)
             echo "error: unknown argument: $arg" >&2
@@ -54,6 +61,56 @@ else
     SUDO=""
     echo "warning: 'sudo' not found; system packages must already be installed." >&2
 fi
+
+# --- sudoers: только выключение питания и modprobe ------------------------
+# Путь выбран sudoers.d, а не polkit: правило статично, не зависит от
+# DBus-сессии/агента и проверяется `visudo -cf` до установки. Права 0440,
+# владелец root. Шаг идемпотентен: повторная установка перезаписывает файл.
+install_sudoers() {
+    template="$SCRIPT_DIR/sudoers/90-radio"
+    target="/etc/sudoers.d/90-radio"
+
+    if [ ! -f "$template" ]; then
+        echo "error: sudoers template not found: $template" >&2
+        return 1
+    fi
+    if [ -z "$SUDO" ]; then
+        echo "error: --with-sudo requires 'sudo'; /etc/sudoers.d is root-only." >&2
+        echo "       Install it manually from $template or re-run with sudo available." >&2
+        return 1
+    fi
+    if ! command -v visudo >/dev/null 2>&1; then
+        echo "error: visudo not found; refusing to install an unvalidated sudoers file." >&2
+        return 1
+    fi
+
+    tmp_file=$(mktemp)
+    # shellcheck disable=SC2064
+    trap "rm -f '$tmp_file'" EXIT INT TERM
+    sed -e "s|__RADIO_USER__|$(id -un)|g" "$template" > "$tmp_file"
+    chmod 600 "$tmp_file"
+
+    if ! $SUDO visudo -cf "$tmp_file" >/dev/null; then
+        echo "error: sudoers syntax check failed; $target was NOT installed." >&2
+        rm -f "$tmp_file"
+        trap - EXIT INT TERM
+        return 1
+    fi
+
+    if $SUDO cmp -s "$tmp_file" "$target" 2>/dev/null; then
+        echo "    $target already up to date"
+    elif ! $SUDO install -m 0440 -o root -g root "$tmp_file" "$target"; then
+        echo "error: could not install $target (root/sudo required)." >&2
+        rm -f "$tmp_file"
+        trap - EXIT INT TERM
+        return 1
+    else
+        echo "    installed $target (NOPASSWD: systemctl poweroff, modprobe)"
+    fi
+    rm -f "$tmp_file"
+    trap - EXIT INT TERM
+    return 0
+}
 
 # --- system packages ------------------------------------------------------
 if command -v apt-get >/dev/null 2>&1; then
@@ -146,6 +203,14 @@ if [ "$WITH_INETMONITOR" -eq 1 ]; then
     $SUDO systemctl enable --now radio-inetmonitor.service
 fi
 
+# --- sudoers (root only for this step) ------------------------------------
+if [ "$WITH_SUDO" -eq 1 ]; then
+    echo "==> Installing sudoers rule (poweroff/modprobe)"
+    install_sudoers || echo "warning: sudoers rule not installed; poweroff/modprobe may need a password." >&2
+else
+    echo "==> Skipping sudoers rule (use --with-sudo to install it)"
+fi
+
 # Keep user services alive after logout / before first login.
 if command -v loginctl >/dev/null 2>&1; then
     $SUDO loginctl enable-linger "$(id -un)" 2>/dev/null \
@@ -167,6 +232,8 @@ cat <<EOF
   5. Перезагрузка:       sudo reboot
   6. Wi-Fi-супервизор:   sudo ./deploy/install.sh --with-inetmonitor
                          (нужен root: управляет AP/client и iptables)
+  7. Права выключения:   ./deploy/install.sh --with-sudo
+                         (NOPASSWD только для systemctl poweroff и modprobe)
 
 После правок units или config.yaml:
   systemctl --user daemon-reload

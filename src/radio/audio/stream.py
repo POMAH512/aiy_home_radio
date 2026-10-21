@@ -31,7 +31,7 @@ from .pacat import (
     _PCM_CHANNELS,
     _PCM_FORMAT,
     _PCM_RATE,
-    _pulse_device,
+    _explicit_device,
     build_pacat_command,
 )
 
@@ -85,8 +85,8 @@ def build_stream_command(
     # ``--device`` понимает только РЕАЛЬНОЕ имя sink'а: ``--device=default``
     # pacat отвергает («Ошибка потока: Нет такого объекта»), поэтому при
     # @DEFAULT_SINK@/пустом значении флаг не передаём вовсе.
-    resolved = _pulse_device(device)
-    if resolved != "default":
+    resolved = _explicit_device(device)
+    if resolved:
         command.append(f"--device={resolved}")
     return command
 

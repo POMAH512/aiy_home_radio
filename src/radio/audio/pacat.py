@@ -93,6 +93,20 @@ def _pulse_device(device: Optional[str]) -> str:
     return str(device)
 
 
+def _explicit_device(device: Optional[str]) -> Optional[str]:
+    """Имя sink для ``pacat --device`` или ``None``, если флаг не нужен.
+
+    ``pacat`` понимает только РЕАЛЬНОЕ имя sink: ``--device=default`` и
+    ``--device=@DEFAULT_SINK@`` он отвергает («Нет такого объекта»), поэтому
+    для ``default``/``@DEFAULT_SINK@``/пустого значения флаг НЕ передаём вовсе
+    (PulseAudio сам выберет sink по умолчанию).
+    """
+    value = "" if device is None else str(device).strip()
+    if not value or value == "default" or value.startswith("@"):
+        return None
+    return value
+
+
 def _play_pad_seconds(pad_ms: Optional[int] = None) -> float:
     """Длительность хвостового пада в секундах (``None`` → :data:`_PLAY_PAD_MS`)."""
     ms = _PLAY_PAD_MS if pad_ms is None else int(pad_ms)
@@ -212,13 +226,18 @@ def build_play_command(
     return [player, target]
 
 
-def build_pacat_command(latency_ms: Optional[int] = None) -> List[str]:
+def build_pacat_command(
+    latency_ms: Optional[int] = None, device: Optional[str] = None
+) -> List[str]:
     """Команда ``pacat``: приём сырого PCM из stdin и вывод в PulseAudio.
 
     Нативный клиент libpulse дренит буфер при EOF (в отличие от muxer
     ``-f pulse`` в ffmpeg и aout libvlc, которые на voiceHAT теряют звук).
     ``latency_ms`` > 0 добавляет ``--latency-msec N``; ``0``/``None`` — не
-    передаём (дефолт PulseAudio).
+    передаём (дефолт PulseAudio). ``device``- sink из конфига: флаг
+    ``--device=<sink>`` добавляется ТОЛЬКО для реального имени. Для
+    ``default``/``@DEFAULT_SINK@``/пустого значения флаг не передаём (иначе
+    ``pacat`` падает с «Нет такого объекта»).
     """
     command = [
         "pacat",
@@ -228,6 +247,9 @@ def build_pacat_command(latency_ms: Optional[int] = None) -> List[str]:
         f"--rate={_PCM_RATE}",
         f"--channels={_PCM_CHANNELS}",
     ]
+    resolved = _explicit_device(device)
+    if resolved:
+        command.append(f"--device={resolved}")
     if latency_ms is not None:
         try:
             value = int(latency_ms)
@@ -246,12 +268,15 @@ def build_sample_pipeline(
     duration: Optional[float] = None,
     start_delay_ms: Optional[int] = None,
     latency_ms: Optional[int] = None,
+    device: Optional[str] = None,
 ) -> tuple:
     """Пара команд ``(ffmpeg, pacat)`` для проигрывания сэмпла.
 
     ``ffmpeg`` декодирует файл, применяет фильтры и пишет PCM в stdout;
     ``pacat`` читает этот поток из stdin (см. :meth:`TTS._run_pipeline`).
     Перенаправление ``ffmpeg.stdout -> pacat.stdin`` делает вызывающий код.
+    ``device`` — sink из ``audio.sink``: он попадает в ``pacat --device``
+    (кроме ``default``/``@DEFAULT_SINK@``/пустого значения).
     """
     ffmpeg_command = build_play_command(
         "ffmpeg",
@@ -262,7 +287,7 @@ def build_sample_pipeline(
         duration=duration,
         start_delay_ms=start_delay_ms,
     )
-    return ffmpeg_command, build_pacat_command(latency_ms)
+    return ffmpeg_command, build_pacat_command(latency_ms, device)
 
 
 def _ffprobe_duration(path: Path) -> Optional[float]:

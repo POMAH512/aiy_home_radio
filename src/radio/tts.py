@@ -1017,6 +1017,7 @@ class TTS:
             duration=duration,
             start_delay_ms=start_delay_ms,
             latency_ms=latency_ms,
+            device=getattr(self.audio, "sink", None),
         )
         timeout = _playback_limit(duration, self.audio.play_timeout, pad_ms=pad_ms)
 

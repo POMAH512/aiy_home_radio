@@ -7,17 +7,19 @@
   (`snd_rpi_googlevoicehat_soundcard`), единственный sink
   `alsa_output.platform-soc_sound.stereo-fallback`, 48 кГц.
 - Git: тег `known-good-2026-10-20` (коммит с этим файлом), ветка `master`.
-- Тесты: `786 passed` (`python -m pytest`, конфиг в `pyproject.toml`).
+- Тесты: `843 passed` (`python -m pytest`, конфиг в `pyproject.toml`).
 
 ## Аудио-путь сэмплов: ffmpeg → pacat
 
 ```
 ffmpeg -i <файл> -af volume,aresample=48000[,adelay][fade][apad] \
        -f s16le -ac 2 -ar 48000 - | pacat --playback --raw \
-       --format=s16le --rate=48000 --channels=2 --latency-msec=500
+       --format=s16le --rate=48000 --channels=2 --latency-msec=200
 ```
 
-Почему так (замеры записью монитора, клип 3 с):
+Почему так (замеры записью монитора, клип 3 с; замеры сделаны при
+`--latency-msec=500` — тогдашней конфигурации; поэтому в таблице у libvlc
+указан буфер 500 мс, сейчас рабочее значение 200):
 
 | путь | провалы | дошло звука |
 |---|---|---|

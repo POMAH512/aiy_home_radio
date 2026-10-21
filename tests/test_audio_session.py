@@ -367,7 +367,11 @@ def _patch_pipeline(monkeypatch, captured, *, error=None):
         return True
 
     monkeypatch.setattr(beep_mod, "build_play_command", build)
-    monkeypatch.setattr(beep_mod, "build_pacat_command", lambda _latency: ["pacat"])
+    monkeypatch.setattr(
+        beep_mod,
+        "build_pacat_command",
+        lambda _latency, *_args, **_kwargs: ["pacat"],
+    )
     monkeypatch.setattr(beep_mod, "run_pipeline", run)
 
 

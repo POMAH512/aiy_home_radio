@@ -4,6 +4,12 @@
 каталог станций в единый интерфейс. Его используют и веб-приложение, и
 GPIO-контроллер кнопки (см. :mod:`radio.gpio_io`), поэтому поведение одинаково
 для обоих способов управления.
+
+Важно: ``radio-web`` и ``radio-gpio`` — РАЗНЫЕ процессы, каждый создаёт свой
+``RadioController``. Поэтому объявления (:meth:`RadioController.speak`,
+:meth:`RadioController.play_sample`) сериализуются не только замком сессии, но
+и межпроцессным файловым замком ``/run/radio/audio.lock`` (см.
+:mod:`radio.audio.lock`): одновременно в системе звучит ровно одно объявление.
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ from . import library
 from . import stations as station_catalog
 from .audio.beep import BeepService
 from .audio.ducking import AnnouncingFlag, MusicPauser
+from .audio.lock import AudioLock
 from .audio.session import AudioSession
 from .autoplay import set_user_paused
 from .config import Config
@@ -684,7 +691,13 @@ class RadioController(Controller):
         return self.tts.prepare(text)
 
     def play_phrase(self, path: Any, duck: bool = True) -> None:
-        """Проигрывает заранее подготовленную фразу."""
+        """Проигрывает заранее подготовленную фразу.
+
+        Замок здесь НЕ берётся: его держит вызывающий (``gpio_io`` берёт
+        межпроцессный замок на всю фразу удержания). ``AudioLock``
+        не реентерабелен, повторное взятие из того же потока просто истекло бы
+        по таймауту и фраза бы пропала.
+        """
         self.tts.play_prepared(path, duck=duck)
 
     def speak_volume(self) -> None:
@@ -706,12 +719,21 @@ class RadioController(Controller):
 
         Без паузы MPD и без TTS/ducking: писк идёт параллельно музыке.
         Во время объявления писк пропускается: второй ``pacat`` сломал бы
-        единый ALSA-буфер и наложился бы на речь.
+        единый ALSA-буфер и наложился бы на речь. Проверяется и объявление
+        в ДРУГОМ процессе: замок берётся без ожидания (``timeout=0``), занят —
+        писк тихо пропускается, чтобы не вклиниваться в чужую речь.
         """
-        if self.is_announcing():
-            log.debug("Писк пропущен: идёт объявление")
+        lock = self._new_audio_lock(0.0)
+        if not lock.acquire():
+            log.debug("Писк пропущен: объявление идёт в другом процессе")
             return
-        self._beep.play(self._beep_volume())
+        try:
+            if self.is_announcing():
+                log.debug("Писк пропущен: идёт объявление")
+                return
+            self._beep.play(self._beep_volume())
+        finally:
+            lock.release()
 
     def _beep_volume(self) -> int:
         """Громкость писка: текущая громкость MPD (0..100)."""
@@ -726,14 +748,28 @@ class RadioController(Controller):
 
     def poweroff(self) -> None:
         """Озвучивает прощание и выключает питание."""
+        lock = self._new_audio_lock(2.0)
+        if lock.acquire():
+            try:
+                self.tts.speak("Выключаюсь")
+            except TTSError as exc:
+                log.warning("Не удалось озвучить выключение: %s", exc)
+            finally:
+                lock.release()
+        else:
+            log.info("Прощание пропущено: идёт объявление в другом процессе")
         try:
-            self.tts.speak("Выключаюсь")
-        except TTSError as exc:
-            log.warning("Не удалось озвучить выключение: %s", exc)
-        try:
-            subprocess.run(["sudo", "systemctl", "poweroff"], check=False, timeout=15)
+            result = subprocess.run(
+                ["sudo", "systemctl", "poweroff"], check=False, timeout=15
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             log.error("Не удалось выключить питание: %s", exc)
+            return
+        if result.returncode != 0:
+            log.error(
+                "Выключение не удалось: rc=%s (проверьте sudoers для systemctl poweroff)",
+                result.returncode,
+            )
 
     # --- объявления ------------------------------------------------------
 
@@ -745,6 +781,23 @@ class RadioController(Controller):
         состоянием плеера. Флаг — общий рефкаунт :class:`AnnouncingFlag`.
         """
         return self._session.is_announcing
+
+    def _new_audio_lock(self, timeout: Optional[float] = None) -> AudioLock:
+        """Замок объявления: межпроцессный файл + настроенный таймаут.
+
+        ``radio-web`` и ``radio-gpio`` — разные процессы со своими
+        ``RadioController``; файловый замок (см. :mod:`radio.audio.lock`)
+        сериализует их между собой. Внутрипроцессный ``threading.Lock`` сессии
+        остаётся как есть. На каждое взятие создаётся новый объект: у него свой
+        fd, поэтому два потока одного процесса тоже конфликтуют честно.
+        """
+        path = getattr(self.config.audio, "lock_path", None)
+        value = (
+            getattr(self.config.audio, "lock_timeout", 30.0)
+            if timeout is None
+            else timeout
+        )
+        return AudioLock(path, timeout=float(value))
 
     def speak(self, text: str) -> None:
         """Озвучивает текст поверх радио пофразово.
@@ -763,20 +816,36 @@ class RadioController(Controller):
         Сбой синтеза первой фразы музыку не трогает: пауза/дукинг не
         применяются, ошибка только логируется. На всё объявление (включая
         синтез) :meth:`is_announcing` возвращает ``True``.
+
+        Замок МЕЖПРОЦЕССНЫЙ (``/run/radio/audio.lock``, см.
+        :mod:`radio.audio.lock`): ``radio-web`` и ``radio-gpio`` не накладывают
+        объявления друг на друга. Замок берётся на всё объявление целиком —
+        синтез, паузу/ducking и проигрывание — и отпускается в ``finally``.
+        Если чужое объявление не закончилось за ``audio.lock_timeout``, текущее
+        пропускается без исключения: вызывают GPIO-таймеры и Flask.
         """
-        try:
-            self._session.speak_text(
-                self.tts.synthesize,
-                text,
-                self._announce_volume(),
-                error_sound=getattr(self.tts, "error_sound_path", None),
-                discard=getattr(self.tts, "discard_transient", None),
+        lock = self._new_audio_lock()
+        if not lock.acquire():
+            log.info(
+                "Объявление уже идёт в другом процессе, пропуск: %s", text
             )
-        except Exception as exc:  # noqa: BLE001 - аудио-слой не должен ронять нить
-            # Не только TTSError: PCM-поток может упасть (PcmStreamError,
-            # OSError, timeout), а вызывающие — Flask/GPIO/таймеры — не должны
-            # получать исключение аудио-слоя.
-            log.warning("Озвучка не удалась: %s", exc)
+            return
+        try:
+            try:
+                self._session.speak_text(
+                    self.tts.synthesize,
+                    text,
+                    self._announce_volume(),
+                    error_sound=getattr(self.tts, "error_sound_path", None),
+                    discard=getattr(self.tts, "discard_transient", None),
+                )
+            except Exception as exc:  # noqa: BLE001 - аудио-слой не должен ронять нить
+                # Не только TTSError: PCM-поток может упасть (PcmStreamError,
+                # OSError, timeout), а вызывающие — Flask/GPIO/таймеры — не должны
+                # получать исключение аудио-слоя.
+                log.warning("Озвучка не удалась: %s", exc)
+        finally:
+            lock.release()
 
     def play_sample(self, path: Path) -> None:
         """Проигрывает звуковой образец как объявление (для расписания).
@@ -787,6 +856,9 @@ class RadioController(Controller):
         (MPD + ``announce_headroom``, потолок ``announce_max``). Ducking/пауза —
         общая :class:`AudioSession`. Никогда не поднимает исключений — сбой
         только логируется, чтобы фоновая нить не падала.
+
+        Джингл расписания — такое же объявление: берёт тот же межпроцессный
+        замок, что и :meth:`speak`, и при занятом замке тихо пропускается.
         """
         target = Path(path)
         if not target.is_file():
@@ -799,10 +871,20 @@ class RadioController(Controller):
                 int(getattr(self.config.audio, "sample_volume", 40) or 0),
             ),
         )
+        lock = self._new_audio_lock()
+        if not lock.acquire():
+            log.info(
+                "Объявление уже идёт в другом процессе, пропуск образца: %s",
+                target,
+            )
+            return
         try:
-            self._session.play_sample(target, volume)
-        except Exception as exc:  # noqa: BLE001 - объявление не критично
-            log.warning("Образец объявления не сыграл: %s", exc)
+            try:
+                self._session.play_sample(target, volume)
+            except Exception as exc:  # noqa: BLE001 - объявление не критично
+                log.warning("Образец объявления не сыграл: %s", exc)
+        finally:
+            lock.release()
 
     def _announce_volume(self) -> Optional[int]:
         """Громкость объявления: текущая громкость MPD + headroom (0..100).

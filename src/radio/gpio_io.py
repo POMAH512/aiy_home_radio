@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 from . import led, logsetup
 from . import stations as station_catalog
 from .audio.beep import BeepService
+from .audio.lock import AudioLock
 from .config import GPIOConfig
 from .workers import Workers
 
@@ -72,6 +73,9 @@ _FLASH_INTERVAL = 0.05
 _FEEDBACK_STOP = object()
 #: Насколько писк короткого нажатия громче текущей громкости плеера.
 BEEP_BOOST = 40
+#: Предел ожидания межпроцессного замка для фразы удержания, сек. Это реакция
+#: на кнопку: ждать полный ``audio.lock_timeout`` (30 с) нельзя.
+_PREPARED_LOCK_MAX_WAIT = 2.0
 
 #: Количество коротких нажатий -> имя действия.
 GESTURES = {
@@ -160,6 +164,39 @@ class GestureController:
         """
         return BeepService.shared()
 
+    def _prepared_lock_timeout(self) -> float:
+        """Таймаут замка для фразы удержания: ``audio.lock_timeout``, но <= 2 с.
+
+        Конфиг аудио берём у того же объекта, что выполняет ``ButtonActions``
+        (в бою это :class:`radio.control.RadioController`): новых ключей не
+        заводим. Если контроллер не отдаёт конфиг — 2 с, чтобы кнопка не ждала
+        полный 30-секундный таймаут объявления.
+        """
+        audio = getattr(getattr(self.actions, "config", None), "audio", None)
+        configured = getattr(audio, "lock_timeout", None)
+        if configured is None:
+            return _PREPARED_LOCK_MAX_WAIT
+        try:
+            return min(max(0.0, float(configured)), _PREPARED_LOCK_MAX_WAIT)
+        except (TypeError, ValueError):
+            return _PREPARED_LOCK_MAX_WAIT
+
+    def _new_audio_lock(self, timeout: float) -> AudioLock:
+        """Межпроцессный замок аудио — тот же, что у ``RadioController``.
+
+        Путь/таймаут не дублируем: просим замок у контроллера (его
+        ``_new_audio_lock`` учитывает ``audio.lock_path`` и ``RADIO_AUDIO_LOCK``).
+        Фолбэк — обычный :class:`AudioLock` с путём по умолчанию/из окружения
+        (нужен фейкам в тестах и нестандартным действиям кнопки).
+        """
+        factory = getattr(self.actions, "_new_audio_lock", None)
+        if callable(factory):
+            try:
+                return factory(timeout)
+            except Exception as exc:  # noqa: BLE001 - звук не должен ронять поток
+                log.debug("GPIO: замок через контроллер недоступен: %s", exc)
+        return AudioLock(None, timeout=timeout)
+
     def _wire_events(self) -> None:
         if hasattr(self._button, "when_pressed"):
             self._button.when_pressed = self._on_press
@@ -189,14 +226,25 @@ class GestureController:
         self.flash(1)  # визуальное подтверждение нажатия
 
     def _play_beep(self) -> None:
-        """Писк короткого нажатия на громкости плеера + ``BEEP_BOOST``."""
+        """Писк короткого нажатия на громкости плеера + ``BEEP_BOOST``.
+
+        Берём межпроцессный замок без ожидания: если в ``radio-web`` (или в
+        этом же процессе) идёт объявление — писк пропускается, иначе второй
+        ``pacat`` наложился бы на речь. Замок отпускается в ``finally``.
+        """
         if self._beep is None:
+            return
+        lock = self._new_audio_lock(0.0)
+        if not lock.acquire():
+            log.debug("GPIO: писк пропущен — идёт объявление в другом процессе")
             return
         try:
             volume = min(100, (self._read_volume() or 0) + BEEP_BOOST)
             self._beep.start(volume)
         except Exception as exc:  # noqa: BLE001 - звук не должен ронять поток
             log.debug("GPIO: писк не сыграл: %s", exc)
+        finally:
+            lock.release()
 
     def prepare_hold_phrases(self) -> None:
         """Готовит в кеше фразы удержания и смены источника (в фоне).
@@ -256,16 +304,31 @@ class GestureController:
         )
 
     def _play_prepared(self, path) -> None:
-        """Играет заранее подготовленный файл фразы (без gTTS в момент вехи)."""
+        """Играет заранее подготовленный файл фразы (без gTTS в момент вехи).
+
+        Фраза удержания — такое же объявление, как речь из ``radio-web``:
+        берём тот же межпроцессный замок (``AudioLock``), иначе удержание кнопки
+        во время погоды откроет второй ``pacat``. Ждём не больше
+        ``_PREPARED_LOCK_MAX_WAIT`` (реакция на кнопку), занято — INFO и пропуск.
+        """
         if path is None:
             return
         play = getattr(self.actions, "play_phrase", None)
         if not callable(play):
             return
+        lock = self._new_audio_lock(self._prepared_lock_timeout())
+        if not lock.acquire():
+            log.info(
+                "GPIO: объявление идёт в другом процессе, пропуск фразы: %s",
+                path,
+            )
+            return
         try:
             play(path, duck=True)
         except Exception as exc:  # noqa: BLE001 - звук не должен ронять поток
             log.debug("GPIO: подготовленная фраза не сыграла: %s", exc)
+        finally:
+            lock.release()
 
     def _on_held(self) -> None:
         """Длинное нажатие: запускает монитор вех 3/20/30 с."""

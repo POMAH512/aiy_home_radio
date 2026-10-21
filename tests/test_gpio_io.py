@@ -18,6 +18,7 @@ import pytest
 from radio import gpio_io
 from radio import led as led_mod
 from radio import stations as station_catalog
+from radio.audio.lock import AudioLock
 from radio.config import (
     PROJECT_ROOT,
     RAMP_PHASES,
@@ -495,6 +496,127 @@ def test_beep_disabled_by_config() -> None:
     finally:
         gesture.close()
     assert "beep" not in controller.calls
+
+
+# --- межпроцессный замок: фразы удержания и писк -------------------------
+
+def _wire_audio_lock(controller, lock_path, lock_timeout: float = 0.1):
+    """Подключает к фейку тот же фабричный метод, что есть у RadioController."""
+    controller.config = SimpleNamespace(
+        audio=SimpleNamespace(lock_timeout=lock_timeout)
+    )
+    seen = []
+
+    def factory(timeout):
+        seen.append(timeout)
+        return AudioLock(lock_path, timeout=timeout)
+
+    controller._new_audio_lock = factory
+    return seen
+
+
+def test_play_prepared_skipped_when_interprocess_lock_busy(
+    tmp_path, caplog
+) -> None:
+    """Фраза удержания не играет, пока объявление идёт в другом процессе."""
+    path = tmp_path / "gpio-audio.lock"
+    controller = FakeController()
+    _wire_audio_lock(controller, path, lock_timeout=0.05)
+    gesture = _gesture(controller, beep_factory=lambda: None)
+    held = AudioLock(path)
+    assert held.acquire() is True
+    try:
+        with caplog.at_level(logging.INFO):
+            gesture._play_prepared("/tmp/off.mp3")  # не должно бросить
+        assert controller.tts.played == []
+        assert any(
+            "другом процессе" in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        held.release()
+        gesture.close()
+
+
+def test_play_prepared_plays_after_lock_released(tmp_path) -> None:
+    """После освобождения замка фраза удержания снова играет."""
+    path = tmp_path / "gpio-audio.lock"
+    controller = FakeController()
+    _wire_audio_lock(controller, path, lock_timeout=0.05)
+    gesture = _gesture(controller, beep_factory=lambda: None)
+    held = AudioLock(path)
+    assert held.acquire() is True
+    try:
+        gesture._play_prepared("/tmp/warn.mp3")
+        assert controller.tts.played == []
+    finally:
+        held.release()
+
+    try:
+        gesture._play_prepared("/tmp/warn.mp3")
+        assert controller.tts.played == [("/tmp/warn.mp3", True)]
+    finally:
+        gesture.close()
+
+
+def test_play_prepared_releases_lock_on_exception(tmp_path) -> None:
+    """Исключение проигрывания не оставляет межпроцессный замок взятым."""
+    path = tmp_path / "gpio-audio.lock"
+    controller = FakeController()
+    _wire_audio_lock(controller, path, lock_timeout=0.05)
+
+    def boom(path, duck=True):
+        raise RuntimeError("play_prepared упал")
+
+    controller.tts.play_prepared = boom
+    gesture = _gesture(controller, beep_factory=lambda: None)
+    try:
+        gesture._play_prepared("/tmp/off.mp3")  # ошибка глотается
+    finally:
+        gesture.close()
+
+    probe = AudioLock(path)
+    assert probe.acquire() is True
+    probe.release()
+
+
+def test_play_prepared_lock_wait_is_capped(tmp_path) -> None:
+    """Для реакции на кнопку ждём не больше 2 с, даже если lock_timeout=30."""
+    path = tmp_path / "gpio-audio.lock"
+    controller = FakeController()
+    seen = _wire_audio_lock(controller, path, lock_timeout=30.0)
+    gesture = _gesture(controller, beep_factory=lambda: None)
+    try:
+        gesture._play_prepared("/tmp/off.mp3")
+    finally:
+        gesture.close()
+
+    assert seen == [2.0]
+    assert controller.tts.played == [("/tmp/off.mp3", True)]
+
+
+def test_play_beep_skipped_when_interprocess_lock_busy(tmp_path) -> None:
+    """Писк не вклинивается в объявление из другого процесса (timeout=0)."""
+    path = tmp_path / "gpio-audio.lock"
+    controller = FakeController()
+    controller.volume = 40
+    seen = _wire_audio_lock(controller, path, lock_timeout=30.0)
+    fake_beep = FakeTone()
+    gesture = _gesture(controller, beep_factory=lambda: fake_beep)
+    held = AudioLock(path)
+    assert held.acquire() is True
+    try:
+        gesture._play_beep()
+        assert fake_beep.started == []
+        assert seen == [0.0]
+    finally:
+        held.release()
+
+    try:
+        gesture._play_beep()
+        assert fake_beep.started == [80]  # 40 + BEEP_BOOST
+    finally:
+        gesture.close()
 
 
 def test_config_beep_enabled_default_yaml_and_env(tmp_path, monkeypatch) -> None:

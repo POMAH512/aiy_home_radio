@@ -38,6 +38,23 @@ log = logging.getLogger(__name__)
 #: Нативные проигрыватели WAV в порядке предпочтения — только фолбэк.
 _NATIVE_PLAYERS = ("paplay", "aplay")
 
+
+def _configured_sink() -> Optional[str]:
+    """Sink из ``audio.sink`` конфига (``None``, если конфиг недоступен).
+
+    Вызывается один раз при создании общего сервиса: ``BeepService.shared()``
+    не получает конфиг от владельца (``radio-control``/``radio-gpio``), поэтому
+    читаем его так же, как остальные процессы — через :func:`load_config`.
+    Ошибка чтения не должна ломать писк: просто играем в sink по умолчанию.
+    """
+    try:
+        from ..config import load_config
+
+        return getattr(load_config().audio, "sink", None)
+    except Exception as exc:  # noqa: BLE001 - писк необязательная обратная связь
+        log.debug("Писк: sink из конфига недоступен: %s", exc)
+        return None
+
 #: Формат постоянного потока: тот же, что у остальных сэмплов.
 _PCM_RATE = 48000
 _PCM_CHANNELS = 2
@@ -130,11 +147,14 @@ class BeepService:
         latency_ms: Optional[int] = None,
         path: Optional[Path] = None,
         ducker=None,
+        sink: Optional[str] = None,
     ) -> "BeepService":
         """Общий экземпляр на процесс (кнопка и ``controller.beep`` — один поток)."""
         current = cls._shared
         if current is None or current._closed:
-            current = cls(latency_ms, path, ducker=ducker)
+            if sink is None:
+                sink = _configured_sink()
+            current = cls(latency_ms, path, ducker=ducker, sink=sink)
             cls._shared = current
         elif ducker is not None:
             current.ducker = ducker
@@ -146,6 +166,7 @@ class BeepService:
         path: Optional[Path] = None,
         ducker=None,
         announcing=None,
+        sink: Optional[str] = None,
     ) -> None:
         self.path = (
             Path(path)
@@ -155,6 +176,9 @@ class BeepService:
         #: Латентность потока писка (и ffmpeg-фолбэка); малое значение — залог
         #: того, что писк не ждёт заполнения буфера.
         self.latency_ms = _BEEP_LATENCY_MS if latency_ms is None else latency_ms
+        #: Sink из ``audio.sink`` для ``pacat --device``. ``None``/
+        #: ``@DEFAULT_SINK@``/``default`` — флаг не передаём (см. pacat).
+        self.sink = sink
         #: Фабрика контекста приглушения музыки на время писка (``None`` — без).
         self.ducker = ducker
         #: Предикат «идёт объявление». Если он истинен, писк ПРОПУСКАЕТСЯ:
@@ -250,7 +274,7 @@ class BeepService:
         """
         if shutil.which("pacat") is None:
             return False
-        command = build_pacat_command(self.latency_ms)
+        command = build_pacat_command(self.latency_ms, device=self.sink)
         try:
             process = subprocess.Popen(
                 command,
@@ -377,7 +401,7 @@ class BeepService:
             duration=None,
             pad_ms=0,
         )
-        pacat_command = build_pacat_command(self.latency_ms)
+        pacat_command = build_pacat_command(self.latency_ms, device=self.sink)
         run_pipeline(ffmpeg_command, pacat_command, timeout=_PIPELINE_TIMEOUT)
 
     def start(self, volume: Optional[int] = None) -> None:
