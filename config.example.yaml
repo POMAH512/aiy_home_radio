@@ -45,7 +45,6 @@ youtubot:
   playlist_filename: playlist.txt
   connect_timeout: 15.0
   operation_timeout: 60.0
-  max_local_files: 3        # устаревший синоним (используется только legacy-методом)
   buffer_size: 500          # размер локальной библиотеки «Моего плейлиста» (LRU)
   wave_size: 6              # размер волны (контракт сервера: 1 сид + 5)
   sync_batch_size: 2        # сколько треков забирает один такт фоновой докачки
@@ -59,7 +58,6 @@ youtubot:
 weather:
   latitude: null            # широта (например 55.75)
   longitude: null           # долгота (например 37.62)
-  timezone: Europe/Moscow
   timeout: 15.0
   retries: 3
 
@@ -76,7 +74,6 @@ audio:
   duck_input_name: "Music Player Daemon"  # application.name sink-input MPD
   volume_min: 0
   volume_max: 100
-  volume_step: 5
   # Плеер файлов: auto (ffplay -> paplay -> aplay) либо явно ffplay/paplay/aplay.
   # auto обязателен для mp3 (озвучка, джинглы, бипы): на Raspberry Pi OS Buster
   # paplay не декодирует mp3, а ffplay — умеет.
@@ -125,7 +122,6 @@ gpio:
   bounce_time: 0.05
   poweroff_hold: 30.0       # удержание для выключения питания, сек
   click_window: 0.7         # пауза между кликами одной серии, сек
-  tone_enabled: true        # устарело: тон 882 Гц больше не используется
   beep_enabled: true        # легаси-писк короткого нажатия
   source_hold_seconds: 2.0  # удержание: смена источника
   poweroff_warn_seconds: 20.0  # удержание: предупреждение о выключении

@@ -142,10 +142,6 @@ class MPDController:
                 raise last
             return None
 
-    def _ensure_connected(self) -> None:
-        """Проверяет доступность MPD; поднимает ``ConnectionError`` при отказе."""
-        self._call("ping")
-
     # --- воспроизведение -------------------------------------------------
 
     def play_stream(self, url: str) -> bool:

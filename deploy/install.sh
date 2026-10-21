@@ -132,7 +132,7 @@ echo "==> Setting up Python virtualenv"
 if [ ! -x "$VENV_DIR/bin/python" ]; then
     python3 -m venv "$VENV_DIR"
 fi
-"$VENV_DIR/bin/python" -m pip install --upgrade -r "$ROOT_DIR/requirements.txt"
+"$VENV_DIR/bin/python" -m pip install -r "$ROOT_DIR/requirements.txt"
 
 # --- config ---------------------------------------------------------------
 if [ ! -f "$ROOT_DIR/config.yaml" ]; then

@@ -21,7 +21,6 @@ from radio import stations as station_catalog
 from radio.audio.lock import AudioLock
 from radio.config import (
     PROJECT_ROOT,
-    RAMP_PHASES,
     Config,
     GPIOConfig,
     _build_config,
@@ -835,53 +834,6 @@ def test_prepare_hold_phrases_continues_after_error(monkeypatch) -> None:
     assert "Радио Хорошая" in calls
     assert "Радио Плохая" not in calls
     assert "Выключение" in calls
-
-
-# --- конфигурация кривой разгона -----------------------------------------
-
-def test_config_parses_custom_ramp_phases() -> None:
-    cfg = _build_config(
-        {
-            "gpio": {
-                "ramp_phases": [[1.5, 1, 0.4], (2, 3, 0.3), [None, 5, 0.2]],
-                "ramp_max_seconds": 12,
-            }
-        },
-        PROJECT_ROOT,
-    )
-    assert cfg.gpio.ramp_phases == (
-        (1.5, 1, 0.4),
-        (2.0, 3, 0.3),
-        (None, 5, 0.2),
-    )
-    assert cfg.gpio.ramp_max_seconds == 12.0
-
-
-def test_config_ramp_defaults_when_absent() -> None:
-    cfg = _build_config({}, PROJECT_ROOT)
-    assert cfg.gpio.ramp_phases == RAMP_PHASES
-    assert cfg.gpio.ramp_max_seconds == 30.0
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "не список",
-        [],
-        [[1, 2]],
-        [[1, 2, 3, 4]],
-        [[1, 0, 0.4], [1, 1, 0.4], [None, 1, 0.4]],
-        [[1, 1, 0], [1, 1, 0.4], [None, 1, 0.4]],
-        [[0, 1, 0.4], [1, 1, 0.4], [None, 1, 0.4]],
-        [[None, 1, 0.4], [1, 1, 0.4], [None, 1, 0.4]],
-    ],
-)
-def test_config_bad_ramp_phases_falls_back(bad) -> None:
-    cfg = _build_config(
-        {"gpio": {"ramp_phases": bad, "ramp_max_seconds": "мусор"}}, PROJECT_ROOT
-    )
-    assert cfg.gpio.ramp_phases == RAMP_PHASES
-    assert cfg.gpio.ramp_max_seconds == 30.0
 
 
 # --- окно отклика LED ----------------------------------------------------

@@ -26,13 +26,6 @@ DEFAULT_CONFIG_NAME = "config.yaml"
 
 log = logging.getLogger(__name__)
 
-#: Трёхфазная кривая разгона громкости:
-#: ``(длительность фазы, шаг, интервал)``. ``None`` в длительности — «до конца»
-#: (допустим только в последней фазе).
-RAMP_PHASES = ((3.0, 1, 0.40), (3.0, 3, 0.30), (None, 5, 0.25))
-#: Максимальная длительность разгона громкости (сек) — страховка от залипания.
-DEFAULT_RAMP_MAX_SECONDS = 30.0
-
 
 @dataclass
 class PathsConfig:
@@ -92,8 +85,6 @@ class YoutubotConfig:
     playlist_filename: str = "playlist.txt"
     connect_timeout: float = 15.0
     operation_timeout: float = 60.0
-    #: Устаревший синоним (используется только legacy ``YtFetcher.sync``).
-    max_local_files: int = 3
     #: Размер локальной библиотеки «Моего плейлиста» (LRU-буфер), треков.
     buffer_size: int = 500
     #: Удалять проигранный трек с диска; False — оставляем в библиотеке, размер
@@ -118,7 +109,6 @@ class WeatherConfig:
 
     latitude: Optional[float] = None
     longitude: Optional[float] = None
-    timezone: str = "Europe/Moscow"
     timeout: float = 15.0
     retries: int = 3
 
@@ -149,7 +139,6 @@ class AudioConfig:
     duck_input_name: str = "Music Player Daemon"
     volume_min: int = 0
     volume_max: int = 100
-    volume_step: int = 5
     #: Плеер: ``auto`` (ffplay -> paplay -> aplay) либо явное имя/путь.
     player: str = "auto"
     #: Громкость для ffplay (``-volume`` 0..100); ``None`` — не задавать.
@@ -234,12 +223,6 @@ class GPIOConfig:
     bounce_time: float = 0.05
     poweroff_hold: float = 30.0
     click_window: float = 0.7
-    #: Фазы разгона ``(секунды|null, шаг, интервал)``; см. :data:`RAMP_PHASES`.
-    ramp_phases: tuple = RAMP_PHASES
-    #: Предел длительности разгона, сек.
-    ramp_max_seconds: float = DEFAULT_RAMP_MAX_SECONDS
-    #: Устарело: тон 882 Гц больше не используется (оставлено для совместимости).
-    tone_enabled: bool = True
     #: Легаси-писк короткого нажатия (``gpio.beep_enabled``).
     beep_enabled: bool = True
     #: Удержание, на котором меняется источник, сек.
@@ -347,83 +330,6 @@ def _as_optional_str(value: Any) -> Optional[str]:
     return text or None
 
 
-def _parse_ramp_phases(value: Any) -> tuple:
-    """Разбирает ``gpio.ramp_phases``; при мусоре возвращает дефолт.
-
-    Формат элемента: ``[seconds|null, step, interval]``. Допускается list или
-    tuple ровно из трёх чисел: ``step``/``interval`` > 0, длительность > 0 либо
-    ``null`` (только в последней фазе).
-    """
-    if value is None:
-        return RAMP_PHASES
-    try:
-        items = list(value)
-    except TypeError:
-        log.warning("config: gpio.ramp_phases — не список, беру дефолт")
-        return RAMP_PHASES
-    if not items:
-        log.warning("config: gpio.ramp_phases пуст, беру дефолт")
-        return RAMP_PHASES
-
-    phases = []
-    for index, item in enumerate(items):
-        if not isinstance(item, (list, tuple)) or len(item) != 3:
-            log.warning(
-                "config: gpio.ramp_phases[%d] должен быть "
-                "[секунды|null, шаг, интервал] — беру дефолт",
-                index,
-            )
-            return RAMP_PHASES
-        raw_duration, raw_step, raw_interval = item
-        if raw_duration is None:
-            duration: Optional[float] = None
-        else:
-            try:
-                duration = float(raw_duration)
-            except (TypeError, ValueError):
-                log.warning(
-                    "config: gpio.ramp_phases[%d] — длительность не число, "
-                    "беру дефолт",
-                    index,
-                )
-                return RAMP_PHASES
-            if duration <= 0:
-                log.warning(
-                    "config: gpio.ramp_phases[%d] — длительность должна быть "
-                    "> 0 или null, беру дефолт",
-                    index,
-                )
-                return RAMP_PHASES
-        try:
-            step = int(raw_step)
-            interval = float(raw_interval)
-        except (TypeError, ValueError):
-            log.warning(
-                "config: gpio.ramp_phases[%d] — шаг/интервал не числа, "
-                "беру дефолт",
-                index,
-            )
-            return RAMP_PHASES
-        if step <= 0 or interval <= 0:
-            log.warning(
-                "config: gpio.ramp_phases[%d] — шаг и интервал должны быть > 0, "
-                "беру дефолт",
-                index,
-            )
-            return RAMP_PHASES
-        phases.append((duration, step, interval))
-
-    for index, (duration, _step, _interval) in enumerate(phases[:-1]):
-        if duration is None:
-            log.warning(
-                "config: gpio.ramp_phases[%d] — null-длительность допустима "
-                "только в последней фазе, беру дефолт",
-                index,
-            )
-            return RAMP_PHASES
-    return tuple(phases)
-
-
 def _as_non_negative_float(value: Any, default: float) -> float:
     """Приводит значение к неотрицательному float; иначе warning и дефолт."""
     if value is None:
@@ -438,25 +344,6 @@ def _as_non_negative_float(value: Any, default: float) -> float:
     if parsed < 0:
         log.warning(
             "config: значение должно быть >= 0, беру %.1f", default
-        )
-        return default
-    return parsed
-
-
-def _as_positive_float(value: Any, default: float) -> float:
-    """Приводит значение к положительному float; иначе пишет warning и дефолт."""
-    if value is None:
-        return default
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        log.warning(
-            "config: ожидалось положительное число, беру %.1f", default
-        )
-        return default
-    if parsed <= 0:
-        log.warning(
-            "config: значение должно быть > 0, беру %.1f", default
         )
         return default
     return parsed
@@ -519,7 +406,6 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         playlist_filename=str(yt_data.get("playlist_filename", "playlist.txt")),
         connect_timeout=float(yt_data.get("connect_timeout", 15.0)),
         operation_timeout=float(yt_data.get("operation_timeout", 60.0)),
-        max_local_files=int(yt_data.get("max_local_files", 3)),
         buffer_size=int(yt_data.get("buffer_size", 500)),
         remove_played_files=_as_bool(yt_data.get("remove_played_files"), False),
         wave_size=int(yt_data.get("wave_size", 6)),
@@ -536,7 +422,6 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
     cfg.weather = WeatherConfig(
         latitude=_to_float_or_none(weather_data.get("latitude")),
         longitude=_to_float_or_none(weather_data.get("longitude")),
-        timezone=str(weather_data.get("timezone", "Europe/Moscow")),
         timeout=float(weather_data.get("timeout", 15.0)),
         retries=int(weather_data.get("retries", 3)),
     )
@@ -561,7 +446,6 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         ),
         volume_min=int(audio_data.get("volume_min", 0)),
         volume_max=int(audio_data.get("volume_max", 100)),
-        volume_step=int(audio_data.get("volume_step", 5)),
         player=str(audio_data.get("player", "auto")),
         player_volume=_to_int_or_none(audio_data.get("player_volume")),
         sample_player=str(audio_data.get("sample_player", "ffmpeg")).strip().lower()
@@ -607,11 +491,6 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         bounce_time=float(gpio_data.get("bounce_time", 0.05)),
         poweroff_hold=float(gpio_data.get("poweroff_hold", 30.0)),
         click_window=float(gpio_data.get("click_window", 0.7)),
-        ramp_phases=_parse_ramp_phases(gpio_data.get("ramp_phases")),
-        ramp_max_seconds=_as_positive_float(
-            gpio_data.get("ramp_max_seconds"), DEFAULT_RAMP_MAX_SECONDS
-        ),
-        tone_enabled=_as_bool(gpio_data.get("tone_enabled"), True),
         beep_enabled=_as_bool(gpio_data.get("beep_enabled"), True),
         source_hold_seconds=float(gpio_data.get("source_hold_seconds", 2.0)),
         poweroff_warn_seconds=float(
@@ -783,8 +662,6 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.weather.latitude = float(get("RADIO_WEATHER_LATITUDE"))
     if get("RADIO_WEATHER_LONGITUDE"):
         cfg.weather.longitude = float(get("RADIO_WEATHER_LONGITUDE"))
-    if get("RADIO_WEATHER_TIMEZONE"):
-        cfg.weather.timezone = get("RADIO_WEATHER_TIMEZONE")
 
     # Веб
     if get("RADIO_WEB_HOST"):
@@ -799,8 +676,6 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.audio.duck_level = int(get("RADIO_AUDIO_DUCK_LEVEL"))
     if get("RADIO_AUDIO_DUCK_INPUT_NAME"):
         cfg.audio.duck_input_name = get("RADIO_AUDIO_DUCK_INPUT_NAME")
-    if get("RADIO_AUDIO_VOLUME_STEP"):
-        cfg.audio.volume_step = int(get("RADIO_AUDIO_VOLUME_STEP"))
     if get("RADIO_AUDIO_PLAYER"):
         cfg.audio.player = get("RADIO_AUDIO_PLAYER")
     if get("RADIO_AUDIO_PLAYER_VOLUME"):
@@ -836,13 +711,9 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     if get("RADIO_AUDIO_BOOT_VOLUME"):
         cfg.audio.boot_volume = int(get("RADIO_AUDIO_BOOT_VOLUME"))
 
-    # GPIO: пин усилителя voiceHAT, тон при удержании на паузе
+    # GPIO: пин усилителя voiceHAT и писк
     if get("RADIO_GPIO_AMP_PIN"):
         cfg.gpio.amp_pin = int(get("RADIO_GPIO_AMP_PIN"))
-    if get("RADIO_GPIO_TONE"):
-        cfg.gpio.tone_enabled = _as_bool(
-            get("RADIO_GPIO_TONE"), cfg.gpio.tone_enabled
-        )
     if get("RADIO_GPIO_BEEP"):
         cfg.gpio.beep_enabled = _as_bool(
             get("RADIO_GPIO_BEEP"), cfg.gpio.beep_enabled

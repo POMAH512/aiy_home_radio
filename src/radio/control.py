@@ -97,7 +97,6 @@ class RadioController(Controller):
         #: История прослушиваний для LRU-вытеснения локальной библиотеки.
         self.history_path = library.history_path(config.paths.data_dir)
         self._last_marked: Optional[str] = None
-        self._last_played: List[str] = []
         #: Файлы, покинувшие очередь, но пока не удалённые (нет замены — держим буфер).
         self._pending_delete: List[str] = []
         #: Флаг «идёт объявление» (счётчик, общий для speak/play_sample).
@@ -909,11 +908,6 @@ class RadioController(Controller):
         limit = int(getattr(self.config.audio, "announce_max", 60) or 60)
         return max(0, min(100, min(limit, 40)))
 
-    def dedupe_played(self, played: List[str]) -> List[str]:
-        """Запоминает сыгранные локальные файлы (для отложенного удаления)."""
-        self._last_played = list(played)
-        return self._last_played
-
     # --- информация для UI ----------------------------------------------
 
     def status(self) -> Dict[str, Any]:
@@ -1062,15 +1056,3 @@ class RadioController(Controller):
                 log.info("Удалён проигранный трек: %s", base)
         except OSError as exc:
             log.debug("Не удалось удалить %s: %s", base, exc)
-
-    def remove_played_files(self) -> List[str]:
-        """Удаляет локальные файлы, помеченные как сыгранные."""
-        removed = []
-        for name in list(self._last_played):
-            try:
-                if self.playlist.remove(name):
-                    removed.append(name)
-            except PlaylistError:
-                continue
-        self._last_played = []
-        return removed

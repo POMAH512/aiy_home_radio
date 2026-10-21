@@ -63,12 +63,6 @@ _NETWORK_WAIT_SECONDS = 45.0
 #: Пауза между проверками сети.
 _NETWORK_POLL_SECONDS = 2.0
 
-#: Сколько секунд ждать готовности аудио (Pulse/плеер).
-_AUDIO_WAIT_SECONDS = 30.0
-
-#: Пауза между проверками готовности аудио.
-_AUDIO_POLL_SECONDS = 2.0
-
 _IPV4_RE = re.compile(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})")
 _IPV4_FULL_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
 
@@ -431,16 +425,6 @@ def audio_ready(player: str = "auto") -> bool:
         if len(line.split()) > 1
     ]
     return any("auto_null" not in name for name in names)
-
-
-def wait_for_audio(config: Config, timeout: float = _AUDIO_WAIT_SECONDS) -> bool:
-    """Ограниченно ждёт готовности аудио; ``True`` — если дождались."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if audio_ready(config.audio.player):
-            return True
-        time.sleep(_AUDIO_POLL_SECONDS)
-    return audio_ready(config.audio.player)
 
 
 def wait_for_network(timeout: float = _NETWORK_WAIT_SECONDS) -> bool:
