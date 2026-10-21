@@ -791,6 +791,10 @@ class TTS:
         """Устанавливает громкость sink-input в процентах (0..150)."""
         self._mixer_port.set_volume(index, percent)
 
+    def ducked(self):
+        """Публичный контекст общего приглушения (писк поверх эфира)."""
+        return self._ducked()
+
     def _ducked(self, restore: Optional[Callable[[int], None]] = None):
         """Контекстный менеджер: приглушает sink-input MPD и восстанавливает его.
 

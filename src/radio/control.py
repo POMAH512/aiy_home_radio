@@ -99,10 +99,14 @@ class RadioController(Controller):
         self._pauser = MusicPauser(self.mpd, lambda: self.source)
         #: Единый порядок «объявление → пауза/duck → игра».
         self._session = AudioSession(self.tts, self._pauser, self._announcer)
-        #: Единый писк нажатия (WAV через ffmpeg|pacat, без TTS/ducking).
-        self._beep = BeepService(
-            latency_ms=getattr(config.audio, "sample_latency_ms", None)
+        #: Единый писк нажатия: постоянный поток pacat на процесс.
+        self._beep = BeepService.shared(
+            latency_ms=getattr(config.audio, "sample_latency_ms", None),
+            ducker=lambda: self._session.ducked(),
         )
+        # Прогрев потока: единственный провал музыки от открытия sink-input
+        # случается на старте, а не на первом нажатии (см. BeepService.warm).
+        self._beep.warm()
         legacy_beep = getattr(config.audio, "beep_file", None)
         if legacy_beep:
             log.warning(
@@ -630,9 +634,26 @@ class RadioController(Controller):
         return applied
 
     def volume_step(self, delta: int) -> int:
-        """Меняет громкость на ``delta`` с учётом границ."""
+        """Меняет громкость на шаг и привязывает результат к сетке шага.
+
+        Кнопка приводит громкость к сетке шага (5): если MPD стоит на
+        «некруглом» значении (17 — выставили из веба или другим клиентом),
+        то «вверх» даёт 20, «вниз» — 15 (а не 22/12). Иначе озвучка просит
+        незакешированную фразу «Громкость 22» и отвечает с задержкой синтеза.
+        """
+        step = abs(int(delta))
         current = self.mpd.volume()
-        applied = self.set_volume(current + delta)
+        if step <= 1:
+            target = current + int(delta)
+        elif delta > 0:
+            target = -(-current // step) * step
+            if target <= current:
+                target += step
+        else:
+            target = (current // step) * step
+            if target >= current:
+                target -= step
+        applied = self.set_volume(target)
         log.info("Громкость: volume_step(%+d) от %s → %s", delta, current, applied)
         return applied
 

@@ -5,6 +5,16 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
+class _NoDuck:
+    """Пустой контекст: игрок не умеет ducking (тесты, фолбэки)."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+
 class AudioSession:
     """Обёртка объявления: announcer → pauser → проигрывание с ducking'ом.
 
@@ -22,6 +32,19 @@ class AudioSession:
     def is_announcing(self) -> bool:
         """True, пока идёт объявление (для LED)."""
         return bool(self._announcer.active)
+
+    def ducked(self):
+        """Контекст общего приглушения музыки (для писка поверх эфира).
+
+        Писк идёт в отдельный поток, но voiceHAT не смешивает два sink-input:
+        пока музыка звучит на своей громкости, появление писка даёт провал
+        ~0.5 с. Поэтому на время писка музыку приглушаем так же, как на
+        объявлении, — провал становится неслышимым.
+        """
+        ducked = getattr(self._player, "ducked", None)
+        if ducked is None:
+            return _NoDuck()
+        return ducked()
 
     def speak(self, path: Any, volume: Optional[int] = None) -> None:
         """Озвучивает готовый файл: пауза (если плейлист), ducking, игра."""

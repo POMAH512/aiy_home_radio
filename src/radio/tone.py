@@ -97,6 +97,35 @@ def parse_sink_input(text: str, pid: int) -> Optional[int]:
     return parse_sink_input_by_pid(text, pid)
 
 
+def make_beep_pcm(
+    seconds: float = BEEP_SECONDS,
+    freq: float = BEEP_FREQ,
+    amplitude: float = BEEP_AMPLITUDE,
+    rate: int = 48000,
+    channels: int = 2,
+) -> bytes:
+    """PCM (s16le, ``channels`` каналов) для писка — без WAV-файла.
+
+    Нужен постоянному потоку ``pacat``: писк пишется прямо в уже открытый
+    sink-input. Фейды по краям — те же 10 мс, чтобы не было щелчка.
+    """
+    rate = max(1, int(rate))
+    channels = max(1, int(channels))
+    period = max(1, int(round(rate / float(freq))))
+    scale = float(amplitude) * 32767.0
+    unit = [int(math.sin(2.0 * math.pi * i / period) * scale) for i in range(period)]
+    frames = int(rate * float(seconds))
+    samples = (unit * (frames // len(unit) + 1))[:frames]
+    fade = min(len(samples) // 2, int(rate * 0.01))
+    for i in range(fade):
+        k = i / fade
+        samples[i] = int(samples[i] * k)
+        samples[-1 - i] = int(samples[-1 - i] * k)
+    if channels > 1:
+        samples = [value for value in samples for _ in range(channels)]
+    return array.array("h", samples).tobytes()
+
+
 def make_beep(directory=None) -> Optional["Tone"]:
     """Готовый легаси-писк или ``None``, если проигрывателя нет."""
     player = find_player()

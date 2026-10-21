@@ -36,6 +36,10 @@ class FakeMPD:
     def volume(self):
         return self._volume
 
+    def set_volume(self, value):
+        self._volume = max(0, min(100, int(value)))
+        return self._volume
+
     def current(self):
         return {"file": self._current} if self._current else {}
 
@@ -649,3 +653,32 @@ def test_play_sample_missing_file_is_not_announcing(tmp_path) -> None:
     ctrl.play_sample(tmp_path / "нет-такого.mp3")
     assert ctrl.is_announcing() is False
 
+
+def test_volume_step_rounds_up_to_step_grid() -> None:
+    """Некруглая громкость (17) + шаг 5 → 20, а не 22 (фраза из кеша)."""
+    ctrl = _controller()
+    ctrl.mpd._volume = 17
+    assert ctrl.volume_step(5) == 20
+    assert ctrl.mpd.volume() == 20
+
+
+def test_volume_step_rounds_down_to_step_grid() -> None:
+    """Некруглая громкость (17) − шаг 5 → 15."""
+    ctrl = _controller()
+    ctrl.mpd._volume = 17
+    assert ctrl.volume_step(-5) == 15
+    assert ctrl.mpd.volume() == 15
+
+
+def test_volume_step_on_grid_keeps_exact_step() -> None:
+    """На сетке шаг сохраняется без округления: 20 +5 → 25."""
+    ctrl = _controller()
+    ctrl.mpd._volume = 20
+    assert ctrl.volume_step(5) == 25
+
+
+def test_volume_step_clamps_at_limit() -> None:
+    """За верхней границей остаётся максимум."""
+    ctrl = _controller()
+    ctrl.mpd._volume = 98
+    assert ctrl.volume_step(5) == 100
