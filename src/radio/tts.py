@@ -28,7 +28,9 @@ from pathlib import Path
 from typing import Callable, List, Optional, Set
 
 from . import netutil
+from .audio.ducking import SharedDuck
 from .audio.errors import TTSError
+from .audio.mixer import PulseMixer
 from .audio.pacat import (
     _FFPROBE_TIMEOUT,
     _PCM_CHANNELS,
@@ -57,11 +59,9 @@ from .audio.pacat import (
     wait_pipeline_process,
 )
 from .audio.pulse import (
-    _SINK_INPUT_RE,
-    _VOLUME_RE,
     c_locale_env,
-    parse_sink_input_index,
-    parse_sink_input_volume,
+    parse_sink_input_index,  # noqa: F401 - реэкспорт для radio.init/тестов
+    parse_sink_input_volume,  # noqa: F401 - реэкспорт для тестов
 )
 from .config import AudioConfig, NetConfig
 from .tone import parse_sink_input
@@ -145,6 +145,17 @@ class TTS:
         self.audio = audio
         self.cache_dir = Path(cache_dir)
         self.net = net or NetConfig()
+        #: Единый пульт PulseAudio (все вызовы pactl — через ``run``).
+        #: Лямбда, а не связанный метод: monkeypatch ``_run_mixer`` продолжает
+        #: работать и после создания порта.
+        self._mixer_port = PulseMixer(
+            lambda args, timeout=5.0: self._run_mixer(args, timeout),
+            getattr(self.audio, "duck_input_name", "") or "",
+        )
+        #: Общий владелец рефкаунта ducking (вложенные объявления/бипы).
+        self._duck = SharedDuck(
+            self._mixer_port, int(self.audio.duck_level)
+        )
         #: Временные файлы длинных (некешируемых) фраз: удаляются после проигрывания.
         self._transient: Set[Path] = set()
         #: Диагностика последнего синтеза: ``(секунды, кеш?, текст)``.
@@ -782,70 +793,33 @@ class TTS:
         )
 
     def find_sink_input(self) -> Optional[int]:
-        """Индекс sink-input MPD в PulseAudio (по ``application.name``) или ``None``.
-
-        ``None`` — MPD сейчас ничего не отдаёт (нет sink-input): приглушать нечего,
-        это не ошибка. Локаль форсируется в ``C`` (см. :func:`_c_locale_env`),
-        иначе заголовок блока локализуется и индекс не находится.
-        """
-        name = (getattr(self.audio, "duck_input_name", "") or "").strip()
-        if not name:
-            return None
-        try:
-            result = self._run_mixer(["list", "sink-inputs"])
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return parse_sink_input_index(result.stdout or "", name)
+        """Индекс sink-input MPD в PulseAudio (делегат в :attr:`_mixer_port`)."""
+        return self._mixer_port.find_sink_input()
 
     def get_sink_input_volume(self, index: int) -> Optional[int]:
-        """Текущая громкость sink-input в процентах или ``None`` при неудаче.
-
-        Основной путь — разбор ``pactl list sink-inputs`` (одна команда, без лишнего
-        round-trip). ``pactl get-sink-input-volume`` есть не во всех версиях PA (в
-        12.2 нет: ``No valid command specified.``), поэтому он — только
-        последний резерв. Метод НИКОГДА не поднимает исключений.
-        """
-        try:
-            result = self._run_mixer(["list", "sink-inputs"])
-        except (OSError, subprocess.SubprocessError):
-            result = None
-        if result is not None:
-            volume = parse_sink_input_volume(result.stdout or "", index)
-            if volume is not None:
-                return volume
-        # Последний резерв: команда есть только в новых PA; на 12.2 не сработает.
-        try:
-            fallback = self._run_mixer(["get-sink-input-volume", str(index)])
-        except (OSError, subprocess.SubprocessError):
-            return None
-        output = (fallback.stdout or "").strip()
-        if not output or "No valid command specified" in output:
-            return None
-        match = _VOLUME_RE.search(output)
-        return int(match.group(1)) if match else None
+        """Громкость sink-input в процентах (делегат в :attr:`_mixer_port`)."""
+        return self._mixer_port.get_volume(index)
 
     def set_sink_input_volume(self, index: int, percent: int) -> None:
         """Устанавливает громкость sink-input в процентах (0..150)."""
-        level = max(0, min(150, int(percent)))
-        try:
-            self._run_mixer(["set-sink-input-volume", str(index), f"{level}%"])
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.warning("Не удалось изменить громкость sink-input %s: %s", index, exc)
+        self._mixer_port.set_volume(index, percent)
 
     def _ducked(self, restore: Optional[Callable[[int], None]] = None):
-        """Контекстный менеджер: приглушает sink-input MPD и восстанавливает его."""
+        """Контекстный менеджер: приглушает sink-input MPD и восстанавливает его.
+
+        Обычный путь (``restore is None``) идёт через общий :attr:`_duck`:
+        вложенные входы не читают громкость повторно и не снимают приглушение
+        раньше последнего выхода.
+        """
         return _DuckContext(self, restore)
 
 
 class _DuckContext:
-    """Приглушение ЗВУКА MPD (его sink-input) на время объявления.
+    """Фасад совместимости над общим рефкаунтом :class:`SharedDuck`.
 
-    Глобальный sink НЕ трогаем: иначе тише становится и само объявление. Если
-    sink-input MPD не найден (станция не играет) — ничего не делаем, без ошибок.
-    Громкость читается через :meth:`TTS.get_sink_input_volume` (разбор ``pactl
-    list sink-inputs`` с принудительной локалью ``C``; ``get-sink-input-volume``
-    в PA 12.2 отсутствует). Дукинг включается ТОЛЬКО если исходную громкость
-    удалось прочитать (иначе было бы нечего восстанавливать).
+    ``restore is None`` — обычный путь через ``TTS._duck`` (общий счётчик).
+    Явный ``restore`` сохраняет прежнее поведение: независимый контекст,
+    который на СВОЁМ выходе вызывает колбэк вместо ``set_sink_input_volume``.
     """
 
     def __init__(self, tts: TTS, restore: Optional[Callable[[int], None]] = None) -> None:
@@ -855,6 +829,9 @@ class _DuckContext:
         self._original: Optional[int] = None
 
     def __enter__(self) -> "_DuckContext":
+        if self._restore is None:
+            self._tts._duck.__enter__()
+            return self
         try:
             self._index = self._tts.find_sink_input()
         except Exception:  # noqa: BLE001 - доступ к PulseAudio не критичен
@@ -867,9 +844,9 @@ class _DuckContext:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self._restore is None:
+            self._tts._duck.__exit__(exc_type, exc, tb)
+            return
         if self._index is None or self._original is None:
             return
-        if self._restore is not None:
-            self._restore(self._original)
-        else:
-            self._tts.set_sink_input_volume(self._index, self._original)
+        self._restore(self._original)

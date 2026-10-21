@@ -1151,10 +1151,12 @@ def test_duck_context_ducks_and_restores(tmp_path, monkeypatch) -> None:
     """Исходная 100 + duck_level 25 → заглушить до 25, затем вернуть 100."""
     engine = TTS(AudioConfig(duck_level=25), tmp_path)
     calls = []
-    monkeypatch.setattr(engine, "find_sink_input", lambda: 7)
-    monkeypatch.setattr(engine, "get_sink_input_volume", lambda _idx: 100)
+    monkeypatch.setattr(engine._mixer_port, "find_sink_input", lambda: 7)
+    monkeypatch.setattr(engine._mixer_port, "get_volume", lambda _idx: 100)
     monkeypatch.setattr(
-        engine, "set_sink_input_volume", lambda idx, pct: calls.append((idx, pct))
+        engine._mixer_port,
+        "set_volume",
+        lambda idx, pct: calls.append((idx, pct)),
     )
 
     with engine._ducked():
@@ -1167,10 +1169,12 @@ def test_duck_context_noop_when_volume_unknown(tmp_path, monkeypatch) -> None:
     """Не удалось прочитать громкость → дукинг не включаем и нечего восстанавливать."""
     engine = TTS(AudioConfig(duck_level=25), tmp_path)
     calls = []
-    monkeypatch.setattr(engine, "find_sink_input", lambda: 7)
-    monkeypatch.setattr(engine, "get_sink_input_volume", lambda _idx: None)
+    monkeypatch.setattr(engine._mixer_port, "find_sink_input", lambda: 7)
+    monkeypatch.setattr(engine._mixer_port, "get_volume", lambda _idx: None)
     monkeypatch.setattr(
-        engine, "set_sink_input_volume", lambda idx, pct: calls.append((idx, pct))
+        engine._mixer_port,
+        "set_volume",
+        lambda idx, pct: calls.append((idx, pct)),
     )
 
     with engine._ducked():
