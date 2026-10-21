@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -334,6 +335,7 @@ class WaveSyncWorker:
             self._scheduler = Scheduler(
                 parse_schedule(path),
                 catch_up_minutes=self.catch_up_minutes,
+                started_at=datetime.now(),
             )
             self._schedule_signature = signature
         return self._scheduler

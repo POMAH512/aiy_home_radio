@@ -147,11 +147,16 @@ class Scheduler:
         cooldown: float = 61.0,
         clock: Callable[[], float] = time.monotonic,
         catch_up_minutes: int = DEFAULT_CATCH_UP_MINUTES,
+        started_at: Optional[datetime] = None,
     ) -> None:
         self.entries = list(entries)
         self.cooldown = cooldown
         self._clock = clock
         self._last_ts = 0.0
+        #: Момент старта сервиса. Пропуски, случившиеся ДО него, не считаются
+        #: нашими: без этого каждый рестарт писал бы WARNING за все события
+        #: сегодняшнего дня, которые прошли, пока сервис не работал.
+        self.started_at = started_at
         #: ``(дата наступления, индекс события)`` — успешно отработавшие.
         self._fired: Dict[Tuple[date, int], None] = {}
         #: ``(дата наступления, индекс события)`` — о пропуске уже предупредили.
@@ -202,7 +207,8 @@ class Scheduler:
                 if key in self._fired:
                     continue
                 if lateness > self._window:
-                    self._warn_missed(entry, index, due_date, lateness)
+                    if self._was_running_at(now - lateness):
+                        self._warn_missed(entry, index, due_date, lateness)
                     continue
 
             key = (due_date, index)
@@ -267,6 +273,12 @@ class Scheduler:
         if lateness <= self._window:
             return due_yesterday.date(), lateness
         return None
+
+    def _was_running_at(self, moment: datetime) -> bool:
+        """Работал ли сервис в момент ``moment`` (``started_at`` не задан — да)."""
+        if self.started_at is None:
+            return True
+        return moment >= self.started_at
 
     def _warn_missed(
         self, entry: ScheduleEntry, index: int, due_date: date, lateness: timedelta

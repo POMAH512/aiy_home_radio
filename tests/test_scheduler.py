@@ -236,6 +236,41 @@ def test_event_too_late_for_small_window_warns(caplog) -> None:
     )
 
 
+def test_missed_before_start_is_not_warned(caplog) -> None:
+    """События, прошедшие до старта сервиса, не считаются нашим пропуском."""
+    entry = scheduler.ScheduleEntry("08:00", "weather")
+    sched = scheduler.Scheduler(
+        [entry],
+        cooldown=0.0,
+        clock=lambda: 0.0,
+        catch_up_minutes=15,
+        started_at=datetime(2026, 10, 17, 12, 0, 0),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="radio.scheduler"):
+        assert sched.poll(datetime(2026, 10, 17, 20, 38, 0)) == []
+
+    assert not [r for r in caplog.records if "пропущено" in r.getMessage()]
+
+
+def test_missed_after_start_is_warned(caplog) -> None:
+    """Событие, ставшее просроченным уже при работающем сервисе, — предупреждаем."""
+    entry = scheduler.ScheduleEntry("08:00", "weather")
+    sched = scheduler.Scheduler(
+        [entry],
+        cooldown=0.0,
+        clock=lambda: 0.0,
+        catch_up_minutes=15,
+        started_at=datetime(2026, 10, 17, 7, 0, 0),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="radio.scheduler"):
+        assert sched.poll(datetime(2026, 10, 17, 8, 40, 0)) == []
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("08:00" in message and "пропущено" in message for message in messages)
+
+
 def test_missed_warning_logged_once_per_day(caplog) -> None:
     """Опоздание 40 мин: не играем и предупреждаем один раз за сутки."""
     entry = scheduler.ScheduleEntry("08:00", "weather")
