@@ -404,90 +404,103 @@ def test_beep_stop_and_close_are_safe(tmp_path) -> None:
     service.close()
     service.start(10)
 
-class _FakeStream:
+class _FakeProcess:
     """Заглушка процесса ``pacat``: копит записанное в stdin."""
 
-    def __init__(self, exit_code=None):
+    def __init__(self):
         self.written = bytearray()
+        self.closed = False
+        self.returncode = 0
         self.stdin = self
-        self._exit_code = exit_code
 
     def write(self, data):
         self.written.extend(data)
         return len(data)
 
-    def flush(self):
-        pass
-
     def close(self):
-        pass
+        self.closed = True
 
     def poll(self):
-        return self._exit_code
-
-    def terminate(self):
-        self._exit_code = 0
+        return self.returncode
 
     def wait(self, timeout=None):
-        return 0
+        return self.returncode
 
     def kill(self):
-        self._exit_code = 0
+        self.returncode = -9
 
 
-def test_beep_writes_into_persistent_pacat_stream(tmp_path, monkeypatch) -> None:
-    """Штатный путь — запись PCM в уже открытый pacat, без новых процессов."""
+def test_beep_spawns_new_pacat_process_per_press(tmp_path, monkeypatch) -> None:
+    """Каждое нажатие — свой короткий процесс: писки не копятся в очереди."""
     _patch_which(monkeypatch, {"pacat"})
-    stream = _FakeStream()
+    processes = []
     commands = []
-    monkeypatch.setattr(
-        beep_mod.subprocess, "Popen", lambda cmd, **kw: commands.append(list(cmd)) or stream
-    )
-    service = BeepService(path=tmp_path / "beep.wav")
-    monkeypatch.setattr(service, "_ensure_wav", lambda: True)
 
-    service.play(None)
+    def popen(cmd, **kw):
+        commands.append(list(cmd))
+        proc = _FakeProcess()
+        processes.append(proc)
+        return proc
 
-    assert len(commands) == 1 and "--playback" in commands[0]
-    assert service._beep_pcm() in bytes(stream.written)
-    service.close()
-
-
-def test_beep_stream_is_reused_between_presses(tmp_path, monkeypatch) -> None:
-    """Второй писк не открывает новый sink-input (иначе рвётся музыка)."""
-    _patch_which(monkeypatch, {"pacat"})
-    stream = _FakeStream()
-    commands = []
-    monkeypatch.setattr(
-        beep_mod.subprocess, "Popen", lambda cmd, **kw: commands.append(list(cmd)) or stream
-    )
+    monkeypatch.setattr(beep_mod.subprocess, "Popen", popen)
     service = BeepService(path=tmp_path / "beep.wav")
     monkeypatch.setattr(service, "_ensure_wav", lambda: True)
 
     service.play(30)
     service.play(60)
 
-    assert len(commands) == 1
+    assert len(commands) == 2
+    assert all("--playback" in cmd for cmd in commands)
+    assert processes[0].closed and processes[1].closed
+    assert service._scaled_pcm(30) in bytes(processes[0].written)
+    assert service._scaled_pcm(60) in bytes(processes[1].written)
     service.close()
 
 
-def test_beep_stream_restarts_when_dead(tmp_path, monkeypatch) -> None:
-    """Умерший между нажатиями поток переоткрывается при следующем писке."""
+def _latency_of(command) -> int:
+    """Значение ``--latency-msec`` из команды ``pacat`` (0 — флага нет)."""
+    parts = list(command)
+    if "--latency-msec" not in parts:
+        return 0
+    return int(parts[parts.index("--latency-msec") + 1])
+
+
+def test_beep_pacat_latency_is_small_by_default(tmp_path, monkeypatch) -> None:
+    """Латентность писка мала (120 мс), а не 500: иначе писк ждёт буфер."""
     _patch_which(monkeypatch, {"pacat"})
-    first = _FakeStream()
-    second = _FakeStream()
-    streams = [first, second]
+    commands = []
     monkeypatch.setattr(
-        beep_mod.subprocess, "Popen", lambda cmd, **kw: streams.pop(0)
+        beep_mod.subprocess,
+        "Popen",
+        lambda cmd, **kw: commands.append(list(cmd)) or _FakeProcess(),
     )
     service = BeepService(path=tmp_path / "beep.wav")
     monkeypatch.setattr(service, "_ensure_wav", lambda: True)
-
     service.play(50)
-    first._exit_code = 1  # pacat завершился между нажатиями
-    service.play(50)
+    assert _latency_of(commands[0]) == 120
 
-    assert second.written
+    explicit = BeepService(path=tmp_path / "beep.wav", latency_ms=250)
+    monkeypatch.setattr(explicit, "_ensure_wav", lambda: True)
+    explicit.play(50)
+    assert _latency_of(commands[1]) == 250
+    service.close()
+    explicit.close()
+
+
+def test_beep_pacat_failure_falls_back_to_native(tmp_path, monkeypatch) -> None:
+    """Неудача pacat (код возврата) — пробуем нативный проигрыватель."""
+    _patch_which(monkeypatch, {"pacat", "paplay"})
+    proc = _FakeProcess()
+    proc.returncode = 1
+    monkeypatch.setattr(beep_mod.subprocess, "Popen", lambda cmd, **kw: proc)
+    captured = {}
+    _patch_native_run(monkeypatch, captured)
+    service = BeepService(path=tmp_path / "beep.wav")
+    monkeypatch.setattr(service, "_ensure_wav", lambda: True)
+
+    service.play(40)
+
+    assert [c[0] for c in captured.get("commands", [])] == ["paplay"]
     service.close()
 
 
@@ -501,8 +514,10 @@ def test_beep_pcm_volume_scales_samples(tmp_path) -> None:
     peak_raw = max(abs(v) for v in struct.unpack("<%dh" % (len(raw) // 2), raw))
     peak_half = max(abs(v) for v in struct.unpack("<%dh" % (len(half) // 2), half))
     assert peak_half == int(peak_raw * 0.5)
+
+
 def test_beep_shared_is_one_instance_per_process(tmp_path, monkeypatch) -> None:
-    """Кнопка и controller.beep пишут в ОДИН поток pacat."""
+    """Кнопка и controller.beep используют один экземпляр сервиса."""
     _patch_which(monkeypatch, {"pacat"})
     monkeypatch.setattr(BeepService, "_shared", None)
     first = BeepService.shared(path=tmp_path / "a.wav")
@@ -510,26 +525,25 @@ def test_beep_shared_is_one_instance_per_process(tmp_path, monkeypatch) -> None:
     assert first is second
 
 
-def test_beep_warm_opens_stream_once(tmp_path, monkeypatch) -> None:
-    """Прогрев открывает поток заранее: первое нажатие без задержки."""
+def test_beep_warm_does_not_spawn_process(tmp_path, monkeypatch) -> None:
+    """Прогрев готовит PCM/WAV и не открывает поток (иначе снова очередь)."""
     _patch_which(monkeypatch, {"pacat"})
-    stream = _FakeStream()
     commands = []
     monkeypatch.setattr(
-        beep_mod.subprocess, "Popen", lambda cmd, **kw: commands.append(list(cmd)) or stream
+        beep_mod.subprocess,
+        "Popen",
+        lambda cmd, **kw: commands.append(list(cmd)) or _FakeProcess(),
     )
     service = BeepService(path=tmp_path / "beep.wav")
 
     assert service.warm() is True
     assert service.warm() is True
-    assert len(commands) == 1
-    service.play(50)
-    assert len(commands) == 1  # писк ушёл в уже открытый поток
+    assert commands == []
+    assert service._pcm is not None
     service.close()
 def test_beep_ducks_music_around_play(tmp_path, monkeypatch) -> None:
     """Писк приглушает музыку на своё время: провал карты не слышен."""
     _patch_which(monkeypatch, {"pacat"})
-    stream = _FakeStream()
     events = []
 
     class _Duck:
@@ -541,22 +555,25 @@ def test_beep_ducks_music_around_play(tmp_path, monkeypatch) -> None:
             events.append("unduck")
             return False
 
-    monkeypatch.setattr(beep_mod.subprocess, "Popen", lambda cmd, **kw: stream)
+    def popen(cmd, **kw):
+        events.append("spawn")
+        return _FakeProcess()
+
+    monkeypatch.setattr(beep_mod.subprocess, "Popen", popen)
     service = BeepService(path=tmp_path / "beep.wav", ducker=lambda: _Duck())
     monkeypatch.setattr(service, "_ensure_wav", lambda: True)
 
     service.play(50)
 
-    assert events == ["duck", "unduck"]
-    assert service._scaled_pcm(50)[:200] in bytes(stream.written)
+    assert events == ["duck", "spawn", "unduck"]
     service.close()
 
 
 def test_beep_survives_broken_ducker(tmp_path, monkeypatch) -> None:
     """Сломанный ducking не мешает писку."""
     _patch_which(monkeypatch, {"pacat"})
-    stream = _FakeStream()
-    monkeypatch.setattr(beep_mod.subprocess, "Popen", lambda cmd, **kw: stream)
+    proc = _FakeProcess()
+    monkeypatch.setattr(beep_mod.subprocess, "Popen", lambda cmd, **kw: proc)
 
     def boom():
         raise RuntimeError("pactl упал")
@@ -565,5 +582,5 @@ def test_beep_survives_broken_ducker(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(service, "_ensure_wav", lambda: True)
 
     service.play(50)
-    assert service._scaled_pcm(50)[:200] in bytes(stream.written)
+    assert service._scaled_pcm(50)[:200] in bytes(proc.written)
     service.close()

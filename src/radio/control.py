@@ -99,13 +99,12 @@ class RadioController(Controller):
         self._pauser = MusicPauser(self.mpd, lambda: self.source)
         #: Единый порядок «объявление → пауза/duck → игра».
         self._session = AudioSession(self.tts, self._pauser, self._announcer)
-        #: Единый писк нажатия: постоянный поток pacat на процесс.
+        #: Единый писк нажатия: один короткий процесс pacat на нажатие.
         self._beep = BeepService.shared(
-            latency_ms=getattr(config.audio, "sample_latency_ms", None),
             ducker=lambda: self._session.ducked(),
         )
-        # Прогрев потока: единственный провал музыки от открытия sink-input
-        # случается на старте, а не на первом нажатии (см. BeepService.warm).
+        # Прогрев: готовим PCM/WAV заранее, чтобы первое нажатие не тратило
+        # время на генерацию (см. BeepService.warm).
         self._beep.warm()
         legacy_beep = getattr(config.audio, "beep_file", None)
         if legacy_beep:

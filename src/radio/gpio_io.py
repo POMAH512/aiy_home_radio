@@ -146,12 +146,9 @@ class GestureController:
         """Единый писк с буфером ``audio.sample_latency_ms`` из конфига.
 
         Берём общий на процесс сервис (его же использует ``controller.beep``):
-        один поток ``pacat`` на приложение, уже прогретый при старте.
+        один экземпляр на приложение, PCM прогрет при старте.
         """
-        audio = getattr(getattr(self.controller, "config", None), "audio", None)
-        return BeepService.shared(
-            latency_ms=getattr(audio, "sample_latency_ms", None)
-        )
+        return BeepService.shared()
 
     def _wire_events(self) -> None:
         if hasattr(self._button, "when_pressed"):

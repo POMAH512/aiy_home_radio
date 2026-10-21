@@ -1,20 +1,22 @@
 """Единый писк нажатия: короткий сигнал, звучащий поверх эфира.
 
-Штатный путь — **постоянный поток ``pacat``**: он открывается один раз и в него
-пишется PCM писка. Это принципиально для voiceHAT: появление и исчезновение
-любого нового sink-input (даже с файлом тишины) роняет текущий поток MPD на
-0.4–0.5 с — слышно как «заикание» музыки. Замерено: три ``paplay`` подряд дают
-10 провалов до 960 мс, а три записи в уже открытый ``pacat`` — ни одного
-(единственный провал приходится на открытие/закрытие самого потока).
+Писк — ровно один короткий процесс ``pacat`` на нажатие: PCM (s16le, стерео,
+48 кГц) готовится в памяти, громкость применяется масштабированием сэмплов, без
+PulseAudio-микшера. ``--latency-msec`` для писка маленький (120 мс): большой
+буфер (500 мс, как у сэмплов) означал бы, что писк встаёт в конец буфера и
+звучит с задержкой, а несколько нажатий выходят пачкой.
 
-Громкость применяется масштабированием PCM (0..100), без PA и без новых
-потоков. Если ``pacat`` недоступен, остаются нативные проигрыватели
-(``paplay`` → ``aplay``), а последним резервом — ``ffmpeg | pacat`` на один
-писк.
+Горький опыт voiceHAT: появление любого нового sink-input роняет текущий поток
+MPD на 0.4–0.5 с. Поэтому на время писка музыка приглушается (``ducker``):
+провал карты становится неслышимым. Держать постоянный поток и доливать в него
+тишину НЕЛЬЗЯ — буфер остаётся заполненным, и писки выстраиваются в очередь.
 
-Писк не участвует в ducking/очереди объявлений: он пишется в свой поток и
-звучит поверх музыки (решение пользователя). Ошибки звука не пробрасываются —
-писк необязательная обратная связь.
+Если ``pacat`` недоступен, остаются нативные проигрыватели (``paplay`` →
+``aplay``), а последним резервом — ``ffmpeg | pacat`` на один писк.
+
+Писк не участвует в ducking/очереди объявлений: он звучит поверх музыки
+(решение пользователя). Ошибки звука не пробрасываются — писк необязательная
+обратная связь.
 """
 
 from __future__ import annotations
@@ -44,15 +46,15 @@ _PCM_CHANNELS = 2
 _NATIVE_TIMEOUT = 5.0
 _PIPELINE_TIMEOUT = 5.0
 
+#: Таймаут одного процесса ``pacat`` (писк 0.1 с + запас на старт).
+_PACAT_TIMEOUT = 5.0
+
+#: Латентность потока писка по умолчанию, мс. Мало намеренно: при 500 мс писк
+#: ждёт заполнения буфера и звучит с задержкой, а серия нажатий — пачкой.
+_BEEP_LATENCY_MS = 120
+
 #: PA_VOLUME при 100% (``paplay --volume`` принимает именно эту шкалу).
 _PA_VOLUME_MAX = 65536
-
-#: Как часто доливать тишину в постоянный поток, сек. Поток не должен
-#: недоигрываться, иначе PA считает его underrun.
-_KEEPALIVE_SECONDS = 0.05
-
-#: Тишина для подкачки (столько же, сколько интервал подкачки).
-_SILENCE = b"\x00" * int(_PCM_RATE * _PCM_CHANNELS * 2 * _KEEPALIVE_SECONDS)
 
 #: Сколько писк считается звучащим после записи (для ``active``).
 _ACTIVE_SECONDS = 0.4
@@ -111,29 +113,15 @@ def resolve_native_player() -> Optional[str]:
     return None
 
 
-def build_stream_command(latency_ms: Optional[int] = None) -> List[str]:
-    """Команда постоянного потока ``pacat`` для записи писков."""
-    command = [
-        "pacat",
-        "--playback",
-        "--raw",
-        f"--format=s16le",
-        f"--rate={_PCM_RATE}",
-        f"--channels={_PCM_CHANNELS}",
-    ]
-    if latency_ms is not None:
-        command.append(f"--latency-msec={int(latency_ms)}")
-    return command
-
-
 class BeepService:
-    """Генерирует писк и пишет его в постоянный поток ``pacat``.
+    """Генерирует писк и проигрывает его одним коротким процессом ``pacat``.
 
-    Постоянный поток открывается лениво при первом писке и живёт до
-    :meth:`close`: так нажатия не создают новых sink-input и не роняют музыку.
+    Каждое нажатие — новый процесс с маленькой латентностью: так писк звучит
+    сразу и нажатия не выстраиваются в очередь (постоянный поток с большим
+    буфером копил писки и отдавал их пачкой).
     """
 
-    #: Общий сервис процесса: один поток ``pacat`` на всё приложение.
+    #: Общий сервис процесса: один экземпляр на всё приложение.
     _shared: Optional["BeepService"] = None
 
     @classmethod
@@ -163,14 +151,13 @@ class BeepService:
             if path is not None
             else tone.default_cache_dir() / tone.BEEP_FILENAME
         )
-        #: Латентность постоянного потока (и ffmpeg-фолбэка).
-        self.latency_ms = latency_ms
+        #: Латентность потока писка (и ffmpeg-фолбэка); малое значение — залог
+        #: того, что писк не ждёт заполнения буфера.
+        self.latency_ms = _BEEP_LATENCY_MS if latency_ms is None else latency_ms
         #: Фабрика контекста приглушения музыки на время писка (``None`` — без).
         self.ducker = ducker
         self._lock = threading.RLock()
         self._wav_lock = threading.Lock()
-        self._stream = None
-        self._keepalive: Optional[threading.Thread] = None
         self._threads: List[threading.Thread] = []
         self._pcm: Optional[bytes] = None
         self._scaled: Dict[int, bytes] = {}
@@ -246,88 +233,62 @@ class BeepService:
             self._scaled[level] = scaled
             return scaled
 
-    # --- постоянный поток -------------------------------------------------
+    # --- один процесс на писк ---------------------------------------------
 
-    def _start_stream(self) -> bool:
-        """Открывает постоянный поток ``pacat`` (один раз)."""
+    def _play_through_pacat(self, level: Optional[int]) -> bool:
+        """Проигрывает писк отдельным процессом ``pacat`` (``False`` — не вышло).
+
+        Новый процесс на каждый писк намеренно: постоянный поток с большим
+        буфером копил писки и отдавал их пачкой с задержкой. Цена — появление
+        sink-input на 0.1 с; его маскирует ducking музыки.
+        """
         if shutil.which("pacat") is None:
             return False
+        command = build_pacat_command(self.latency_ms)
         try:
-            self._stream = subprocess.Popen(
-                build_stream_command(self.latency_ms),
+            process = subprocess.Popen(
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             log.debug("Писк: pacat не запустился: %s", exc)
-            self._stream = None
             return False
-        self._keepalive = threading.Thread(
-            target=self._keep_stream, name="beep-stream", daemon=True
-        )
-        self._keepalive.start()
-        return True
-
-    def _keep_stream(self) -> None:
-        """Доливает тишину, чтобы поток не недоигрывался и не умирал."""
-        while not self._closed:
-            with self._lock:
-                stream = self._stream
-            if stream is None or stream.poll() is not None:
-                return
-            stdin = stream.stdin
-            if stdin is None:
-                return
-            try:
-                stdin.write(_SILENCE)
-                stdin.flush()
-            except (OSError, ValueError):
-                return
-            time.sleep(_KEEPALIVE_SECONDS)
-
-    def _close_stream(self) -> None:
-        """Закрывает постоянный поток (только при остановке сервиса)."""
-        with self._lock:
-            stream, self._stream = self._stream, None
-            keepalive, self._keepalive = self._keepalive, None
-        if keepalive is not None and keepalive.is_alive():
-            keepalive.join(timeout=1.0)
-        if stream is None:
-            return
-        try:
-            if stream.stdin is not None:
-                stream.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            stream.terminate()
-            stream.wait(timeout=1.0)
-        except Exception:  # noqa: BLE001 - процесс мог уже умереть
-            try:
-                stream.kill()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _write_stream(self, level: Optional[int]) -> bool:
-        """Пишет писк в постоянный поток; ``False`` — поток недоступен."""
-        with self._lock:
-            if self._stream is None or self._stream.poll() is not None:
-                self._stream = None
-                if not self._start_stream():
-                    return False
-            stream = self._stream
-        stdin = getattr(stream, "stdin", None)
+        stdin = getattr(process, "stdin", None)
         if stdin is None:
+            self._kill(process)
             return False
         try:
             stdin.write(self._scaled_pcm(level))
-            stdin.flush()
+            stdin.close()
         except (OSError, ValueError, AttributeError) as exc:
-            log.debug("Писк: запись в поток не удалась: %s", exc)
+            log.debug("Писк: запись в pacat не удалась: %s", exc)
+            self._kill(process)
+            return False
+        try:
+            process.wait(timeout=_PACAT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            log.debug("Писк: pacat не завершился за %.0f с", _PACAT_TIMEOUT)
+            self._kill(process)
+            return False
+        if getattr(process, "returncode", 0):
+            log.debug("Писк: pacat вернул код %s", process.returncode)
             return False
         self._last_play = time.monotonic()
         return True
+
+    @staticmethod
+    def _kill(process) -> None:
+        """Убивает процесс и дожидается его (без зомби)."""
+        try:
+            process.kill()
+        except Exception:  # noqa: BLE001 - процесс мог уже умереть
+            pass
+        try:
+            process.wait(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
 
     # --- воспроизведение -------------------------------------------------
 
@@ -349,7 +310,7 @@ class BeepService:
         level = _clamp_volume(volume)
         try:
             with self._ducked():
-                if self._write_stream(level):
+                if self._play_through_pacat(level):
                     return
             if self._play_native(level):
                 return
@@ -419,23 +380,20 @@ class BeepService:
                     pass
 
     def warm(self) -> bool:
-        """Открывает постоянный поток заранее.
+        """Готовит PCM и WAV заранее (поток больше не открывается).
 
-        Первое открытие sink-input роняет текущий поток MPD на ~0.5 с на
-        voiceHAT. Прогрев при старте сервиса переносит этот единственный
-        провал на запуск (когда эфир обычно ещё тих), и первое нажатие уже
-        звучит без задержки.
+        Раньше прогрев открывал постоянный ``pacat``; теперь каждый писк идёт
+        своим коротким процессом, поэтому греть нечего — только PCM.
+        Возвращает ``True``, если писк в принципе воспроизводим.
         """
-        with self._lock:
-            if self._closed or shutil.which("pacat") is None:
-                return False
-            if self._stream is not None and self._stream.poll() is None:
-                return True
-            self._stream = None
-            return self._start_stream()
+        if self._closed:
+            return False
+        self._beep_pcm()
+        self._ensure_wav()
+        return shutil.which("pacat") is not None or resolve_native_player() is not None
 
     def stop(self) -> None:
-        """Дожидается фоновых писков, поток оставляет открытым."""
+        """Дожидается фоновых писков."""
         with self._lock:
             threads = list(self._threads)
         for thread in threads:
@@ -443,11 +401,10 @@ class BeepService:
                 thread.join(timeout=0.5)
 
     def close(self) -> None:
-        """Останавливает сервис и закрывает постоянный поток."""
+        """Останавливает сервис (открытых потоков больше нет)."""
         with self._lock:
             self._closed = True
         self.stop()
-        self._close_stream()
 
 
 def _clamp_volume(volume: Optional[int]) -> Optional[int]:
