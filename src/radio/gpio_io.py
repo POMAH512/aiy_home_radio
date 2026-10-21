@@ -35,13 +35,17 @@ import socket
 import sys
 import threading
 import time
-from typing import Callable, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Dict, Optional
 
 from . import led
 from . import logsetup
 from . import stations as station_catalog
 from .audio.beep import BeepService
 from .config import GPIOConfig
+
+if TYPE_CHECKING:  # pragma: no cover - только для типов, без рантайм-зависимости
+    from .gpio_ports import ButtonActions, StatusSource
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +85,7 @@ class GestureController:
 
     def __init__(
         self,
-        controller,
+        controller: "ButtonActions",
         config: Optional[GPIOConfig] = None,
         button_factory: Optional[Callable[[], object]] = None,
         led_factory: Optional[Callable[[], object]] = None,
@@ -89,8 +93,12 @@ class GestureController:
         volume_step: int = 5,
         sleep: Callable[[float], None] = time.sleep,
         beep_factory: Optional[Callable[[], object]] = None,
+        stations_file: Optional[Path] = None,
     ) -> None:
+        self.actions = controller
+        #: Прежнее имя: часть вызовов/тестов обращается к ``gesture.controller``.
         self.controller = controller
+        self._stations_file = stations_file
         self.config = config or GPIOConfig()
         self.volume_step = int(
             getattr(self.config, "volume_click_step", volume_step)
@@ -196,8 +204,7 @@ class GestureController:
         Кроме «выключения» прогреваем «Мой плейлист», «Плейлист» и «Радио <имя>»
         для каждой станции — иначе первое переключение звучит с задержкой.
         """
-        tts = getattr(self.controller, "tts", None)
-        prepare = getattr(tts, "prepare", None)
+        prepare = getattr(self.actions, "prepare_phrase", None)
         if not callable(prepare):
             return
         for attr, text in (
@@ -214,8 +221,7 @@ class GestureController:
                 log.info("GPIO: фраза %r подготовлена: %s", text, path)
 
         # Каталог в процессе radio-gpio может быть не загружен — читаем файл.
-        cfg = getattr(self.controller, "config", None)
-        stations_file = getattr(getattr(cfg, "paths", None), "stations_file", None)
+        stations_file = self._stations_file
         if stations_file is not None:
             try:
                 station_catalog.load(stations_file)
@@ -251,8 +257,7 @@ class GestureController:
         """Играет заранее подготовленный файл фразы (без gTTS в момент вехи)."""
         if path is None:
             return
-        tts = getattr(self.controller, "tts", None)
-        play = getattr(tts, "play_prepared", None)
+        play = getattr(self.actions, "play_phrase", None)
         if not callable(play):
             return
         try:
@@ -306,7 +311,7 @@ class GestureController:
                 source_done = True
                 log.info("GPIO: веха %.0f с — смена источника", elapsed)
                 try:
-                    label = self.controller.source_target_label()
+                    label = self.actions.source_target_label()
                 except Exception as exc:  # noqa: BLE001 - переключение всё равно нужно
                     log.warning("GPIO: целевой источник не определён: %s", exc)
                     label = None
@@ -315,14 +320,14 @@ class GestureController:
                     try:
                         # Сначала договариваем фразу, только потом переключаем:
                         # пользователь должен услышать, куда переходим.
-                        self.controller.speak(label)
+                        self.actions.speak(label)
                     except Exception as exc:  # noqa: BLE001
                         log.warning("GPIO: источник не озвучен: %s", exc)
                     speak_elapsed = time.monotonic() - speak_started
                 else:
                     speak_elapsed = 0.0
                 try:
-                    self.controller.toggle_source()
+                    self.actions.toggle_source()
                     log.info(
                         "GPIO: сказали %r за %.2f с, переключили источник",
                         label or "—",
@@ -339,7 +344,7 @@ class GestureController:
                 self._play_prepared(self._poweroff_path)
                 self._sleep(_POWEROFF_PHRASE_DELAY)
                 try:
-                    self.controller.poweroff()
+                    self.actions.poweroff()
                 except Exception as exc:  # noqa: BLE001 - выключение не роняем
                     log.error("GPIO: poweroff не удался: %s", exc)
                 break
@@ -379,15 +384,15 @@ class GestureController:
 
         action = GESTURES.get(count)
         if action == "next":
-            self.controller.next()
+            self.actions.next()
             if getattr(self.controller, "source", None) == "radio":
-                self.controller.speak_current()
+                self.actions.speak_current()
         elif action == "play_pause":
-            self.controller.play_pause()
+            self.actions.play_pause()
         elif action in ("volume_down", "volume_up"):
             delta = -self.volume_step if action == "volume_down" else self.volume_step
-            self.controller.volume_step(delta)
-            self.controller.speak_volume()
+            self.actions.volume_step(delta)
+            self.actions.speak_volume()
         if count > 0:
             # Столько вспышек, сколько было нажатий (не больше 3) — в фоне.
             flashes = min(count, 3)
@@ -449,18 +454,19 @@ class GestureController:
                 log.debug("GPIO: обратная связь не отработала: %s", exc)
 
     def _read_volume(self) -> Optional[int]:
-        """Текущая громкость без изменения (``None``, если прочитать нельзя)."""
+        """Текущая громкость без изменения (``None``, если прочитать нельзя).
+
+        Громкость отдаёт только порт ``ButtonActions``: кнопка не должна знать
+        про ``MPDController`` (раньше здесь был запасной путь ``controller.mpd``).
+        """
         try:
-            value = getattr(self.controller, "volume", None)
+            value = getattr(self.actions, "volume", None)
             if callable(value):
                 value = value()
-            if value is None:
-                mpd = getattr(self.controller, "mpd", None)
-                if mpd is not None:
-                    value = mpd.volume()
             return int(value) if value is not None else None
         except Exception:  # noqa: BLE001 - чтение не критично для писка
             return None
+
 
     # --- обратная связь --------------------------------------------------
 
@@ -560,7 +566,7 @@ def default_has_network(timeout: float = 0.5) -> bool:
 
 
 def make_state_provider(
-    controller,
+    controller: "StatusSource",
     config: Optional[GPIOConfig] = None,
     *,
     net_check: Optional[Callable[[], bool]] = None,
@@ -571,9 +577,10 @@ def make_state_provider(
     """Возвращает чистое НЕпадающее отображение «состояние → имя для LED».
 
     Приоритет как в :func:`radio.led.state_from_status`: объявление > нет сети >
-    пауза > источник. Все сигналы берутся у ``controller`` (``mpd.status()``,
-    ``source``, опциональный ``is_announcing()``); при отсутствии сигнала и при
-    любом исключении возвращается ``paused`` — поток LED не должен падать.
+    пауза > источник. Все сигналы берутся из порта :class:`~radio.gpio_ports.StatusSource`
+    (``status()``, ``source``, ``is_announcing()``) — без прямого доступа к MPD;
+    при отсутствии сигнала и при любом исключении возвращается ``paused`` —
+    поток LED не должен падать.
     """
     check_net = net_check or default_has_network
     net_cache: dict = {"at": None, "ok": True}
@@ -604,10 +611,10 @@ def make_state_provider(
                 return led.STATE_ANNOUNCEMENT
             if not _net_ok():
                 return led.STATE_NO_NET
-            status = controller.mpd.status() or {}
+            state = controller.player_status() or {}
             source = getattr(controller, "source", led.STATE_RADIO)
             return led.state_from_status(
-                status, source=source, has_network=True, announcing=False
+                state, source=source, has_network=True, announcing=False
             )
         except Exception:  # noqa: BLE001 - LED никогда не роняем
             return led.STATE_PAUSED
@@ -689,6 +696,7 @@ def run(
             gpio_config,
             button_factory=button_factory,
             led_factory=lambda: led_device,
+            stations_file=getattr(app_config.paths, "stations_file", None),
         )
         # Фразы удержания (gTTS) готовим в фоне: запуск сервиса не задерживаем.
         threading.Thread(

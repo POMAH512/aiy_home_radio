@@ -658,6 +658,29 @@ class RadioController(Controller):
         log.info("Громкость: volume_step(%+d) от %s → %s", delta, current, applied)
         return applied
 
+    # --- узкий интерфейс для периферии (см. radio.gpio_ports) -------------
+
+    @property
+    def volume(self) -> Optional[int]:
+        """Текущая громкость плеера для кнопки (``None``, если не прочитать)."""
+        try:
+            return int(self.mpd.volume())
+        except Exception as exc:  # noqa: BLE001 - кнопке нельзя падать
+            log.debug("Не удалось прочитать громкость: %s", exc)
+            return None
+
+    def player_status(self) -> Dict[str, Any]:
+        """«Сырой» статус MPD для LED (без сборки веб-payload)."""
+        return self.mpd.status()
+
+    def prepare_phrase(self, text: str) -> Optional[Path]:
+        """Синтезирует фразу заранее (для мгновенного проигрывания кнопкой)."""
+        return self.tts.prepare(text)
+
+    def play_phrase(self, path: Any, duck: bool = True) -> None:
+        """Проигрывает заранее подготовленную фразу."""
+        self.tts.play_prepared(path, duck=duck)
+
     def speak_volume(self) -> None:
         """Озвучивает текущую громкость (после длинного нажатия)."""
         self.speak(f"Громкость {self.mpd.volume()}")

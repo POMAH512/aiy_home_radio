@@ -129,6 +129,16 @@ class FakeController:
     def is_announcing(self) -> bool:
         return self._announcing
 
+    def player_status(self):
+        """«Сырой» статус для LED: кнопка не должна трогать MPD напрямую."""
+        return self.mpd.status()
+
+    def prepare_phrase(self, text):
+        return self.tts.prepare(text)
+
+    def play_phrase(self, path, duck: bool = True):
+        self.tts.play_prepared(path, duck=duck)
+
     def current_station(self):
         return self.station
 
@@ -227,6 +237,18 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
 
 
 # --- разбор кликов --------------------------------------------------------
+
+def test_gesture_controller_never_touches_mpd_directly() -> None:
+    """Кнопка работает через порт: прямого доступа к ``controller.mpd`` нет."""
+    controller = FakeController()
+    del controller.mpd  # любое обращение к .mpd — AttributeError
+    gesture = _gesture(controller)
+    gesture._click_count = 1
+
+    gesture._resolve_clicks()
+
+    assert controller.calls  # жест отработал
+
 
 def test_gesture_table_layout() -> None:
     """1 — следующий, 2 — пауза/играть, 3 — громкость ВВЕРХ, 4 — ВНИЗ."""
@@ -866,6 +888,9 @@ def test_state_provider_without_announcing_signal() -> None:
         def __init__(self) -> None:
             self.source = "radio"
             self.mpd = FakeMPD("play")
+
+        def player_status(self):
+            return self.mpd.status()
 
     provider = gpio_io.make_state_provider(Bare(), GPIOConfig(), net_check=lambda: True)
     assert provider() == led_mod.STATE_RADIO
