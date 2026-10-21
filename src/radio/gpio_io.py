@@ -133,6 +133,11 @@ class GestureController:
         self._click_timer: Optional[threading.Timer] = None
         self._pressed_at = 0.0
         self._held = False
+        #: Дошло ли удержание до первой вехи (смена источника). Нужно, чтобы
+        #: отпускание решало «клик или удержание» по факту действия, а не по
+        #: факту срабатывания ``when_held``: gpiozero считает удержанием всё,
+        #: что дольше ``hold_time`` (0.7 с), а веха у нас — 2 с.
+        self._hold_action_done = False
         self._hold_thread: Optional[threading.Thread] = None
         #: До какого момента LED принадлежит слою жестов (индикатор уступает).
         self._feedback_until = 0.0
@@ -340,6 +345,7 @@ class GestureController:
             if self._held:
                 return
             self._held = True
+            self._hold_action_done = False
             started = self._clock()
         log.info(
             "GPIO: удержание взято (источник %.0f с, предупреждение %.0f с, "
@@ -378,6 +384,8 @@ class GestureController:
             elapsed = self._clock() - started
             if not source_done and elapsed >= self.config.source_hold_seconds:
                 source_done = True
+                with self._lock:
+                    self._hold_action_done = True
                 log.info("GPIO: веха %.0f с — смена источника", elapsed)
                 try:
                     label = self.actions.source_target_label()
@@ -427,12 +435,23 @@ class GestureController:
         """
         with self._lock:
             held = self._held
+            acted = self._hold_action_done
             self._held = False
+            self._hold_action_done = False
             duration = self._clock() - self._pressed_at
 
-        if held:
+        if held and acted:
             log.info("GPIO: удержание завершено (%.1f с)", duration)
             return
+
+        if held:
+            # when_held срабатывает уже на hold_time (0.7 с), но первая веха —
+            # смена источника (2 с). Нажатие, не дошедшее до вехи, — это клик:
+            # иначе всё, что длится 0.7–2 с, не делает ничего.
+            log.info(
+                "GPIO: нажатие %.1f с — короче первой вехи, считаем кликом",
+                duration,
+            )
 
         with self._lock:
             self._click_count += 1
@@ -450,16 +469,19 @@ class GestureController:
             self._click_timer = None
 
         action = GESTURES.get(count)
-        if action == "next":
-            self.actions.next()
-            if getattr(self.controller, "source", None) == "radio":
-                self.actions.speak_current()
-        elif action == "play_pause":
-            self.actions.play_pause()
-        elif action in ("volume_down", "volume_up"):
-            delta = -self.volume_step if action == "volume_down" else self.volume_step
-            self.actions.volume_step(delta)
-            self.actions.speak_volume()
+        try:
+            if action == "next":
+                self.actions.next()
+                if getattr(self.controller, "source", None) == "radio":
+                    self.actions.speak_current()
+            elif action == "play_pause":
+                self.actions.play_pause()
+            elif action in ("volume_down", "volume_up"):
+                delta = -self.volume_step if action == "volume_down" else self.volume_step
+                self.actions.volume_step(delta)
+                self.actions.speak_volume()
+        except Exception:  # noqa: BLE001 - поток Timer не должен умирать молча
+            log.exception("GPIO: жест %r (нажатий %d) не выполнен", action, count)
         if count > 0:
             # Столько вспышек, сколько было нажатий (не больше 3) — в фоне.
             flashes = min(count, 3)

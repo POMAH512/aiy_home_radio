@@ -1244,3 +1244,32 @@ def test_led_indicator_broken_feedback_behaves_normally() -> None:
 def test_pattern_for_states() -> None:
     assert led_mod.pattern_for(led_mod.STATE_RADIO).off_time == 0.0
     assert led_mod.pattern_for("нет-такого") is led_mod.PATTERNS[led_mod.STATE_PAUSED]
+
+def test_short_hold_without_milestone_counts_as_click() -> None:
+    """Нажатие 0.7-2 с: when_held сработал, но вехи не было - это клик."""
+    controller = FakeController()
+    gesture = _gesture(controller, GPIOConfig(click_window=0.05))
+    try:
+        gesture._on_press()
+        gesture._on_held()  # gpiozero: hold_time 0.7 с истёк
+        time.sleep(0.05)
+        gesture._on_release()  # отпустили до вехи 2 с
+        assert _wait_until(lambda: controller.calls == ["next", "speak_current"])
+    finally:
+        gesture.close()
+
+
+def test_hold_with_milestone_does_not_count_as_click() -> None:
+    """Если удержание дошло до вехи - отпускание клик не добавляет."""
+    controller = FakeController()
+    gesture = _gesture(controller, GPIOConfig(click_window=0.05))
+    try:
+        gesture._on_press()
+        gesture._on_held()
+        gesture._hold_action_done = True  # веха смены источника отработала
+        gesture._on_release()
+        time.sleep(0.25)
+        assert controller.calls == []
+        assert gesture._click_count == 0
+    finally:
+        gesture.close()
