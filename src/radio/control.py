@@ -1,9 +1,16 @@
-"""Высокоуровневое управление радио.
+"""Фасад управления радио.
 
-:class:`RadioController` связывает MPD, локальный «Мой плейлист», озвучку и
-каталог станций в единый интерфейс. Его используют и веб-приложение, и
-GPIO-контроллер кнопки (см. :mod:`radio.gpio_io`), поэтому поведение одинаково
-для обоих способов управления.
+:class:`RadioController` — ЕДИНСТВЕННАЯ публичная точка входа: ``webapp``,
+``gpio_io``, ``wave_worker``, ``init`` и тесты вызывают ``controller.<method>``.
+Внутри фасад держит два сервиса и делегирует им свою работу:
+
+* :class:`radio.announcer.Announcer` — речь и писк (TTS, ducking/пауза,
+  межпроцессный замок объявлений);
+* :class:`radio.tracklog.TrackLog` — история прослушиваний и транзитные
+  удаления файлов (обслуживается серверным тактом, а не GET-запросами).
+
+Здесь остаются плейлист/станции/источник, очередь для топ-апа, громкость MPD,
+сводный статус и выключение питания.
 
 Важно: ``radio-web`` и ``radio-gpio`` — РАЗНЫЕ процессы, каждый создаёт свой
 ``RadioController``. Поэтому объявления (:meth:`RadioController.speak`,
@@ -22,7 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from . import library
 from . import stations as station_catalog
-from .audio.beep import BeepService
+from .announcer import Announcer
 from .audio.ducking import AnnouncingFlag, MusicPauser
 from .audio.lock import AudioLock
 from .audio.session import AudioSession
@@ -30,6 +37,7 @@ from .autoplay import set_user_paused
 from .config import Config
 from .mpdctl import MPDController
 from .playlist import PlaylistError, PlaylistManager
+from .tracklog import TrackLog
 from .tts import TTS, TTSError
 
 log = logging.getLogger(__name__)
@@ -96,36 +104,33 @@ class RadioController(Controller):
         )
         #: История прослушиваний для LRU-вытеснения локальной библиотеки.
         self.history_path = library.history_path(config.paths.data_dir)
-        self._last_marked: Optional[str] = None
-        #: Файлы, покинувшие очередь, но пока не удалённые (нет замены — держим буфер).
-        self._pending_delete: List[str] = []
         #: Флаг «идёт объявление» (счётчик, общий для speak/play_sample).
         self._announcer = AnnouncingFlag()
         #: Пауза MPD только для локального плейлиста (семантика прежнего _with_pause).
         self._pauser = MusicPauser(self.mpd, lambda: self.source)
         #: Единый порядок «объявление → пауза/duck → игра».
         self._session = AudioSession(self.tts, self._pauser, self._announcer)
-        #: Единый писк нажатия: один короткий процесс pacat на нажатие.
-        #: Ducking намеренно НЕ используется: при зафиксированной латентности
-        #: sink'а (все клиенты просят >= L) новый поток не пересобирает буфер,
-        #: провала нет, а приглушение музыки было бы слышимой дырой на каждом
-        #: нажатии.
-        self._beep = BeepService.shared()
-        # Писк не должен открывать второй pacat во время объявления: сервис
-        # спрашивает сессию и в этом случае просто пропускает писк.
-        try:
-            self._beep.announcing = self.is_announcing
-        except AttributeError:
-            pass
-        # Прогрев: готовим PCM/WAV заранее, чтобы первое нажатие не тратило
-        # время на генерацию (см. BeepService.warm).
-        self._beep.warm()
-        legacy_beep = getattr(config.audio, "beep_file", None)
-        if legacy_beep:
-            log.warning(
-                "audio.beep_file устарел, используется единый писк (%s)",
-                legacy_beep,
-            )
+        #: Речь и писк: TTS, ducking/пауза, межпроцессный замок объявлений.
+        #: Писк нажатия — один короткий процесс pacat без ducking: при
+        #: зафиксированной латентности sink'а провала нет, а приглушение музыки
+        #: было бы слышимой дырой на каждом нажатии.
+        self.announcer = Announcer(
+            config,
+            self.tts,
+            self.mpd,
+            self._session,
+            label_provider=self._current_source_label,
+        )
+        #: История и транзитные удаления. Читатели очереди/текущего трека —
+        #: методы фасада, поэтому подмена ``mpd`` в тестах видна сервису.
+        self.tracklog = TrackLog(
+            config,
+            self.mpd,
+            queue_files=self.queue_files,
+            current_file_name=self.current_file_name,
+            music_dir=config.paths.music_dir,
+            history_path=self.history_path,
+        )
 
     # --- источники -------------------------------------------------------
 
@@ -327,6 +332,20 @@ class RadioController(Controller):
         name = getattr(station, "name", None) if station is not None else None
         return f"Радио {name}" if name else "Радио"
 
+    def _current_source_label(self) -> str:
+        """Что играет сейчас, словами для :meth:`speak_current`.
+
+        Приводит флаг источника к факту MPD и называет текущую станцию; это
+        состояние фасада, поэтому провайдер текста передаётся в
+        :class:`radio.announcer.Announcer` явно (без обратной ссылки).
+        """
+        self.sync_source()
+        if self.source == SOURCE_RADIO:
+            station = self.current_station()
+            name = getattr(station, "name", None) if station is not None else None
+            return f"Радио {name}" if name else "Радио"
+        return "Плейлист"
+
     # --- базовое управление ---------------------------------------------
 
     def play_pause(self) -> None:
@@ -424,7 +443,7 @@ class RadioController(Controller):
             self.mpd.play_pos(0)
             if prev and prev != self._current_basename():
                 self.mpd.delete_file(prev)
-                self._unlink_local(prev)
+                self.tracklog.unlink_local(prev)
                 log.info("Назад: играет последний трек буфера: %s", target["name"])
 
     def _current_basename(self) -> str:
@@ -686,64 +705,24 @@ class RadioController(Controller):
         return self.mpd.status()
 
     def prepare_phrase(self, text: str) -> Optional[Path]:
-        """Синтезирует фразу заранее (для мгновенного проигрывания кнопкой)."""
-        return self.tts.prepare(text)
+        """Синтезирует фразу заранее (делегирует в :class:`Announcer`)."""
+        return self.announcer.prepare_phrase(text)
 
     def play_phrase(self, path: Any, duck: bool = True) -> None:
-        """Проигрывает заранее подготовленную фразу.
-
-        Замок здесь НЕ берётся: его держит вызывающий (``gpio_io`` берёт
-        межпроцессный замок на всю фразу удержания). ``AudioLock``
-        не реентерабелен, повторное взятие из того же потока просто истекло бы
-        по таймауту и фраза бы пропала.
-        """
-        self.tts.play_prepared(path, duck=duck)
+        """Проигрывает заранее подготовленную фразу (делегирует в :class:`Announcer`)."""
+        self.announcer.play_phrase(path, duck=duck)
 
     def speak_volume(self) -> None:
         """Озвучивает текущую громкость (после длинного нажатия)."""
-        self.speak(f"Громкость {self.mpd.volume()}")
+        self.announcer.speak_volume()
 
     def speak_current(self) -> None:
         """Озвучивает источник: «Радио <станция>» или «Плейлист»."""
-        self.sync_source()
-        if self.source == SOURCE_RADIO:
-            station = self.current_station()
-            name = getattr(station, "name", None) if station is not None else None
-            self.speak(f"Радио {name}" if name else "Радио")
-        else:
-            self.speak("Плейлист")
+        self.announcer.speak_current()
 
     def beep(self) -> None:
-        """Звуковой сигнал нажатия: единый WAV поверх эфира.
-
-        Без паузы MPD и без TTS/ducking: писк идёт параллельно музыке.
-        Во время объявления писк пропускается: второй ``pacat`` сломал бы
-        единый ALSA-буфер и наложился бы на речь. Проверяется и объявление
-        в ДРУГОМ процессе: замок берётся без ожидания (``timeout=0``), занят —
-        писк тихо пропускается, чтобы не вклиниваться в чужую речь.
-        """
-        lock = self._new_audio_lock(0.0)
-        if not lock.acquire():
-            log.debug("Писк пропущен: объявление идёт в другом процессе")
-            return
-        try:
-            if self.is_announcing():
-                log.debug("Писк пропущен: идёт объявление")
-                return
-            self._beep.play(self._beep_volume())
-        finally:
-            lock.release()
-
-    def _beep_volume(self) -> int:
-        """Громкость писка: текущая громкость MPD (0..100)."""
-        try:
-            base = int(self.mpd.volume())
-        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-            log.debug("Не удалось узнать громкость MPD для писка: %s", exc)
-            return 50
-        if base < 0:  # MPD отдаёт -1, когда микшер недоступен
-            return 50
-        return max(0, min(100, base))
+        """Звуковой сигнал нажатия (делегирует в :class:`Announcer`)."""
+        self.announcer.beep()
 
     def poweroff(self) -> None:
         """Озвучивает прощание и выключает питание."""
@@ -779,139 +758,34 @@ class RadioController(Controller):
         ровным ярким светом (:data:`radio.led.STATE_ANNOUNCEMENT`), а не мигает
         состоянием плеера. Флаг — общий рефкаунт :class:`AnnouncingFlag`.
         """
-        return self._session.is_announcing
+        return self.announcer.is_announcing()
 
     def _new_audio_lock(self, timeout: Optional[float] = None) -> AudioLock:
         """Замок объявления: межпроцессный файл + настроенный таймаут.
 
-        ``radio-web`` и ``radio-gpio`` — разные процессы со своими
-        ``RadioController``; файловый замок (см. :mod:`radio.audio.lock`)
-        сериализует их между собой. Внутрипроцессный ``threading.Lock`` сессии
-        остаётся как есть. На каждое взятие создаётся новый объект: у него свой
-        fd, поэтому два потока одного процесса тоже конфликтуют честно.
+        Оставлен на фасаде для ``gpio_io`` (он ищет фабрику через
+        ``getattr(actions, "_new_audio_lock")``): ``radio-web`` и ``radio-gpio`` —
+        разные процессы, файловый замок сериализует их между собой. Реализация —
+        в :meth:`radio.announcer.Announcer.new_audio_lock`.
         """
-        path = getattr(self.config.audio, "lock_path", None)
-        value = (
-            getattr(self.config.audio, "lock_timeout", 30.0)
-            if timeout is None
-            else timeout
-        )
-        return AudioLock(path, timeout=float(value))
+        return self.announcer.new_audio_lock(timeout)
 
     def speak(self, text: str) -> None:
-        """Озвучивает текст поверх радио пофразово.
-
-        Громкость объявления = текущая громкость MPD + ``audio.announce_headroom``
-        (по умолчанию +10), а НЕ 100% — чтобы объявление было чуть громче музыки,
-        но не било по ушам. Для локального плейлиста MPD ставится на паузу (музыка
-        не мешает), для живого потока MPD НЕ паузим (ICY рвёт соединение) — звук
-        станции глушится PulseAudio-ducking'ом её sink-input.
-
-        Порядок: СНАЧАЛА синтез ПЕРВОЙ фразы (музыка продолжает играть — нет
-        долгой тишины), и только ЗАТЕМ пауза/дукинг; следующие фразы
-        синтезируются во время речи. Ducking/пауза держатся до конца последней
-        фразы, поэтому для пользователя объявление выглядит единым.
-
-        Сбой синтеза первой фразы музыку не трогает: пауза/дукинг не
-        применяются, ошибка только логируется. На всё объявление (включая
-        синтез) :meth:`is_announcing` возвращает ``True``.
-
-        Замок МЕЖПРОЦЕССНЫЙ (``/run/radio/audio.lock``, см.
-        :mod:`radio.audio.lock`): ``radio-web`` и ``radio-gpio`` не накладывают
-        объявления друг на друга. Замок берётся на всё объявление целиком —
-        синтез, паузу/ducking и проигрывание — и отпускается в ``finally``.
-        Если чужое объявление не закончилось за ``audio.lock_timeout``, текущее
-        пропускается без исключения: вызывают GPIO-таймеры и Flask.
-        """
-        lock = self._new_audio_lock()
-        if not lock.acquire():
-            log.info(
-                "Объявление уже идёт в другом процессе, пропуск: %s", text
-            )
-            return
-        try:
-            try:
-                self._session.speak_text(
-                    self.tts.synthesize,
-                    text,
-                    self._announce_volume(),
-                    error_sound=getattr(self.tts, "error_sound_path", None),
-                    discard=getattr(self.tts, "discard_transient", None),
-                )
-            except Exception as exc:  # noqa: BLE001 - аудио-слой не должен ронять нить
-                # Не только TTSError: PCM-поток может упасть (PcmStreamError,
-                # OSError, timeout), а вызывающие — Flask/GPIO/таймеры — не должны
-                # получать исключение аудио-слоя.
-                log.warning("Озвучка не удалась: %s", exc)
-        finally:
-            lock.release()
+        """Озвучивает текст поверх радио пофразово (делегирует в :class:`Announcer`)."""
+        self.announcer.speak(text)
 
     def play_sample(self, path: Path) -> None:
-        """Проигрывает звуковой образец как объявление (для расписания).
-
-        Громкость — ``audio.sample_volume`` (по умолчанию 40%), а НЕ громкость
-        объявления: образцы (джинглы/звуки) не должны бить по ушам. Голосовые
-        объявления по-прежнему идут через :meth:`_announce_volume`
-        (MPD + ``announce_headroom``, потолок ``announce_max``). Ducking/пауза —
-        общая :class:`AudioSession`. Никогда не поднимает исключений — сбой
-        только логируется, чтобы фоновая нить не падала.
-
-        Джингл расписания — такое же объявление: берёт тот же межпроцессный
-        замок, что и :meth:`speak`, и при занятом замке тихо пропускается.
-        """
-        target = Path(path)
-        if not target.is_file():
-            log.debug("Образец объявления не найден: %s", target)
-            return
-        volume = max(
-            0,
-            min(
-                100,
-                int(getattr(self.config.audio, "sample_volume", 40) or 0),
-            ),
-        )
-        lock = self._new_audio_lock()
-        if not lock.acquire():
-            log.info(
-                "Объявление уже идёт в другом процессе, пропуск образца: %s",
-                target,
-            )
-            return
-        try:
-            try:
-                self._session.play_sample(target, volume)
-            except Exception as exc:  # noqa: BLE001 - объявление не критично
-                log.warning("Образец объявления не сыграл: %s", exc)
-        finally:
-            lock.release()
-
-    def _announce_volume(self) -> Optional[int]:
-        """Громкость объявления: текущая громкость MPD + headroom (0..100).
-
-        Верхний предел — ``audio.announce_max`` (дефолт 60): даже на громкости 100
-        объявление не бьёт в ухо. Если громкость MPD недоступна — безопасный
-        дефолт, а НЕ полная шкала (``None`` превращался в плеер без усиления).
-        """
-        try:
-            base = int(self.mpd.volume())
-        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-            log.debug("Не удалось узнать громкость MPD: %s", exc)
-            return self._safe_announce_volume()
-        if base < 0:  # MPD отдаёт -1, когда микшер недоступен
-            return self._safe_announce_volume()
-        headroom = int(getattr(self.config.audio, "announce_headroom", 10) or 0)
-        limit = int(getattr(self.config.audio, "announce_max", 60) or 100)
-        return max(0, min(limit, base + headroom))
-
-    def _safe_announce_volume(self) -> int:
-        """Громкость объявления, когда громкость MPD прочитать нельзя."""
-        limit = int(getattr(self.config.audio, "announce_max", 60) or 60)
-        return max(0, min(100, min(limit, 40)))
+        """Проигрывает звуковой образец как объявление (делегирует в :class:`Announcer`)."""
+        self.announcer.play_sample(path)
 
     # --- информация для UI ----------------------------------------------
 
     def status(self) -> Dict[str, Any]:
-        """Сводный статус для веб-интерфейса."""
+        """Сводный статус для веб-интерфейса.
+
+        Только чтение: историю и удаления обслуживает серверный такт
+        (:meth:`poll_track_change`), а не GET-запросы браузера.
+        """
         status = self.mpd.status()
         current = self.mpd.current() or {}
         station = self.current_station()
@@ -925,11 +799,6 @@ class RadioController(Controller):
             if station is not None
             else None
         )
-        # Текущий трек отслеживаем ВСЕГДА, независимо от источника: пока играет
-        # радио, локальный трек, оставшийся в очереди, тоже должен помечаться
-        # проигранным и удаляться (иначе он навсегда остаётся в буфере). Поток
-        # ``note_current`` сам пропускает (stream-safe).
-        self.note_current(current)
         return {
             "source": self.source,
             "state": status.get("state", "stop"),
@@ -955,104 +824,27 @@ class RadioController(Controller):
         return Path(raw).name
 
     def note_current(self, current: Dict[str, Any]) -> None:
-        """Отслеживает смену трека: удаляет покинутый локальный файл (транзитный буфер).
+        """Помечает текущий трек проигранным (делегирует в :class:`TrackLog`).
 
-        Трек, ушедший из очереди (проигран/пропущен), можно удалить — НО только
-        если в очереди осталась замена (другой локальный трек). Последний локальный
-        трек держим, чтобы буфер не остался пустым (см. ``_pending_delete``).
-
-        Stream-safe: если текущий файл — поток (``http://``/``https://``) или пуст,
-        НЕ помечаем его проигранным и НЕ трогаем ``_last_marked`` (это не локальный
-        трек), но всё равно пробуем завершить отложенные удаления.
+        Публичная обёртка сохранена для совместимости; веб-слой её больше не
+        вызывает — историю ведёт серверный такт через :meth:`poll_track_change`.
         """
-        try:
-            raw = str((current or {}).get("file") or "")
-            if not raw or raw.startswith(("http://", "https://")):
-                # Поток/пусто: историю не пишем, ``_last_marked`` не сбиваем.
-                self.flush_pending_deletes()
-                return
-            file_name = Path(raw).name
-            if file_name and file_name != self._last_marked:
-                previous = self._last_marked
-                self._last_marked = file_name
-                try:
-                    library.mark_played(self.history_path, file_name)
-                except Exception:  # noqa: BLE001 - история не критична
-                    log.debug("Не удалось записать историю: %s", file_name)
-                if previous:
-                    self._delete_left_file(previous)
-            self.flush_pending_deletes()
-        except Exception as exc:  # noqa: BLE001 - отслеживание не критично
-            log.debug("Не удалось отследить трек: %s", exc)
-
-    def _delete_left_file(self, name: str) -> None:
-        """Удаляет локальный файл, покинувший очередь, — если есть замена.
-
-        Файл НЕ трогаем, если это текущий/загруженный трек, если он ещё в очереди
-        или если это ПОСЛЕДНИЙ локальный трек (буфер нельзя оставить пустым): такой
-        файл откладываем до появления замены (``_pending_delete``).
-        """
-        if not getattr(self.config.youtubot, "remove_played_files", False):
-            return  # файлы остаются в библиотеке (размер держит LRU-вытеснение)
-        base = Path(str(name)).name
-        if not base or base.startswith(("http://", "https://")):
-            return
-        if base == self.current_file_name():
-            return  # текущий/загруженный (в т.ч. на паузе/стопе) не удаляем
-        try:
-            queued = self.queue_files()
-        except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-            log.debug("Не удалось прочитать очередь для удаления: %s", exc)
-            return
-        if base in queued:
-            return  # ещё в очереди — не трогаем
-        if not queued:
-            # Замены нет: держим последний локальный файл, пока не появится новый.
-            if base not in self._pending_delete:
-                self._pending_delete.append(base)
-            return
-        self._unlink_local(base)
+        self.tracklog.note_current(current)
 
     def flush_pending_deletes(self) -> None:
-        """Удаляет отложенные файлы, как только в очереди появилась замена.
+        """Обслуживает отложенные удаления (делегирует в :class:`TrackLog`)."""
+        self.tracklog.flush_pending_deletes()
 
-        Отложенные (``_pending_delete``) держались, чтобы буфер не опустел. Как
-        только в очереди снова есть локальный трек — их можно удалить. Если трек
-        вернулся в очередь или снова стал текущим — перестаём за ним следить.
+    def poll_track_change(self) -> None:
+        """Серверный такт: пометить смену трека и дожать отложенные удаления.
+
+        Вызывается :class:`radio.wave_worker.WaveSyncWorker` до сетевых
+        операций такта. GET-запросы состояние не меняют. Сбой MPD только
+        логируется; саму историю/удаления ведёт :class:`TrackLog`.
         """
-        if not getattr(self.config.youtubot, "remove_played_files", False):
-            self._pending_delete = []
-            return
-        if not self._pending_delete:
-            return
         try:
-            queued = set(self.queue_files())
+            current = self.mpd.current() or {}
         except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
-            log.debug("Не удалось прочитать очередь для отложенного удаления: %s", exc)
-            return
-        current = self.current_file_name()
-        remaining: List[str] = []
-        for base in self._pending_delete:
-            if base in queued or base == current:
-                continue  # вернулся/играет — не удаляем
-            if not queued:
-                remaining.append(base)  # замены всё ещё нет — держим
-                continue
-            self._unlink_local(base)
-        self._pending_delete = remaining
-
-    def _unlink_local(self, name: str) -> None:
-        """Удаляет файл локального трека из каталога (транзитный буфер)."""
-        base = Path(str(name)).name
-        if not base or base.startswith(("http://", "https://")):
-            return
-        if not getattr(self.config.youtubot, "remove_played_files", False):
-            log.debug("Проигранное оставлено на диске: %s", base)
-            return
-        target = Path(self.playlist.music_dir) / base
-        try:
-            if target.is_file():
-                target.unlink()
-                log.info("Удалён проигранный трек: %s", base)
-        except OSError as exc:
-            log.debug("Не удалось удалить %s: %s", base, exc)
+            log.debug("Не удалось прочитать текущий трек для истории: %s", exc)
+            current = {}
+        self.tracklog.note_current(current)

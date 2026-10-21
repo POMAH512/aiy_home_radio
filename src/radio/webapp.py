@@ -291,7 +291,12 @@ def _offline_now() -> Dict[str, Any]:
 
 
 def _now_payload(controller: RadioController) -> Dict[str, Any]:
-    """Сводный «сейчас играет» в форме, ожидаемой клиентом."""
+    """Сводный «сейчас играет» в форме, ожидаемой клиентом.
+
+    Только чтение: историю и удаления обслуживает серверный такт
+    (``WaveSyncWorker`` → ``controller.poll_track_change()``), поэтому GET не
+    меняет состояние и не требует замка при ``threaded=True``.
+    """
     try:
         status = controller.mpd.status()
         current = controller.mpd.current() or {}
@@ -303,12 +308,6 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
     state = status.get("state", "stop")
     volume = _to_int(status.get("volume"), -1)
     song_pos = _to_int(status.get("song"), -1)
-
-    # Периодически «дожимаем» отложенные удаления: замена могла появиться.
-    try:
-        controller.flush_pending_deletes()
-    except Exception as exc:  # noqa: BLE001 - не критично для статуса
-        log.debug("Не удалось выполнить отложенное удаление: %s", exc)
 
     # Радио (поток): вперёд/назад листают каталог станций по кругу.
     if file and _is_stream(file):
@@ -329,8 +328,6 @@ def _now_payload(controller: RadioController) -> Dict[str, Any]:
 
     # Локальный трек: навигация по локальным записям очереди.
     if file:
-        # Транзитный буфер: удаляем покинутый файл (не в очереди) на смене трека.
-        controller.note_current(current)
         positions = [
             entry["pos"]
             for entry in _local_entries(controller)

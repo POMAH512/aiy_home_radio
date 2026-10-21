@@ -12,7 +12,10 @@ import logging
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
+from radio.announcer import Announcer
+from radio.audio.ducking import AnnouncingFlag, MusicPauser
 from radio.audio.lock import ENV_AUDIO_LOCK, AudioLock
 from radio.audio.session import AudioSession
 from radio.config import AudioConfig, Config
@@ -47,22 +50,6 @@ class _FakeMPD:
 
     def play(self) -> None:
         self.played += 1
-
-
-class _Counter:
-    """Счётчик входов/выходов контекстного менеджера."""
-
-    def __init__(self) -> None:
-        self.enters = 0
-        self.exits = 0
-
-    def __enter__(self):
-        self.enters += 1
-        return self
-
-    def __exit__(self, *exc_info) -> bool:
-        self.exits += 1
-        return False
 
 
 class _FakeTTS:
@@ -106,9 +93,18 @@ def _controller(lock_path: Path, timeout: float = 30.0):
     ctrl = RadioController(cfg)
     ctrl.mpd = _FakeMPD()
     ctrl.tts = _FakeTTS()
-    ctrl._beep = _FakeBeep()
-    ctrl._pauser = _Counter()
+    # Пересобираем аудио-обвязку под подменённые MPD/TTS (в бою они не меняются).
+    ctrl._pauser = MusicPauser(ctrl.mpd, lambda: ctrl.source)
+    ctrl._announcer = AnnouncingFlag()
     ctrl._session = AudioSession(ctrl.tts, ctrl._pauser, ctrl._announcer)
+    ctrl.announcer = Announcer(
+        cfg,
+        ctrl.tts,
+        ctrl.mpd,
+        ctrl._session,
+        label_provider=ctrl._current_source_label,
+        beep=_FakeBeep(),
+    )
     return ctrl
 
 
@@ -228,7 +224,7 @@ def test_beep_is_skipped_when_lock_busy(tmp_path) -> None:
     ctrl = _controller(path)
     ctrl.beep()
 
-    assert ctrl._beep.played == []
+    assert ctrl.announcer.beep_service.played == []
     held.release()
 
 
@@ -276,3 +272,48 @@ def test_two_controllers_serialize_across_processes(tmp_path) -> None:
     # После освобождения второй контроллер снова может объявлять.
     second.speak("Погода")
     assert second.tts.synthesized == ["Погода"]
+
+
+# --- Announcer напрямую: замок и писк -------------------------------------
+
+
+def _announcer(
+    lock_path: Path,
+    timeout: float = 0.1,
+    flag: Any = None,
+) -> Announcer:
+    """Сервис объявлений без RadioController (явные зависимости)."""
+    cfg = Config(audio=AudioConfig(lock_path=str(lock_path), lock_timeout=timeout))
+    tts = _FakeTTS()
+    mpd = _FakeMPD()
+    session = AudioSession(
+        tts,
+        MusicPauser(mpd, lambda: "radio"),
+        flag if flag is not None else AnnouncingFlag(),
+    )
+    return Announcer(cfg, tts, mpd, session, beep=_FakeBeep())
+
+
+def test_announcer_speak_takes_interprocess_lock(tmp_path) -> None:
+    """Занятый чужим процессом замок: Announcer.speak молчит и не бросает."""
+    path = tmp_path / "announcer.lock"
+    announcer = _announcer(path)
+    held = AudioLock(path)
+    assert held.acquire() is True
+    try:
+        announcer.speak("Погода")
+    finally:
+        held.release()
+
+    assert announcer.tts.synthesized == []
+    assert announcer.tts.played == []
+
+
+def test_announcer_beep_skipped_while_announcing(tmp_path) -> None:
+    """Писк не запускается, пока сервис считает, что идёт объявление."""
+    flag = AnnouncingFlag()
+    announcer = _announcer(tmp_path / "announcer.lock", flag=flag)
+    with flag:
+        announcer.beep()
+
+    assert announcer.beep_service.played == []

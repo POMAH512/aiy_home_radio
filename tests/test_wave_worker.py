@@ -99,6 +99,34 @@ def test_worker_renices(monkeypatch) -> None:
     worker.join(timeout=5)
 
 
+def test_tick_polls_track_change_before_top_up(monkeypatch) -> None:
+    """Такт сначала обслуживает историю треков, затем сетевой добор."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    order = []
+    queue = SimpleNamespace(
+        poll_track_change=lambda: order.append("poll"),
+        source="radio",
+    )
+
+    def tick_fn(cfg, wave, fetcher, q, target):
+        order.append("top_up")
+        return {"added": []}
+
+    worker = WaveSyncWorker(
+        _cfg(),
+        FakeWave(),
+        queue,
+        fetcher_factory=RecordingFetcher,
+        tick_fn=tick_fn,
+    )
+    worker.kick()
+    worker.wait_idle(timeout=5)
+    worker.stop()
+    worker.join(timeout=5)
+
+    assert order == ["poll", "top_up"]
+
+
 def test_worker_swallows_errors(monkeypatch) -> None:
     """Ошибка такта не вылетает наружу и фиксируется в снимке."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)

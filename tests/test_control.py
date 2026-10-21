@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from radio import control as control_mod
 from radio import stations as station_catalog
-from radio.audio.ducking import MusicPauser
+from radio import tracklog as tracklog_mod
+from radio.announcer import Announcer
+from radio.audio.ducking import AnnouncingFlag, MusicPauser
 from radio.audio.session import AudioSession
 from radio.audio.stream import PcmStreamError
 from radio.config import AudioConfig, Config
@@ -132,10 +133,18 @@ def _controller() -> RadioController:
     ctrl = RadioController(Config())
     ctrl.mpd = FakeMPD()
     ctrl.tts = FakeTTS()
-    ctrl._beep = FakeBeep()
-    # Пересобираем сессию под подменённые MPD/TTS (в бою они не меняются).
+    # Пересобираем аудио-обвязку под подменённые MPD/TTS (в бою они не меняются).
     ctrl._pauser = MusicPauser(ctrl.mpd, lambda: ctrl.source)
+    ctrl._announcer = AnnouncingFlag()
     ctrl._session = AudioSession(ctrl.tts, ctrl._pauser, ctrl._announcer)
+    ctrl.announcer = Announcer(
+        ctrl.config,
+        ctrl.tts,
+        ctrl.mpd,
+        ctrl._session,
+        label_provider=ctrl._current_source_label,
+        beep=FakeBeep(),
+    )
     return ctrl
 
 
@@ -180,7 +189,7 @@ def test_beep_plays_without_pausing_radio() -> None:
     ctrl = _controller()
     ctrl.source = SOURCE_RADIO
     ctrl.beep()
-    assert ctrl._beep.played == [50]
+    assert ctrl.announcer.beep_service.played == [50]
     assert ctrl.mpd.paused == 0
     assert ctrl.mpd.played == 0
 
@@ -190,7 +199,7 @@ def test_beep_volume_follows_mpd() -> None:
     ctrl = _controller()
     ctrl.mpd._volume = 73
     ctrl.beep()
-    assert ctrl._beep.played == [73]
+    assert ctrl.announcer.beep_service.played == [73]
 
 
 def test_beep_file_is_ignored_with_warning(tmp_path, caplog) -> None:
@@ -255,7 +264,7 @@ def test_speak_volume_safe_default_when_mpd_volume_unknown() -> None:
     ctrl.mpd._volume = -1
     ctrl.speak("Погода")
     assert ctrl.tts.spoken == [("Погода", False, 40)]
-    assert ctrl._safe_announce_volume() == 40
+    assert ctrl.announcer._safe_announce_volume() == 40
 
 
 # --- consume всегда включён (rpi держит его ON) ---------------------------
@@ -347,36 +356,38 @@ def test_apply_consume_swallows_errors() -> None:
     ctrl._apply_consume()  # не должно бросить
 
 
-# --- status(): note_current работает для ЛЮБОГО источника -----------------
+# --- poll_track_change(): пометка работает для ЛЮБОГО источника ------------
 
-def test_status_notes_local_current_on_radio(monkeypatch) -> None:
+def test_poll_track_change_notes_local_current_on_radio(monkeypatch) -> None:
     """Пока играет радио, оставшийся локальный текущий трек помечается проигранным."""
     ctrl = _controller()
     ctrl.source = SOURCE_RADIO
     ctrl.mpd._current = "local.ogg"
     marked = []
     monkeypatch.setattr(
-        control_mod.library, "mark_played", lambda path, name: marked.append(name)
+        tracklog_mod.library, "mark_played", lambda path, name: marked.append(name)
     )
-    ctrl.status()
+    ctrl.poll_track_change()
     assert marked == ["local.ogg"]
 
 
-def test_status_stream_does_not_mark_or_clobber(monkeypatch) -> None:
-    """Поток в статусе НЕ пишется в историю и не сбивает ``_last_marked``."""
+def test_poll_track_change_stream_does_not_mark_or_clobber(monkeypatch) -> None:
+    """Поток в такте НЕ пишется в историю и не сбивает ``last_marked``."""
     ctrl = _controller()
     ctrl.source = SOURCE_RADIO
     ctrl.mpd._current = "https://rusradio.hostingradio.ru/rusradio96.aacp"
-    ctrl._last_marked = "keep.ogg"
+    ctrl.tracklog.last_marked = "keep.ogg"
     marked = []
     flushed = []
     monkeypatch.setattr(
-        control_mod.library, "mark_played", lambda path, name: marked.append(name)
+        tracklog_mod.library, "mark_played", lambda path, name: marked.append(name)
     )
-    monkeypatch.setattr(ctrl, "flush_pending_deletes", lambda: flushed.append(True))
-    ctrl.status()
+    monkeypatch.setattr(
+        ctrl.tracklog, "flush_pending_deletes", lambda: flushed.append(True)
+    )
+    ctrl.poll_track_change()
     assert marked == []
-    assert ctrl._last_marked == "keep.ogg"
+    assert ctrl.tracklog.last_marked == "keep.ogg"
     assert flushed == [True]  # отложенные удаления всё равно пробуем
 
 
@@ -564,7 +575,7 @@ def test_speak_current_syncs_before_speaking(monkeypatch) -> None:
     ctrl.mpd._current = "https://stream.example/radio"
     ctrl.station_id = station_catalog.STATIONS[0].id
     spoken = []
-    monkeypatch.setattr(ctrl, "speak", spoken.append)
+    monkeypatch.setattr(ctrl.announcer, "speak", spoken.append)
 
     ctrl.speak_current()
 
@@ -638,7 +649,7 @@ def test_speak_current_radio_names_station(monkeypatch) -> None:
     ctrl.source = SOURCE_RADIO
     ctrl.station_id = station_catalog.STATIONS[0].id
     spoken = []
-    monkeypatch.setattr(ctrl, "speak", spoken.append)
+    monkeypatch.setattr(ctrl.announcer, "speak", spoken.append)
     ctrl.speak_current()
     assert spoken == ["Радио %s" % station_catalog.STATIONS[0].name]
 
@@ -648,7 +659,7 @@ def test_speak_current_playlist_says_playlist(monkeypatch) -> None:
     ctrl = _controller()
     ctrl.source = SOURCE_PLAYLIST
     spoken = []
-    monkeypatch.setattr(ctrl, "speak", spoken.append)
+    monkeypatch.setattr(ctrl.announcer, "speak", spoken.append)
     ctrl.speak_current()
     assert spoken == ["Плейлист"]
 
@@ -659,7 +670,7 @@ def test_speak_current_radio_without_station_says_radio(monkeypatch) -> None:
     ctrl.source = SOURCE_RADIO
     monkeypatch.setattr(ctrl, "current_station", lambda: None)
     spoken = []
-    monkeypatch.setattr(ctrl, "speak", spoken.append)
+    monkeypatch.setattr(ctrl.announcer, "speak", spoken.append)
     ctrl.speak_current()
     assert spoken == ["Радио"]
 
@@ -712,7 +723,10 @@ def test_speak_swallows_pcm_stream_error(caplog) -> None:
     """PcmStreamError не выходит в вызывающий поток — только warning."""
     ctrl = _controller()
     ctrl.tts = _BrokenTTS()
+    # Сессия и сервис держат ссылку на плеер: пересобираем под сломанный TTS.
     ctrl._session = AudioSession(ctrl.tts, ctrl._pauser, ctrl._announcer)
+    ctrl.announcer.tts = ctrl.tts
+    ctrl.announcer.session = ctrl._session
 
     with caplog.at_level(logging.WARNING):
         ctrl.speak("Громкость 50")  # не должно бросить
@@ -725,4 +739,4 @@ def test_beep_skipped_while_announcing() -> None:
     ctrl = _controller()
     with ctrl._announcer:
         ctrl.beep()
-    assert ctrl._beep.played == []
+    assert ctrl.announcer.beep_service.played == []

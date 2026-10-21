@@ -142,7 +142,7 @@ def disk_known_titles(music_dir: Path) -> List[str]:
 
     Режим A «диск = часть хранилища»: ``known.txt`` на сервере — это снимок
     локальной библиотеки. Сервер не качает то, что у нас уже есть; остальное
-    обязан прислать. Удаление файла (см. ``control._unlink_local``) убирает имя
+    обязан прислать. Удаление файла (см. ``tracklog.TrackLog.unlink_local``) убирает имя
     из снимка, поэтому оно снова становится «неизвестным» серверу.
     """
     names: List[str] = []
@@ -824,7 +824,7 @@ def top_up_tick(
     )
 
     # Режим A: серверу выкладываем снимок диска (пишем только при отличии).
-    # Так до сервера доходят УДАЛЕНИЯ из control._unlink_local/flush_pending_deletes.
+    # Так до сервера доходят УДАЛЕНИЯ из tracklog.unlink_local/flush_pending_deletes.
     _push_known(config, fetcher)
     _sig, titles_list, cursor, stall_since = wave.read()
     queue_names = [Path(n).name for n in queue.queue_files()]

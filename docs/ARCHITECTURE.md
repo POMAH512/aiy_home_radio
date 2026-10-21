@@ -189,14 +189,20 @@ voiceHAT DAC:  48000 Hz, S32_LE
    `autoplay.poll_interval` ≈ 30 с). Его такт (`_tick_once`) строго упорядочен:
 
    ```
+   poll_track_change()    история прослушиваний + отложенные удаления файлов
+        ↓                 (GET-запросы состояние не меняют)
+   scheduler dispatch     объявления по расписанию (погода/праздник/образец)
+        ↓
    top_up_tick()          держит живую очередь MPD в размере list_target
         ↓                 по манифесту волны (скачать/подставить локально)
    autoplay.tick()        resume / fallback-станция / запрос новой волны
         ↓
-   scheduler dispatch     объявления по расписанию (погода/праздник/образец)
-        ↓
    _ensure_amp()          страховка усилителя voiceHAT (MPD играет, а пин низкий)
    ```
+
+   Историю/удаления воркер обслуживает ДО сетевых работ такта: SFTP-добор и
+   autoplay могут занять десятки секунд, а смена трека должна быть замечена
+   сразу.
 
 Гарантии воркера: ровно один такт одновременно (замок + флаг `running`),
 `kick()` не блокирует вызывающий поток, любой сбой такта логируется и попадает в
@@ -215,13 +221,15 @@ voiceHAT DAC:  48000 Hz, S32_LE
 |--------|-----------------|
 | `config` | Загрузка `config.yaml`/env в датаклассы (`Config`, `PathsConfig`, `AudioConfig`, `NetConfig`, …). `ensure_dirs()`, разрешение относительных путей, значения по умолчанию. |
 | `mpdctl` | Низкоуровневый клиент MPD поверх python-mpd2: очередь, статус, громкость, `pause`/`play`/`next`, `consume`, `update`/`wait_update`, замок `locked()` и ошибка `MPDBusyError`. |
-| `control` | `RadioController` — высокоуровневый фасад: станции/плейлист, громкость, объявления (`speak`, `play_sample`), живая очередь для топ-апа, транзитные удаления файлов. `is_announcing()` — ``True``, пока играет объявление (по нему `radio-gpio` зажигает «яркий» LED). |
+| `control` | `RadioController` — единственный публичный фасад управления: станции/плейлист, источник, очередь для топ-апа, громкость MPD, `status`, `poweroff`. Внутри держит `Announcer` и `TrackLog` и делегирует им речь/писк и историю; публичные методы (`speak`, `play_sample`, `note_current`, `poll_track_change`, `is_announcing`, …) остаются на фасаде. |
+| `announcer` | `Announcer` — речь и писк: синтез TTS поверх эфира, ducking/пауза MPD (только локальный плейлист), межпроцессный замок объявлений (`audio.lock`) и писк нажатия; `is_announcing()` для LED `radio-gpio`. Зависимости (config, TTS, MPD, `AudioSession`) передаются явно. |
+| `tracklog` | `TrackLog` — история прослушиваний (`play_history.json`) и транзитные удаления файлов: `note_current`, `flush_pending_deletes`; последний локальный файл держится, пока в очереди нет замены. Обслуживается серверным тактом, а не GET-запросами. |
 | `webapp` | Flask-приложение: страница, REST API, сборка `RadioController`, `WaveState`, `Autoplay`, `WaveSyncWorker`; запуск фонового потока. |
 | `order` | «Волна»: разбор манифеста `playlist.txt`, сопоставление названий, `top_up_tick` (порт `replenish`), `submit_order`, `wave_payload`. |
 | `autoplay` | Автопродление: не оставить тишину (resume/fallback), отправить `request.txt` с сидом, когда волна/сервер исчерпаны. Состояние в `data/autoplay_state.json`. |
 | `wave` | `WaveState` — курсор волны и флаг «грузится волна» в `data/wave_state.json` (атомарная запись под замком). |
 | `yt_fetcher` | SFTP-клиент сервера youtubot: `list_remote_media`, `download`/`delete_remote`, `read_playlist_raw`, `request`/`write_request`, `write_known`; retry/timeout через `netutil`. |
-| `wave_worker` | `WaveSyncWorker` — долгоживущий поток: такт `top_up_tick → autoplay.tick → scheduler → _ensure_amp`; ленивая загрузка расписания; `kick`/`snapshot`/`wait_idle`. |
+| `wave_worker` | `WaveSyncWorker` — долгоживущий поток: такт `poll_track_change → scheduler → top_up_tick → autoplay.tick → _ensure_amp`; ленивая загрузка расписания; `kick`/`snapshot`/`wait_idle`. |
 | `tts` | Синтез gTTS с кешем по sha256 и robust-плеер (``ffmpeg`` → PulseAudio по умолчанию; цепочка `volume → aresample=48000 → areverse/afade → apad=pad_len`) + PulseAudio-ducking sink-входа MPD. |
 | `weather` | Погода через wttr.in и rule-based фраза о погоде/одежде (`get_weather_text`). |
 | `holidays` | Праздники/дни рождения/Пасха: разбор файлов и `get_holiday_text` («Сегодня/Завтра …»). |
@@ -288,10 +296,10 @@ library/                # локальная музыка «Моего плей�
         MPD играет локальный трек (consume) ──▶ PulseAudio ──▶ voiceHAT
                                    │
                                    ▼
-        сменившийся трек: control.note_current → mark_played
+        сменившийся трек: poll_track_change → TrackLog.note_current → mark_played
             • удаляем покинутый файл, НО только если в очереди есть замена
             • последний локальный держим (буфер не должен опустеть)
-            • отложенные удаления (_pending_delete) сбрасываются по появлении замены
+            • отложенные удаления (pending_delete) сбрасываются по появлении замены
 ```
 
 - **3-трековый буфер.** `autoplay.list_target` (по умолчанию 3) — очередь MPD
@@ -310,9 +318,9 @@ library/                # локальная музыка «Моего плей�
 ## 8. Где и почему работает планировщик объявлений
 
 Планировщик расписания (`radio.scheduler`) **выполняется внутри такта
-`WaveSyncWorker`** — в фоновом потоке `radio-web`, между `autoplay.tick()` и
-страховкой усилителя. **Он НЕ живёт в Flask-обработчиках и не имеет
-собственного потока/таймера.**
+`WaveSyncWorker`** — в фоновом потоке `radio-web`, сразу после обслуживания
+истории треков и ДО сетевого добора. **Он НЕ живёт в Flask-обработчиках и не
+имеет собственного потока/таймера.**
 
 Почему так:
 
