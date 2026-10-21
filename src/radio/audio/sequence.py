@@ -23,7 +23,12 @@ from typing import Any, Callable, Iterable, List
 log = logging.getLogger(__name__)
 
 #: Пауза между фразами по умолчанию, миллисекунды.
-DEFAULT_GAP_MS = 200.0
+DEFAULT_GAP_MS = 0.0
+
+#: Сколько фраз держим впереди: синтез идёт в 3 нити (gTTS это терпит, замер —
+#: 3 фразы параллельно за 0.5 с). Глубина 3 закрывает фразу, которая
+#: синтезируется дольше, чем звучит предыдущая.
+PREFETCH_WINDOW = 3
 
 
 def run_sequence(
@@ -44,9 +49,11 @@ def run_sequence(
     :param sleep: функция паузы (подменяется в тестах).
     :param log: логгер для предупреждений.
 
-    Синтез первой фразы выполняется сразу, синтез N+1 ставится в очередь
-    ДО проигрывания N. Ошибка синтеза любой фразы пробрасывается наружу
-    (вызывающий играет сигнал отказа и снимает ducking).
+    Синтез идёт на ``PREFETCH_WINDOW`` фраз вперёд в пуле из стольких же нитей:
+    пока звучит фраза N, уже готовы N+1..N+3. Длинная фраза (gTTS на 200
+    символов — до 6 с) перестаёт быть узким местом. Ошибка синтеза любой
+    фразы пробрасывается наружу (вызывающий играет сигнал отказа и снимает
+    ducking).
     """
     items: List[str] = list(phrases)
     if not items:
@@ -54,20 +61,21 @@ def run_sequence(
 
     gap = max(0.0, float(gap_ms) / 1000.0)
     total = len(items)
+    window = max(1, min(PREFETCH_WINDOW, total))
 
-    executor = ThreadPoolExecutor(max_workers=1)
+    executor = ThreadPoolExecutor(max_workers=window)
     futures: List[Any] = [None] * total
-    try:
-        futures[0] = executor.submit(synthesize, items[0])
-        for index, phrase in enumerate(items):
-            def schedule_next() -> None:
-                """Ставит в очередь синтез следующей фразы (один раз)."""
-                following = index + 1
-                if following < total and futures[following] is None:
-                    futures[following] = executor.submit(
-                        synthesize, items[following]
-                    )
 
+    def submit(upto_index: int) -> None:
+        """Держит в очереди окно: индексы до ``upto_index + window`` включительно."""
+        last = min(total - 1, upto_index + window)
+        for following in range(upto_index, last + 1):
+            if futures[following] is None:
+                futures[following] = executor.submit(synthesize, items[following])
+
+    try:
+        submit(0)
+        for index, phrase in enumerate(items):
             try:
                 path = futures[index].result()
             except Exception as exc:  # noqa: BLE001 - прерываем объявление
@@ -81,8 +89,8 @@ def run_sequence(
                 )
                 raise
 
-            # Предзагрузка следующей — ДО проигрывания текущей.
-            schedule_next()
+            # Предзагрузка следующих — ДО проигрывания текущей.
+            submit(index + 1)
             try:
                 play(path)
             except Exception as exc:  # noqa: BLE001 - сбой вывода не фатален

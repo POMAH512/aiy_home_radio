@@ -131,10 +131,13 @@ def test_retry_attempts_for_network_uses_fewer_tries(monkeypatch) -> None:
     def attempts_for(exc):
         return 3 if netutil.is_network_error(exc) else 5
 
-    with pytest.raises(netutil.RetryError):
+    with pytest.raises(netutil.RetryError) as caught:
         netutil.retry(boom, attempts=5, attempts_for=attempts_for)
 
     assert calls["n"] == 3
+    # В сообщении и в атрибуте — реальное число попыток, а не исходный лимит.
+    assert caught.value.attempts == 3
+    assert "за 3 попыток" in str(caught.value)
 
 
 def test_retry_attempts_for_other_error_uses_all_tries(monkeypatch) -> None:

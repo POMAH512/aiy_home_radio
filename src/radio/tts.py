@@ -258,8 +258,11 @@ class TTS:
             )
         except netutil.RetryError as exc:
             tmp_path.unlink(missing_ok=True)
+            # Число попыток реальное: сетевой сбой мог оборвать серию раньше
+            # (attempts_for → 3 вместо speech_attempts).
             raise TTSError(
-                f"Не удалось синтезировать озвучку за {attempts} попыток"
+                f"Не удалось синтезировать озвучку за "
+                f"{getattr(exc, 'attempts', attempts) or attempts} попыток"
             ) from exc
         except Exception as exc:  # noqa: BLE001 - прочие сбои синтеза
             tmp_path.unlink(missing_ok=True)

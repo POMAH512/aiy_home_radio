@@ -61,7 +61,16 @@ def is_network_error(exc: BaseException) -> bool:
 
 
 class RetryError(RuntimeError):
-    """Все попытки сетевого вызова исчерпаны."""
+    """Все попытки сетевого вызова исчерпаны.
+
+    ``attempts`` — сколько попыток РЕАЛЬНО сделано (с учётом ``attempts_for``:
+    сетевой сбой может оборвать серию на третьей попытке из пяти).
+    """
+
+    def __init__(self, message: str, attempts: int = 0) -> None:
+        super().__init__(message)
+        self.attempts = int(attempts)
+
 
 
 def call_with_timeout(fn: Callable[[], T], timeout: Optional[float]) -> T:
@@ -143,4 +152,6 @@ def retry(
             )
             time.sleep(delay)
             attempt += 1
-    raise RetryError(f"{description}: не удалось за {total} попыток") from last_exc
+    raise RetryError(
+        f"{description}: не удалось за {attempt} попыток", attempts=attempt
+    ) from last_exc

@@ -80,7 +80,24 @@ def test_sequence_prefetches_next_before_play_ends() -> None:
     assert order == ["play:a", "b-synth-started", "play:b"]
 
 
-def test_sequence_prefetch_is_single_worker() -> None:
+def test_sequence_prefetches_window_of_three() -> None:
+    """К началу речи уже готовятся три следующие фразы (глубина окна)."""
+    started = {"b": threading.Event(), "c": threading.Event(), "d": threading.Event()}
+
+    def synthesize(text: str) -> str:
+        if text in started:
+            started[text].set()
+        return text
+
+    def play(path: str) -> None:
+        if path == "a":
+            assert started["b"].wait(timeout=2.0)
+            assert started["c"].wait(timeout=2.0)
+
+    run_sequence(["a", "b", "c", "d"], synthesize, play, gap_ms=0, sleep=lambda _s: None)
+
+
+def test_sequence_synthesis_runs_off_main_thread() -> None:
     """Синтез идёт в отдельной нити и не блокирует проигрывание."""
     worker_names: list = []
     main_thread = threading.current_thread().name

@@ -989,7 +989,7 @@ def test_speak_uses_sequence_and_ducks_once(tmp_path, monkeypatch) -> None:
         (str(tmp_path / f"{phrases[1]}.mp3"), False),
     ]
     assert ducked["count"] == 1
-    assert sleeps == [pytest.approx(0.2)]  # gap только между фразами
+    assert sleeps == [pytest.approx(0.0)]  # gap только между фразами
 
 
 # --- бипы вынесены в audio.beep (BeepService) -----------------------------
