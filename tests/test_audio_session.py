@@ -14,6 +14,7 @@ import pytest
 from radio.audio import beep as beep_mod
 from radio.audio.beep import BeepService
 from radio.audio.ducking import AnnouncingFlag, MusicPauser
+from radio.audio.errors import TTSError
 from radio.audio.session import AudioSession
 
 
@@ -178,6 +179,150 @@ def test_session_announcing_visible_during_play() -> None:
     session.speak(Path("phrase.mp3"), 50)
     assert seen == [True]
     assert session.is_announcing is False
+
+
+# --- AudioSession.speak_text: пофразовое объявление -----------------------
+
+class _Counter:
+    """Контекстный менеджер со счётчиками входов/выходов."""
+
+    def __init__(self) -> None:
+        self.enters = 0
+        self.exits = 0
+
+    def __enter__(self):
+        self.enters += 1
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        self.exits += 1
+        return False
+
+
+class _MultiPlayer:
+    """Плеер: считает ducking-контексты и записывает проигранные файлы."""
+
+    def __init__(self) -> None:
+        self.played = []
+        self.duck = _Counter()
+
+    def ducked(self):
+        return self.duck
+
+    def play_file(self, path, duck=False, volume=None) -> None:
+        self.played.append((path, duck, volume))
+
+
+def test_speak_text_one_pause_one_duck_for_all_phrases() -> None:
+    """N фраз: пауза и duck открываются ОДИН раз на всё объявление."""
+    player = _MultiPlayer()
+    pauser = _Counter()
+    session = AudioSession(player, pauser, AnnouncingFlag())
+    text = (
+        "Первая длинная фраза объявления для проверки.\n"
+        "Вторая длинная фраза объявления для проверки."
+    )
+
+    session.speak_text(lambda phrase: f"path:{phrase}", text, 60, gap_ms=0)
+
+    assert [item[0] for item in player.played] == [
+        "path:Первая длинная фраза объявления для проверки.",
+        "path:Вторая длинная фраза объявления для проверки.",
+    ]
+    # Внутри объявления play_file идёт без собственного ducking'а.
+    assert all(item[1] is False for item in player.played)
+    assert all(item[2] == 60 for item in player.played)
+    assert (pauser.enters, pauser.exits) == (1, 1)
+    assert (player.duck.enters, player.duck.exits) == (1, 1)
+    assert session.is_announcing is False
+
+
+def test_speak_text_synthesizes_first_phrase_before_pausing() -> None:
+    """Первая фраза синтезируется, пока музыка ещё играет (pauser=0)."""
+    player = _MultiPlayer()
+    pauser = _Counter()
+    session = AudioSession(player, pauser, AnnouncingFlag())
+    order = []
+
+    def synth(phrase: str) -> str:
+        order.append(("synth", pauser.enters))
+        return phrase
+
+    original_play = player.play_file
+
+    def play(path, duck=False, volume=None) -> None:
+        order.append(("play", pauser.enters))
+        original_play(path, duck=duck, volume=volume)
+
+    player.play_file = play
+
+    text = (
+        "Первая длинная фраза объявления для проверки.\n"
+        "Вторая длинная фраза объявления для проверки."
+    )
+    session.speak_text(synth, text, 50, gap_ms=0)
+
+    assert order[0] == ("synth", 0)  # синтез до паузы
+    assert order[1] == ("play", 1)   # игра уже под паузой
+
+
+def test_speak_text_announcer_active_from_first_synthesis() -> None:
+    """LED «объявление» горит уже во время синтеза первой фразы."""
+    player = _MultiPlayer()
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+    seen = []
+
+    def synth(phrase: str) -> str:
+        seen.append(session.is_announcing)
+        return phrase
+
+    session.speak_text(
+        synth,
+        "Очень длинная первая фраза объявления для проверки.",
+        40,
+        gap_ms=0,
+    )
+
+    assert seen == [True]
+    assert session.is_announcing is False
+
+
+def test_speak_text_first_synthesis_failure_leaves_music_untouched() -> None:
+    """Сбой синтеза первой фразы: ни паузы, ни ducking'а, ошибка наружу."""
+    player = _MultiPlayer()
+    pauser = _Counter()
+    session = AudioSession(player, pauser, AnnouncingFlag())
+
+    def boom(phrase: str) -> str:
+        raise TTSError("нет сети")
+
+    with pytest.raises(TTSError, match="нет сети"):
+        session.speak_text(boom, "Длинная фраза объявления для проверки.", 60)
+
+    assert pauser.enters == 0 and pauser.exits == 0
+    assert player.duck.enters == 0 and player.duck.exits == 0
+    assert player.played == []
+    assert session.is_announcing is False
+
+
+def test_speak_text_duck_false_skips_ducking() -> None:
+    """``duck=False`` (приветствие) не открывает ducking, но пауза остаётся."""
+    player = _MultiPlayer()
+    pauser = _Counter()
+    session = AudioSession(player, pauser, AnnouncingFlag())
+
+    session.speak_text(
+        lambda phrase: phrase,
+        "Длинная фраза объявления для проверки.",
+        40,
+        gap_ms=0,
+        duck=False,
+    )
+
+    assert player.duck.enters == 0
+    assert pauser.enters == 1
+    assert len(player.played) == 1
+
 
 
 # --- BeepService ---------------------------------------------------------
@@ -584,3 +729,71 @@ def test_beep_survives_broken_ducker(tmp_path, monkeypatch) -> None:
     service.play(50)
     assert service._scaled_pcm(50)[:200] in bytes(proc.written)
     service.close()
+
+
+# --- сигнал отказа синтеза (Р2Д2) -----------------------------------------
+
+def test_speak_text_error_sound_on_first_phrase_failure() -> None:
+    """Первая фраза не синтезировалась: сигнал под коротким duck'ом, музыки не касаемся."""
+    player = _MultiPlayer()
+    pauser = _Counter()
+    session = AudioSession(player, pauser, AnnouncingFlag())
+
+    def synth(phrase: str) -> str:
+        raise RuntimeError("нет сети")
+
+    with pytest.raises(RuntimeError):
+        session.speak_text(
+            synth, "Длинная фраза для объявления.", 40,
+            error_sound="r2d2.mp3",
+        )
+
+    assert (pauser.enters, pauser.exits) == (0, 0)  # MPD не паузили
+    assert player.played == [("r2d2.mp3", False, 40)]
+    assert (player.duck.enters, player.duck.exits) == (1, 1)  # duck сигнала
+    assert session.is_announcing is False
+
+
+def test_speak_text_error_sound_mid_sequence_restores_duck() -> None:
+    """Сбой второй фразы: сигнал под общим duck'ом, затем всё снимается."""
+    player = _MultiPlayer()
+    pauser = _Counter()
+    session = AudioSession(player, pauser, AnnouncingFlag())
+    calls = {"n": 0}
+
+    def synth(phrase: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("429")
+        return phrase
+
+    text = (
+        "Первая длинная фраза объявления для проверки.\n"
+        "Вторая длинная фраза объявления для проверки.\n"
+        "Третья длинная фраза объявления для проверки."
+    )
+    with pytest.raises(RuntimeError):
+        session.speak_text(synth, text, 50, gap_ms=0, error_sound="r2d2.mp3")
+
+    played = [item[0] for item in player.played]
+    assert played[0].startswith("Первая")
+    assert played[-1] == "r2d2.mp3"
+    assert "Третья" not in " ".join(played)  # остаток не читаем
+    assert (pauser.enters, pauser.exits) == (1, 1)
+    assert player.duck.enters == player.duck.exits  # ничего не оставили приглушённым
+    assert session.is_announcing is False
+
+
+def test_speak_text_without_error_sound_is_silent_on_failure() -> None:
+    """Без error_sound при сбое ничего не играем, но duck снимаем."""
+    player = _MultiPlayer()
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+
+    def synth(phrase: str) -> str:
+        raise RuntimeError("нет сети")
+
+    with pytest.raises(RuntimeError):
+        session.speak_text(synth, "Длинная фраза объявления.", 40)
+
+    assert player.played == []
+    assert (player.duck.enters, player.duck.exits) == (0, 0)

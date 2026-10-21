@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 import time
 from typing import Callable, Optional, Tuple, Type, TypeVar, cast
@@ -20,6 +21,43 @@ T = TypeVar("T")
 DEFAULT_ATTEMPTS = 3
 DEFAULT_BACKOFF = 1.5
 DEFAULT_TIMEOUT = 15.0
+
+#: Имена исключений, которые означают «сеть недоступна» (DNS/соединение).
+#: Проверяем и по имени: ``requests``/``urllib3`` не наследуются от встроенных
+#: ``ConnectionError``.
+_NETWORK_ERROR_NAMES = frozenset(
+    {
+        "gaierror",
+        "herror",
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+        "NewConnectionError",
+        "ConnectTimeout",
+        "ProxyError",
+        "URLError",
+    }
+)
+
+
+def is_network_error(exc: BaseException) -> bool:
+    """True, если ошибка означает недоступность сети (а не таймаут ответа).
+
+    Сетевые сбои (DNS, отказ в соединении, обрыв) — это то, что может
+    «появиться и пропасть»: Wi-Fi вернулся, и повтор сработает. Таймаут сюда
+    НЕ относится: он означает, что сеть есть, но отвечает медленно.
+    """
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (socket.gaierror, ConnectionError)):
+            return True
+        if type(current).__name__ in _NETWORK_ERROR_NAMES:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class RetryError(RuntimeError):
@@ -63,6 +101,7 @@ def retry(
     timeout: Optional[float] = DEFAULT_TIMEOUT,
     exceptions: Tuple[Type[BaseException], ...] = (Exception,),
     description: str = "сетевой вызов",
+    attempts_for: Optional[Callable[[BaseException], int]] = None,
 ) -> T:
     """Повторяет ``fn`` при ошибках с экспоненциальной задержкой.
 
@@ -73,15 +112,24 @@ def retry(
         сокета paramiko);
     :param exceptions: какие исключения считать временными;
     :param description: текст для логов;
+    :param attempts_for: пересчёт числа попыток по типу ошибки (например,
+        сетевые ошибки повторяем 3 раза, остальные — 5). Пересчёт идёт после
+        каждой неудачи; ``None`` — всегда ``attempts``.
     :raises RetryError: если все попытки исчерпаны.
     """
     total = max(1, int(attempts))
+    attempt = 1
     last_exc: Optional[BaseException] = None
-    for attempt in range(1, total + 1):
+    while True:
         try:
             return call_with_timeout(fn, timeout)
         except exceptions as exc:
             last_exc = exc
+            if attempts_for is not None:
+                try:
+                    total = max(1, int(attempts_for(exc)))
+                except Exception:  # noqa: BLE001 - классификатор не должен ломать retry
+                    pass
             if attempt >= total:
                 break
             delay = float(backoff) ** (attempt - 1)
@@ -94,4 +142,5 @@ def retry(
                 delay,
             )
             time.sleep(delay)
+            attempt += 1
     raise RetryError(f"{description}: не удалось за {total} попыток") from last_exc

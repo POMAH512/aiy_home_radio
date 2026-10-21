@@ -83,6 +83,7 @@ class FakeTTS:
         self.ops = []
         self._last_text = None
         self.fail_synthesize = False
+        self.ducks = 0
 
     #: Путь, который «синтезировала» заглушка.
     sample = Path("/tmp/tts-sample.mp3")
@@ -93,6 +94,19 @@ class FakeTTS:
         self._last_text = text
         self.ops.append(("synthesize", text))
         return self.sample
+
+    def ducked(self):
+        """Считает ducking-контексты: сессия открывает его один раз на текст."""
+        self.ducks += 1
+
+        class _Duck:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+        return _Duck()
 
     def play_file(self, path, duck=False, volume=None):
         self.ops.append(("play_file", str(path)))
@@ -192,7 +206,9 @@ def test_speak_does_not_pause_radio() -> None:
     ctrl = _controller()
     ctrl.source = SOURCE_RADIO
     ctrl.speak("Погода")
-    assert ctrl.tts.spoken == [("Погода", True, 60)]
+    # Ducking открывает сессия ОДИН раз на всё объявление; play_file идёт duck=False.
+    assert ctrl.tts.spoken == [("Погода", False, 60)]
+    assert ctrl.tts.ducks == 1
     assert ctrl.mpd.paused == 0
 
 
@@ -203,7 +219,7 @@ def test_speak_volume_is_current_plus_headroom() -> None:
     ctrl = _controller()
     ctrl.mpd._volume = 50
     ctrl.speak("Погода")
-    assert ctrl.tts.spoken == [("Погода", True, 60)]
+    assert ctrl.tts.spoken == [("Погода", False, 60)]
 
 
 def test_speak_volume_clamped_to_announce_max() -> None:
@@ -211,7 +227,7 @@ def test_speak_volume_clamped_to_announce_max() -> None:
     ctrl = _controller()
     ctrl.mpd._volume = 100
     ctrl.speak("Праздник")
-    assert ctrl.tts.spoken == [("Праздник", True, 60)]
+    assert ctrl.tts.spoken == [("Праздник", False, 60)]
 
 
 def test_speak_volume_announce_max_configurable() -> None:
@@ -220,7 +236,7 @@ def test_speak_volume_announce_max_configurable() -> None:
     ctrl.config.audio.announce_max = 100
     ctrl.mpd._volume = 95
     ctrl.speak("Праздник")
-    assert ctrl.tts.spoken == [("Праздник", True, 100)]
+    assert ctrl.tts.spoken == [("Праздник", False, 100)]
 
 
 def test_speak_volume_headroom_configurable() -> None:
@@ -229,7 +245,7 @@ def test_speak_volume_headroom_configurable() -> None:
     ctrl.config.audio.announce_headroom = 5
     ctrl.mpd._volume = 40
     ctrl.speak("Погода")
-    assert ctrl.tts.spoken == [("Погода", True, 45)]
+    assert ctrl.tts.spoken == [("Погода", False, 45)]
 
 
 def test_speak_volume_safe_default_when_mpd_volume_unknown() -> None:
@@ -237,7 +253,7 @@ def test_speak_volume_safe_default_when_mpd_volume_unknown() -> None:
     ctrl = _controller()
     ctrl.mpd._volume = -1
     ctrl.speak("Погода")
-    assert ctrl.tts.spoken == [("Погода", True, 40)]
+    assert ctrl.tts.spoken == [("Погода", False, 40)]
     assert ctrl._safe_announce_volume() == 40
 
 

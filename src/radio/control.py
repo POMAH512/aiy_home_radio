@@ -736,7 +736,7 @@ class RadioController(Controller):
         return self._session.is_announcing
 
     def speak(self, text: str) -> None:
-        """Озвучивает текст поверх радио.
+        """Озвучивает текст поверх радио пофразово.
 
         Громкость объявления = текущая громкость MPD + ``audio.announce_headroom``
         (по умолчанию +10), а НЕ 100% — чтобы объявление было чуть громче музыки,
@@ -744,26 +744,24 @@ class RadioController(Controller):
         не мешает), для живого потока MPD НЕ паузим (ICY рвёт соединение) — звук
         станции глушится PulseAudio-ducking'ом её sink-input.
 
-        Порядок: СНАЧАЛА синтез (музыка продолжает играть — нет долгой тишины),
-        и только ЗАТЕМ пауза/дукинг и воспроизведение. Сбой синтеза музыку не
-        трогает: пауза/дукинг не применяются, ошибка только логируется.
+        Порядок: СНАЧАЛА синтез ПЕРВОЙ фразы (музыка продолжает играть — нет
+        долгой тишины), и только ЗАТЕМ пауза/дукинг; следующие фразы
+        синтезируются во время речи. Ducking/пауза держатся до конца последней
+        фразы, поэтому для пользователя объявление выглядит единым.
 
-        На всё время синтеза и проигрывания :meth:`is_announcing` возвращает
-        ``True`` (для LED ``radio-gpio``).
+        Сбой синтеза первой фразы музыку не трогает: пауза/дукинг не
+        применяются, ошибка только логируется. На всё объявление (включая
+        синтез) :meth:`is_announcing` возвращает ``True``.
         """
-        with self._announcer:
-            volume = self._announce_volume()
-
-            try:
-                path = self.tts.synthesize(text)
-            except TTSError as exc:
-                log.warning("Озвучка не удалась: %s", exc)
-                return  # синтез не удался — музыку не глушим и не паузим
-
-            try:
-                self._session.speak(path, volume)
-            except TTSError as exc:
-                log.warning("Озвучка не удалась: %s", exc)
+        try:
+            self._session.speak_text(
+                self.tts.synthesize,
+                text,
+                self._announce_volume(),
+                error_sound=getattr(self.tts, "error_sound_path", None),
+            )
+        except TTSError as exc:
+            log.warning("Озвучка не удалась: %s", exc)
 
     def play_sample(self, path: Path) -> None:
         """Проигрывает звуковой образец как объявление (для расписания).

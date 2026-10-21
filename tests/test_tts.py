@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -915,12 +916,23 @@ def test_play_file_pa_drain_has_upper_bound(tmp_path, monkeypatch) -> None:
 
 
 def test_speak_passes_volume_to_play_file(tmp_path, monkeypatch) -> None:
-    """``speak(volume=N)`` прокидывает громкость в play_file."""
+    """``speak(volume=N)`` прокидывает громкость в play_file; duck — один раз."""
     media = tmp_path / "tts.mp3"
     media.write_bytes(b"x")
     engine = TTS(AudioConfig(), tmp_path)
     monkeypatch.setattr(engine, "synthesize", lambda text: media)
     seen = {}
+    ducked = {"count": 0}
+
+    class _Duck:
+        def __enter__(self):
+            ducked["count"] += 1
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(engine, "_ducked", lambda: _Duck())
     monkeypatch.setattr(
         engine,
         "play_file",
@@ -929,7 +941,55 @@ def test_speak_passes_volume_to_play_file(tmp_path, monkeypatch) -> None:
         ),
     )
     engine.speak("Погода", duck=True, volume=60)
-    assert seen == {"duck": True, "volume": 60}
+    assert seen == {"duck": False, "volume": 60}  # duck открыт снаружи, один раз
+    assert ducked["count"] == 1
+
+
+def test_speak_uses_sequence_and_ducks_once(tmp_path, monkeypatch) -> None:
+    """Длинный текст: несколько play_file подряд, ducking — один на всё."""
+    engine = TTS(AudioConfig(), tmp_path)
+    phrases = ["Первая длинная фраза целиком.", "Вторая длинная фраза целиком."]
+    monkeypatch.setattr(
+        tts_module, "split_sentences", lambda text, limit=200: list(phrases)
+    )
+    monkeypatch.setattr(engine, "synthesize", lambda text: tmp_path / f"{text}.mp3")
+    played = []
+    ducked = {"count": 0}
+
+    class _Duck:
+        def __enter__(self):
+            ducked["count"] += 1
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(engine, "_ducked", lambda: _Duck())
+    monkeypatch.setattr(
+        engine,
+        "play_file",
+        lambda path, duck=False, volume=None, wait_pad=True: played.append(
+            (str(path), duck)
+        ),
+    )
+    sleeps = []
+    real_run = tts_module.run_sequence
+    monkeypatch.setattr(
+        tts_module,
+        "run_sequence",
+        lambda phrases, synth, play, **kwargs: real_run(
+            phrases, synth, play, sleep=sleeps.append, **kwargs
+        ),
+    )
+
+    engine.speak("Длинный текст.", volume=40)
+
+    assert played == [
+        (str(tmp_path / f"{phrases[0]}.mp3"), False),
+        (str(tmp_path / f"{phrases[1]}.mp3"), False),
+    ]
+    assert ducked["count"] == 1
+    assert sleeps == [pytest.approx(0.2)]  # gap только между фразами
 
 
 # --- бипы вынесены в audio.beep (BeepService) -----------------------------
@@ -1209,7 +1269,7 @@ def test_duck_level_configurable(tmp_path, monkeypatch) -> None:
 
 def test_synthesize_retries_and_keeps_no_partial_cache(tmp_path, monkeypatch) -> None:
     """Сбой синтеза повторяется, но частичный файл в кеш не попадает."""
-    engine = TTS(AudioConfig(), tmp_path, NetConfig(attempts=2, backoff=1.0, timeout=5.0))
+    engine = TTS(AudioConfig(speech_attempts=2), tmp_path, NetConfig(backoff=1.0))
     attempts = {"n": 0}
 
     def fake_attempt(text, lang, tmp_path_):
@@ -1279,11 +1339,27 @@ def test_short_phrase_cache_lookup_skips_synthesis(tmp_path, monkeypatch) -> Non
     assert engine.synthesize("Погода") == cached
 
 
-def test_long_phrase_is_not_cached(tmp_path, monkeypatch) -> None:
-    """Длинная фраза (>=40) НЕ кладётся в библиотеку и синтезируется каждый раз."""
+def test_long_phrase_within_limit_is_cached(tmp_path, monkeypatch) -> None:
+    """Фраза длиннее 40, но ≤500 символов кешируется и переиспользуется."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
     calls = _stub_synth(engine, monkeypatch)
-    long_text = "П" * 40  # ровно 40 символов
+    long_text = "П" * 40
+
+    first = engine.synthesize(long_text)
+    assert first.is_file()
+    assert first == engine.cache_path(long_text)  # лежит в библиотеке сэмплов
+    assert calls["n"] == 1
+
+    second = engine.synthesize(long_text)
+    assert second == first
+    assert calls["n"] == 1  # из кеша, gTTS повторно НЕ вызывался
+
+
+def test_phrase_longer_than_cache_limit_is_transient(tmp_path, monkeypatch) -> None:
+    """Фраза длиннее 500 символов НЕ кешируется: временный файл после игры."""
+    engine = TTS(AudioConfig(), tmp_path, NetConfig())
+    calls = _stub_synth(engine, monkeypatch)
+    long_text = "П" * (tts_module.CACHE_MAX_LEN + 1)
 
     first = engine.synthesize(long_text)
     assert first.is_file()
@@ -1302,14 +1378,33 @@ def test_long_phrase_is_not_cached(tmp_path, monkeypatch) -> None:
     assert not second.exists()
 
 
-def test_should_cache_threshold() -> None:
-    """Порог кеширования: <40 кешируем, >=40 нет."""
-    from radio.tts import SHORT_PHRASE_MAX_LEN, should_cache
+def test_trim_cache_keeps_newest_by_mtime(tmp_path) -> None:
+    """Ручная подрезка кеша: остаются ``cap`` самых новых файлов по mtime."""
+    engine = TTS(AudioConfig(), tmp_path)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for index in range(3):
+        path = tmp_path / f"{index}.mp3"
+        path.write_bytes(b"x")
+        os.utime(path, (1000.0 + index, 1000.0 + index))
+        paths.append(path)
 
-    assert SHORT_PHRASE_MAX_LEN == 40
+    removed = engine.trim_cache(cap=2)
+
+    assert removed == 1
+    assert not paths[0].exists()  # самый старый удалён
+    assert paths[1].exists() and paths[2].exists()
+
+
+def test_should_cache_threshold() -> None:
+    """Кешируем любую непустую фразу до ``CACHE_MAX_LEN``; пустую — нет."""
+    from radio.tts import CACHE_MAX_LEN, should_cache
+
+    assert CACHE_MAX_LEN == 500
     assert should_cache("нет")
-    assert not should_cache("a" * 40)
-    assert not should_cache("a" * 41)
+    assert should_cache("a" * 40)
+    assert should_cache("a" * CACHE_MAX_LEN)
+    assert not should_cache("a" * (CACHE_MAX_LEN + 1))
     assert not should_cache("")
 
 
@@ -1617,3 +1712,39 @@ def test_speak_forwards_wait_pad(tmp_path, monkeypatch) -> None:
     assert seen == {"duck": False, "volume": 50, "wait_pad": False}
 
 
+
+
+# --- политика повторов синтеза и сигнал отказа -----------------------------
+
+def test_speech_retry_policy_network_vs_other(tmp_path) -> None:
+    """Сеть — 3 попытки, обычные сбои — 5, таймаут попытки 8 с."""
+    import socket
+
+    engine = TTS(
+        AudioConfig(
+            speech_attempts=5, speech_network_attempts=3, speech_timeout=8.0
+        ),
+        tmp_path,
+        NetConfig(),
+    )
+    attempts, attempts_for, timeout = engine._speech_retry_policy()
+
+    assert attempts == 5
+    assert timeout == 8.0
+    assert attempts_for(socket.gaierror(-2, "Name or service not known")) == 3
+    assert attempts_for(ConnectionRefusedError(111, "refused")) == 3
+    assert attempts_for(TimeoutError("8 с")) == 5
+    assert attempts_for(ValueError("429")) == 5
+
+
+def test_error_sound_path_is_none_when_missing(tmp_path) -> None:
+    """Сигнал отдаётся только существующим файлом."""
+    sound = tmp_path / "r2d2.mp3"
+    sound.write_bytes(b"mp3")
+
+    assert TTS(AudioConfig(error_sound=sound), tmp_path, NetConfig()).error_sound_path == sound
+    missing = TTS(
+        AudioConfig(error_sound=tmp_path / "nope.mp3"), tmp_path, NetConfig()
+    )
+    assert missing.error_sound_path is None
+    assert TTS(AudioConfig(), tmp_path, NetConfig()).error_sound_path is None

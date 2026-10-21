@@ -93,3 +93,63 @@ def test_retry_propagates_non_retryable(monkeypatch) -> None:
 
     with pytest.raises(ValueError):
         netutil.retry(boom, attempts=3, exceptions=(OSError,))
+
+# --- классификация ошибок и политика попыток ------------------------------
+
+def test_is_network_error_dns_and_connection() -> None:
+    """DNS и отказ соединения — «сеть недоступна»."""
+    import socket
+
+    assert netutil.is_network_error(socket.gaierror(-2, "Name or service not known"))
+    assert netutil.is_network_error(ConnectionRefusedError(111, "refused"))
+    assert netutil.is_network_error(ConnectionResetError(104, "reset"))
+
+
+def test_is_network_error_ignores_timeout_and_http() -> None:
+    """Таймаут и HTTP-ошибки — не сетевые: их повторяем больше раз."""
+    assert not netutil.is_network_error(TimeoutError("превышен таймаут 8 с"))
+    assert not netutil.is_network_error(ValueError("429"))
+
+
+def test_is_network_error_walks_cause_chain() -> None:
+    """Причина в __cause__ тоже учитывается (обёртки requests/urllib3)."""
+    inner = ConnectionResetError(104, "reset by peer")
+    outer = RuntimeError("request failed")
+    outer.__cause__ = inner
+    assert netutil.is_network_error(outer)
+
+
+def test_retry_attempts_for_network_uses_fewer_tries(monkeypatch) -> None:
+    """Сетевая ошибка: attempts_for снижает число попыток до 3."""
+    monkeypatch.setattr(netutil.time, "sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def boom():
+        calls["n"] += 1
+        raise ConnectionRefusedError(111, "refused")
+
+    def attempts_for(exc):
+        return 3 if netutil.is_network_error(exc) else 5
+
+    with pytest.raises(netutil.RetryError):
+        netutil.retry(boom, attempts=5, attempts_for=attempts_for)
+
+    assert calls["n"] == 3
+
+
+def test_retry_attempts_for_other_error_uses_all_tries(monkeypatch) -> None:
+    """Обычная ошибка (таймаут): все 5 попыток."""
+    monkeypatch.setattr(netutil.time, "sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def boom():
+        calls["n"] += 1
+        raise TimeoutError("медленно")
+
+    def attempts_for(exc):
+        return 3 if netutil.is_network_error(exc) else 5
+
+    with pytest.raises(netutil.RetryError):
+        netutil.retry(boom, attempts=5, attempts_for=attempts_for)
+
+    assert calls["n"] == 5

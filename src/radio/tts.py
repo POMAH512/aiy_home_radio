@@ -64,7 +64,9 @@ from .audio.pulse import (
     parse_sink_input_index,  # noqa: F401 - реэкспорт для radio.init/тестов
     parse_sink_input_volume,  # noqa: F401 - реэкспорт для тестов
 )
+from .audio.sequence import DEFAULT_GAP_MS, run_sequence
 from .config import AudioConfig, NetConfig
+from .text_split import split_sentences
 from .tone import parse_sink_input
 from .vlc_player import VlcSamplePlayer
 
@@ -78,17 +80,26 @@ _DRAIN_POLL = 0.05
 #: Верхний предел ожидания дренажа PA, сек.
 _DRAIN_MAX = 3.0
 
-#: Порог (в символах) короткой фразы: только такие кладём в библиотеку сэмплов.
-#: Длинные фразы (приветствие, погода целиком и т.п.) НЕ кешируются.
+#: Верхняя граница кешируемой фразы (в символах). Всё, что длиннее, синтезируется
+#: во временный файл и удаляется после проигрывания.
+CACHE_MAX_LEN = 500
+
+#: Потолок числа файлов в кеше: держим самые новые по mtime.
+CACHE_MAX_FILES = 500
+
+#: Как часто (сек) подрезать кеш после записи новой фразы.
+CACHE_TRIM_INTERVAL = 300.0
+
+#: Устаревшее имя порога: раньше кешировались только короткие фразы.
 SHORT_PHRASE_MAX_LEN = 40
 
 
 def should_cache(text: str) -> bool:
-    """Кешировать ли фразу: да для коротких (< :data:`SHORT_PHRASE_MAX_LEN`).
+    """Кешировать ли фразу: да для любой непустой не длиннее :data:`CACHE_MAX_LEN`.
 
     Длина считается по уже нормализованному тексту (как в :meth:`TTS.synthesize`).
     """
-    return 0 < len(text) < SHORT_PHRASE_MAX_LEN
+    return 0 < len(text) <= CACHE_MAX_LEN
 
 
 def _c_locale_env() -> dict:
@@ -167,6 +178,8 @@ class TTS:
         self._transient: Set[Path] = set()
         #: Диагностика последнего синтеза: ``(секунды, кеш?, текст)``.
         self._last_synth: Optional[tuple] = None
+        #: Момент последней подрезки кеша (monotonic): не чаще раза в 5 минут.
+        self._last_cache_trim = 0.0
         #: libvlc-плеер сэмплов: только при ``audio.sample_player == "vlc"`` и
         #: доступном libvlc. ``None`` → прежний ffmpeg-путь (дренаж PA + пад).
         self._vlc: Optional[VlcSamplePlayer] = self._make_vlc_player()
@@ -200,12 +213,12 @@ class TTS:
     def synthesize(self, text: str, lang: str = "ru") -> Path:
         """Синтезирует текст в mp3 и возвращает путь к файлу.
 
-        Короткие фразы (< :data:`SHORT_PHRASE_MAX_LEN` символов) кладутся в
-        библиотеку сэмплов (``cache_dir``) под детерминированным именем
+        Непустые фразы до :data:`CACHE_MAX_LEN` символов кладутся в библиотеку
+        сэмплов (``cache_dir``) под детерминированным именем
         ``<sha256(text)>.mp3``; при следующем запросе они берутся из неё БЕЗ
-        обращения к gTTS (быстрая проверка существования файла). Длинные фразы
-        НЕ кешируются: синтезируются каждый раз во временный файл, который
-        удаляется после проигрывания (см. :meth:`play_file`).
+        обращения к gTTS (быстрая проверка существования файла). Более длинные
+        фразы синтезируются каждый раз во временный файл, который удаляется
+        после проигрывания (см. :meth:`play_file`).
 
         Сетевой синтез повторяется с ограничением времени; при исчерпании
         попыток поднимается :class:`TTSError`. Частичные/битые файлы в кеш
@@ -233,18 +246,20 @@ class TTS:
             target = None
             tmp_path = Path(name)
 
+        attempts, attempts_for, timeout = self._speech_retry_policy()
         try:
             netutil.retry(
                 lambda: self._synthesize_attempt(text, lang, tmp_path),
-                attempts=self.net.attempts,
+                attempts=attempts,
+                attempts_for=attempts_for,
                 backoff=self.net.backoff,
-                timeout=self.net.timeout,
+                timeout=timeout,
                 description="синтез gTTS",
             )
         except netutil.RetryError as exc:
             tmp_path.unlink(missing_ok=True)
             raise TTSError(
-                f"Не удалось синтезировать озвучку за {self.net.attempts} попыток"
+                f"Не удалось синтезировать озвучку за {attempts} попыток"
             ) from exc
         except Exception as exc:  # noqa: BLE001 - прочие сбои синтеза
             tmp_path.unlink(missing_ok=True)
@@ -262,6 +277,7 @@ class TTS:
             return tmp_path
         tmp_path.replace(target)
         self._remember_synthesis(started, False, text)
+        self._maybe_trim_cache()
         return target
 
     def _remember_synthesis(
@@ -269,6 +285,49 @@ class TTS:
     ) -> None:
         """Запоминает длительность синтеза для сводного DEBUG-лога в play_file."""
         self._last_synth = (time.monotonic() - started, cache_hit, text)
+
+    def trim_cache(
+        self, cap: int = CACHE_MAX_FILES, *, now: Optional[float] = None
+    ) -> int:
+        """Подрезает кеш: оставляет ``cap`` самых новых ``*.mp3`` по mtime.
+
+        :returns: число удалённых файлов. Ошибки доступа не пробрасываются —
+        уборка кеша не должна ломать озвучку.
+        """
+        self._last_cache_trim = time.monotonic() if now is None else float(now)
+        limit = max(0, int(cap))
+        try:
+            files = [path for path in self.cache_dir.glob("*.mp3") if path.is_file()]
+        except OSError as exc:  # noqa: BLE001 - каталог может отсутствовать
+            log.debug("TTS: не удалось прочитать кеш: %s", exc)
+            return 0
+        if len(files) <= limit:
+            return 0
+
+        def modified(path: Path) -> float:
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        files.sort(key=modified, reverse=True)
+        removed = 0
+        for path in files[limit:]:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError as exc:  # noqa: BLE001 - файл мог исчезнуть
+                log.debug("TTS: не удалось удалить %s: %s", path, exc)
+        if removed:
+            log.debug("TTS: кеш подрезан, удалено %d файлов (cap=%d)", removed, limit)
+        return removed
+
+    def _maybe_trim_cache(self) -> None:
+        """Подрезает кеш не чаще раза в :data:`CACHE_TRIM_INTERVAL` секунд."""
+        now = time.monotonic()
+        if now - self._last_cache_trim < CACHE_TRIM_INTERVAL:
+            return
+        self.trim_cache(now=now)
 
     def _log_playback_timing(self, play_elapsed: float) -> None:
         """Пишет фазы «синтез + проигрыш» и INFO при суммарно > 2 с."""
@@ -288,6 +347,36 @@ class TTS:
         if total > 2.0:
             log.info("TTS: медленная озвучка %.2f с (%r)", total, text)
 
+    def _speech_retry_policy(self):
+        """Попытки и таймаут для синтеза ОДНОЙ фразы.
+
+        Обычные сбои (таймаут, 429, 5xx) — ``audio.speech_attempts`` (5):
+        сервис может «отдышаться». Сетевые (DNS/отказ/обрыв) —
+        ``audio.speech_network_attempts`` (3): Wi-Fi может вернуться, но ждать
+        минутами нельзя. Таймаут одной попытки — ``audio.speech_timeout``
+        (8 с), а не общий ``net.timeout``.
+        """
+        attempts = max(1, int(getattr(self.audio, "speech_attempts", 5) or 5))
+        network_attempts = max(
+            1, int(getattr(self.audio, "speech_network_attempts", 3) or 3)
+        )
+        timeout = float(getattr(self.audio, "speech_timeout", 8.0) or 8.0)
+
+        def attempts_for(exc: BaseException) -> int:
+            """Сколько попыток дать этому типу ошибки."""
+            return network_attempts if netutil.is_network_error(exc) else attempts
+
+        return attempts, attempts_for, timeout
+
+    @property
+    def error_sound_path(self) -> Optional[Path]:
+        """Файл-сигнал при отказе синтеза (``None`` — сигнала нет/нет файла)."""
+        sound = getattr(self.audio, "error_sound", None)
+        if not sound:
+            return None
+        path = Path(sound)
+        return path if path.is_file() else None
+
     def _synthesize_attempt(self, text: str, lang: str, tmp_path: Path) -> None:
         """Одна попытка синтеза с ограничением сокета по умолчанию."""
         import socket
@@ -295,10 +384,11 @@ class TTS:
         from gtts import gTTS
 
         previous = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(self.net.timeout)
+        timeout = float(getattr(self.audio, "speech_timeout", 8.0) or 8.0)
+        socket.setdefaulttimeout(timeout)
         try:
             try:
-                engine = gTTS(text=text, lang=lang, timeout=self.net.timeout)
+                engine = gTTS(text=text, lang=lang, timeout=timeout)
             except TypeError:
                 # Старые версии gTTS без параметра timeout.
                 engine = gTTS(text=text, lang=lang)
@@ -317,18 +407,44 @@ class TTS:
         duck: bool = True,
         volume: Optional[int] = None,
         wait_pad: bool = True,
+        gap_ms: float = DEFAULT_GAP_MS,
     ) -> None:
-        """Озвучивает текст: СНАЧАЛА синтез, ЗАТЕМ (опционально) дукинг и игра.
+        """Озвучивает текст пофразово: синтез N+1 идёт во время речи N.
 
         ``volume`` — громкость объявления (0..100); ``None`` — использовать
         ``audio.player_volume``. ``wait_pad=False`` — не ждать хвостовой пад
         после конца фразы (нужно, когда следующая часть приветствия идёт следом).
+        ``gap_ms`` — пауза между фразами.
 
-        Порядок важен: пока gTTS синтезирует (это долго), музыка играет как
-        обычно — пауза/дукинг наступают уже после готовности сэмпла.
+        Порядок важен: пока gTTS синтезирует ПЕРВУЮ фразу (это долго), музыка
+        играет как обычно — пауза/дукинг наступают уже после её готовности и
+        держатся до конца последней фразы. Следующие фразы синтезируются
+        параллельно с проигрыванием предыдущей.
         """
-        path = self.synthesize(text)
-        self.play_file(path, duck=duck, volume=volume, wait_pad=wait_pad)
+        phrases = split_sentences(text)
+        if not phrases:
+            raise TTSError("Пустой текст для озвучки")
+
+        # Первая фраза — до ducking'а: музыка не должна замолкать на синтез.
+        first_path = self.synthesize(phrases[0])
+        prepared = {"done": False}
+
+        def synth(phrase: str) -> Path:
+            """Отдаёт заранее готовую первую фразу, остальные — синтезирует."""
+            if not prepared["done"]:
+                prepared["done"] = True
+                return first_path
+            return self.synthesize(phrase)
+
+        def play(path: Path) -> None:
+            """Играет фразу без собственного ducking'а (он открыт снаружи)."""
+            self.play_file(path, duck=False, volume=volume, wait_pad=wait_pad)
+
+        if duck:
+            with self._ducked():
+                run_sequence(phrases, synth, play, gap_ms=gap_ms)
+        else:
+            run_sequence(phrases, synth, play, gap_ms=gap_ms)
 
     def prepare(self, text: str) -> Optional[Path]:
         """Готовит фразу в кеше БЕЗ проигрывания (``None`` при сбое синтеза).

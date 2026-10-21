@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import logging
+from typing import Any, Callable, Optional
+
+from ..text_split import split_sentences
+from .sequence import DEFAULT_GAP_MS, run_sequence
+
+log = logging.getLogger(__name__)
 
 
 class _NoDuck:
@@ -21,6 +27,10 @@ class AudioSession:
     Никакой сериализации/очереди нет: параллельные сэмплы разрешены, а
     корректность общего приглушения обеспечивает :class:`SharedDuck` внутри
     ``player.play_file(duck=True)``.
+
+    Длинный текст озвучивается пофразово (:meth:`speak_text`): первая фраза
+    синтезируется, пока музыка ещё играет, затем музыка паузится/глушится
+    ОДИН раз на всё объявление и фразы идут подряд с короткой паузой.
     """
 
     def __init__(self, player: Any, pauser: Any, announcer: Any) -> None:
@@ -58,3 +68,82 @@ class AudioSession:
         with self._announcer:
             with self._pauser:
                 self._player.play_file(path, duck=True, volume=volume)
+
+    def speak_text(
+        self,
+        synthesize: Callable[[str], Any],
+        text: str,
+        volume: Optional[int] = None,
+        *,
+        gap_ms: float = DEFAULT_GAP_MS,
+        duck: bool = True,
+        error_sound: Any = None,
+    ) -> None:
+        """Озвучивает текст пофразово, удерживая ducking на всё объявление.
+
+        Порядок важен: announcer поднимается сразу (LED «объявление» с начала
+        синтеза), ПЕРВАЯ фраза синтезируется, пока музыка ещё играет, и только
+        после её готовности музыка паузится/глушится. Ducking/пауза держатся
+        до конца последней фразы, поэтому для пользователя объявление выглядит
+        единым целым.
+
+        :param synthesize: ``synthesize(text) -> path`` (обычно gTTS).
+        :param text: текст объявления.
+        :param volume: громкость объявления (``None`` — плеер по умолчанию).
+        :param gap_ms: пауза между фразами, миллисекунды.
+        :param duck: приглушать ли музыку через ``player.ducked()``.
+        :param error_sound: файл-сигнал при отказе синтеза (``None`` — молча).
+
+        Отказ синтеза на ЛЮБОЙ фразе прерывает объявление и играет сигнал:
+        для первой фразы музыка ещё не тронута (сигнал идёт под коротким
+        duck'ом), для середины — под уже открытым общим duck'ом. Исключение
+        пробрасывается вызывающему, который только логирует его.
+        """
+        phrases = split_sentences(text)
+        if not phrases:
+            return
+
+        with self._announcer:
+            # Первая фраза — до паузы/duck: пока gTTS работает, музыка играет.
+            try:
+                first_path = synthesize(phrases[0])
+            except Exception as exc:
+                log.warning("Объявление не начато (первая фраза): %s", exc)
+                self._play_error_sound(error_sound, volume)
+                raise
+
+            prepared = {"done": False}
+
+            def synth(phrase: str) -> Any:
+                """Отдаёт заранее готовую первую фразу, остальные — синтезирует."""
+                if not prepared["done"]:
+                    prepared["done"] = True
+                    return first_path
+                return synthesize(phrase)
+
+            with self._pauser:
+                duck_context = self.ducked() if duck else _NoDuck()
+                with duck_context:
+                    try:
+                        run_sequence(
+                            phrases,
+                            synth,
+                            lambda path: self._player.play_file(
+                                path, duck=False, volume=volume
+                            ),
+                            gap_ms=gap_ms,
+                        )
+                    except Exception as exc:
+                        log.warning("Объявление прервано: %s", exc)
+                        self._play_error_sound(error_sound, volume)
+                        raise
+
+    def _play_error_sound(self, path: Any, volume: Optional[int]) -> None:
+        """Короткий сигнал отказа (под своим duck'ом; ошибки не пробрасывает)."""
+        if not path:
+            return
+        try:
+            with self.ducked():
+                self._player.play_file(path, duck=False, volume=volume)
+        except Exception as exc:  # noqa: BLE001 - сигнал не критичен
+            log.debug("Сигнал отказа не сыграл: %s", exc)

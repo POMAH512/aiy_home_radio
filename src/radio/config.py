@@ -170,6 +170,17 @@ class AudioConfig:
     #: Жёсткий предел громкости объявлений (0..100). Даже при громкости MPD 100
     #: объявление не играет громче этого значения — бережёт уши ночью.
     announce_max: int = 60
+    #: Сколько раз пробовать синтез ОДНОЙ фразы при обычных ошибках
+    #: (таймаут, 429, 5xx), прежде чем считать фразу потерянной.
+    speech_attempts: int = 5
+    #: Сколько попыток для сетевых ошибок (DNS, отказ соединения, обрыв):
+    #: Wi-Fi может вернуться, но ждать минутами нельзя.
+    speech_network_attempts: int = 3
+    #: Таймаут одной попытки синтеза фразы, сек.
+    speech_timeout: float = 8.0
+    #: Сигнал при отказе синтеза: файл в ``paths.sounds_dir`` (``None`` — без
+    #: сигнала). По умолчанию — ``r2d2.mp3`` (тот же джингл, что на загрузке).
+    error_sound: Optional[Path] = None
     #: Предохранитель проигрывания, сек (для НЕИЗВЕСТНОЙ длительности; известная
     #: длительность не урезается — см. ``tts.playback_timeout``).
     play_timeout: float = 30.0
@@ -510,6 +521,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
 
     audio_data = data.get("audio") or {}
     beep = _as_optional_str(audio_data.get("beep_file"))
+    error_sound = _as_optional_str(audio_data.get("error_sound"))
     cfg.audio = AudioConfig(
         sink=str(audio_data.get("sink", "@DEFAULT_SINK@")),
         duck_level=int(audio_data.get("duck_level", 0)),
@@ -530,6 +542,16 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         ),
         announce_headroom=int(audio_data.get("announce_headroom", 10)),
         announce_max=max(0, min(100, int(audio_data.get("announce_max", 60)))),
+        speech_attempts=max(1, int(audio_data.get("speech_attempts", 5))),
+        speech_network_attempts=max(
+            1, int(audio_data.get("speech_network_attempts", 3))
+        ),
+        speech_timeout=max(1.0, float(audio_data.get("speech_timeout", 8.0))),
+        error_sound=(
+            _resolve_path(error_sound, cfg.paths.sounds_dir)
+            if error_sound
+            else None
+        ),
         play_timeout=float(audio_data.get("play_timeout", 30.0)),
         play_pad_ms=int(audio_data.get("play_pad_ms", 1200)),
         play_fade_ms=max(0, int(audio_data.get("play_fade_ms", 40))),
