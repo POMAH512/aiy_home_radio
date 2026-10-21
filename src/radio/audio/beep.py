@@ -145,6 +145,7 @@ class BeepService:
         latency_ms: Optional[int] = None,
         path: Optional[Path] = None,
         ducker=None,
+        announcing=None,
     ) -> None:
         self.path = (
             Path(path)
@@ -156,6 +157,11 @@ class BeepService:
         self.latency_ms = _BEEP_LATENCY_MS if latency_ms is None else latency_ms
         #: Фабрика контекста приглушения музыки на время писка (``None`` — без).
         self.ducker = ducker
+        #: Предикат «идёт объявление». Если он истинен, писк ПРОПУСКАЕТСЯ:
+        #: второй ``pacat`` во время речи ломает единый ALSA-буфер. Пропуск, а
+        #: не очередь: обратная связь нажатия не критична, а накопленные писки
+        #: после длинного объявления звучали бы пачкой.
+        self.announcing = announcing
         self._lock = threading.RLock()
         self._wav_lock = threading.Lock()
         self._threads: List[threading.Thread] = []
@@ -303,9 +309,27 @@ class BeepService:
             log.debug("Писк: ducking недоступен", exc_info=True)
             return _NullContext()
 
+    def _announcing(self) -> bool:
+        """Идёт ли объявление (сломанный предикат не мешает писку)."""
+        predicate = self.announcing
+        if predicate is None:
+            return False
+        try:
+            return bool(predicate())
+        except Exception:  # noqa: BLE001 - предикат не должен глушить писк
+            log.debug("Писк: предикат объявления упал", exc_info=True)
+            return False
+
     def play(self, volume: Optional[int] = None) -> None:
-        """Блокирующе играет писк на громкости ``volume`` (кламп 0..100)."""
+        """Блокирующе играет писк на громкости ``volume`` (кламп 0..100).
+
+        Если задан :attr:`announcing` и объявление сейчас активно, писк
+        пропускается без открытия ``pacat`` (см. докстринг модуля).
+        """
         if self._closed:
+            return
+        if self._announcing():
+            log.debug("Писк пропущен: идёт объявление")
             return
         level = _clamp_volume(volume)
         try:

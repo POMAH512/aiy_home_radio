@@ -105,6 +105,12 @@ class RadioController(Controller):
         #: провала нет, а приглушение музыки было бы слышимой дырой на каждом
         #: нажатии.
         self._beep = BeepService.shared()
+        # Писк не должен открывать второй pacat во время объявления: сервис
+        # спрашивает сессию и в этом случае просто пропускает писк.
+        try:
+            self._beep.announcing = self.is_announcing
+        except AttributeError:
+            pass
         # Прогрев: готовим PCM/WAV заранее, чтобы первое нажатие не тратило
         # время на генерацию (см. BeepService.warm).
         self._beep.warm()
@@ -699,7 +705,12 @@ class RadioController(Controller):
         """Звуковой сигнал нажатия: единый WAV поверх эфира.
 
         Без паузы MPD и без TTS/ducking: писк идёт параллельно музыке.
+        Во время объявления писк пропускается: второй ``pacat`` сломал бы
+        единый ALSA-буфер и наложился бы на речь.
         """
+        if self.is_announcing():
+            log.debug("Писк пропущен: идёт объявление")
+            return
         self._beep.play(self._beep_volume())
 
     def _beep_volume(self) -> int:
@@ -759,8 +770,12 @@ class RadioController(Controller):
                 text,
                 self._announce_volume(),
                 error_sound=getattr(self.tts, "error_sound_path", None),
+                discard=getattr(self.tts, "discard_transient", None),
             )
-        except TTSError as exc:
+        except Exception as exc:  # noqa: BLE001 - аудио-слой не должен ронять нить
+            # Не только TTSError: PCM-поток может упасть (PcmStreamError,
+            # OSError, timeout), а вызывающие — Flask/GPIO/таймеры — не должны
+            # получать исключение аудио-слоя.
             log.warning("Озвучка не удалась: %s", exc)
 
     def play_sample(self, path: Path) -> None:

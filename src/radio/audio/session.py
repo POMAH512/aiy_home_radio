@@ -1,14 +1,34 @@
-"""Аудио-сессия объявления: «объявление → пауза/duck → игра»."""
+"""Аудио-сессия объявления: «объявление → пауза/duck → игра».
+
+Одновременно в системе может звучать только ОДНО объявление: у voiceHAT один
+ALSA-буфер и один sink-input ``pacat``, поэтому :meth:`AudioSession.speak`,
+:meth:`AudioSession.speak_text` и :meth:`AudioSession.play_sample` сериализуются
+общим замком. Ожидание замка ограничено: если предыдущее объявление не
+закончилось за :data:`DEFAULT_ANNOUNCE_LOCK_TIMEOUT`, новый запрос пишет warning
+и тихо отказывается — фоновые нити (GPIO, расписание, Flask) не должны
+зависать навсегда.
+
+Писк кнопки (:class:`radio.audio.beep.BeepService`) не участвует в этой
+сериализации: он не открывает второй ``pacat``, пока идёт объявление. Выбран
+минимальный вариант — писк ПРОПУСКАЕТСЯ (а не ставится в очередь): обратная
+связь нажатия не критична, а очередь писков после длинного объявления звучала
+бы пачкой.
+"""
 
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Callable, Optional
 
 from ..text_split import split_sentences
 from .sequence import DEFAULT_GAP_MS, run_sequence
 
 log = logging.getLogger(__name__)
+
+#: Сколько ждать освобождения замка объявления, сек. Дольше любого разумного
+#: объявления (погода ~30 с), но гарантированно не «навсегда».
+DEFAULT_ANNOUNCE_LOCK_TIMEOUT = 30.0
 
 
 class _NoDuck:
@@ -24,24 +44,45 @@ class _NoDuck:
 class AudioSession:
     """Обёртка объявления: announcer → pauser → проигрывание с ducking'ом.
 
-    Никакой сериализации/очереди нет: параллельные сэмплы разрешены, а
-    корректность общего приглушения обеспечивает :class:`SharedDuck` внутри
-    ``player.play_file(duck=True)``.
+    :attr:`_lock` гарантирует ОДНО объявление: параллельные вызовы из GPIO,
+    расписания, Flask и boot не открывают второй ``PcmWriter`` и не накладывают
+    ducking друг на друга. Ожидание ограничено ``lock_timeout``; при неудаче
+    объявление/сэмпл пропускается (warning), исключение наружу не выходит.
 
     Длинный текст озвучивается пофразово (:meth:`speak_text`): первая фраза
     синтезируется, пока музыка ещё играет, затем музыка паузится/глушится
     ОДИН раз на всё объявление и фразы идут подряд с короткой паузой.
     """
 
-    def __init__(self, player: Any, pauser: Any, announcer: Any) -> None:
+    def __init__(
+        self,
+        player: Any,
+        pauser: Any,
+        announcer: Any,
+        *,
+        lock_timeout: float = DEFAULT_ANNOUNCE_LOCK_TIMEOUT,
+    ) -> None:
         self._player = player
         self._pauser = pauser
         self._announcer = announcer
+        self._lock = threading.Lock()
+        self._lock_timeout = max(0.0, float(lock_timeout))
 
     @property
     def is_announcing(self) -> bool:
         """True, пока идёт объявление (для LED)."""
         return bool(self._announcer.active)
+
+    def _acquire(self, action: str) -> bool:
+        """Пробует занять замок объявления; ``False`` — занят слишком долго."""
+        if self._lock.acquire(timeout=self._lock_timeout):
+            return True
+        log.warning(
+            "Аудио: %s пропущено — другое объявление не завершилось за %.0f с",
+            action,
+            self._lock_timeout,
+        )
+        return False
 
     def ducked(self):
         """Контекст общего приглушения музыки (для писка поверх эфира).
@@ -58,11 +99,21 @@ class AudioSession:
 
     def speak(self, path: Any, volume: Optional[int] = None) -> None:
         """Озвучивает готовый файл: пауза (если плейлист), ducking, игра."""
-        self._play(path, volume)
+        if not self._acquire("объявление файла"):
+            return
+        try:
+            self._play(path, volume)
+        finally:
+            self._lock.release()
 
     def play_sample(self, path: Any, volume: Optional[int] = None) -> None:
         """Играет звуковой образец как объявление (та же обёртка)."""
-        self._play(path, volume)
+        if not self._acquire("звуковой образец"):
+            return
+        try:
+            self._play(path, volume)
+        finally:
+            self._lock.release()
 
     def _play(self, path: Any, volume: Optional[int]) -> None:
         with self._announcer:
@@ -78,6 +129,7 @@ class AudioSession:
         gap_ms: float = DEFAULT_GAP_MS,
         duck: bool = True,
         error_sound: Any = None,
+        discard: Optional[Callable[[Any], None]] = None,
     ) -> None:
         """Озвучивает текст пофразово, удерживая ducking на всё объявление.
 
@@ -98,6 +150,8 @@ class AudioSession:
         :param gap_ms: пауза между фразами, миллисекунды.
         :param duck: приглушать ли музыку через ``player.ducked()``.
         :param error_sound: файл-сигнал при отказе синтеза (``None`` — молча).
+        :param discard: уборка синтезированного, но не проигранного файла при
+            аборте (обычно ``TTS.discard_transient``).
 
         Отказ синтеза на ЛЮБОЙ фразе прерывает объявление и играет сигнал:
         для первой фразы музыка ещё не тронута (сигнал идёт под коротким
@@ -108,6 +162,33 @@ class AudioSession:
         if not phrases:
             return
 
+        if not self._acquire("объявление текста"):
+            return
+        try:
+            self._speak_phrases(
+                synthesize,
+                phrases,
+                volume,
+                gap_ms=gap_ms,
+                duck=duck,
+                error_sound=error_sound,
+                discard=discard,
+            )
+        finally:
+            self._lock.release()
+
+    def _speak_phrases(
+        self,
+        synthesize: Callable[[str], Any],
+        phrases: Any,
+        volume: Optional[int],
+        *,
+        gap_ms: float,
+        duck: bool,
+        error_sound: Any,
+        discard: Optional[Callable[[Any], None]],
+    ) -> None:
+        """Тело :meth:`speak_text` под уже взятым замком объявления."""
         with self._announcer:
             # Первая фраза — до паузы/duck: пока gTTS работает, музыка играет.
             try:
@@ -117,20 +198,18 @@ class AudioSession:
                 self._play_error_sound(error_sound, volume)
                 raise
 
-            prepared = {"done": False}
-
-            def synth(phrase: str) -> Any:
-                """Отдаёт заранее готовую первую фразу, остальные — синтезирует."""
-                if not prepared["done"]:
-                    prepared["done"] = True
-                    return first_path
-                return synthesize(phrase)
-
             with self._pauser:
                 duck_context = self.ducked() if duck else _NoDuck()
                 with duck_context:
                     try:
-                        self._run_phrases(phrases, synth, volume, gap_ms)
+                        self._run_phrases(
+                            phrases,
+                            synthesize,
+                            first_path,
+                            volume,
+                            gap_ms,
+                            discard,
+                        )
                     except Exception as exc:
                         log.warning("Объявление прервано: %s", exc)
                         self._play_error_sound(error_sound, volume)
@@ -146,8 +225,10 @@ class AudioSession:
         self,
         phrases: Any,
         synth: Callable[[str], Any],
+        first_path: Any,
         volume: Optional[int],
         gap_ms: float,
+        discard: Optional[Callable[[Any], None]],
     ) -> None:
         """Играет фразы: единым потоком, если плеер это умеет, иначе пофразово.
 
@@ -156,6 +237,9 @@ class AudioSession:
         отказа: иначе сигнал встал бы в очередь за оборванным потоком.
         Если поток не открылся, объявление не теряем — прежний пофразовый
         путь с ``pad_ms=0``/``wait_pad=False``.
+
+        ``first_path`` передаётся в :func:`run_sequence` явно: первая фраза не
+        участвует в гонке «кто первый позвал synth».
         """
         writer = None
         if self._can_stream():
@@ -186,6 +270,8 @@ class AudioSession:
                     wait_pad=False,
                 ),
                 gap_ms=gap_ms,
+                first_path=first_path,
+                discard=discard,
             )
             return
 
@@ -195,6 +281,8 @@ class AudioSession:
                 synth,
                 lambda path: self._player.stream_file(path, writer, volume),
                 gap_ms=gap_ms,
+                first_path=first_path,
+                discard=discard,
                 # Пауза между фразами — тишина в том же потоке: без sleep и
                 # без перезапуска pacat (латентность вывода не добавляется).
                 separator=lambda: writer.write_silence(gap_ms),

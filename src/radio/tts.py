@@ -22,13 +22,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import weakref
 from pathlib import Path
-from typing import Callable, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from . import netutil
 from .audio.duration import DurationCache
@@ -96,6 +99,17 @@ CACHE_MAX_FILES = 500
 
 #: Как часто (сек) подрезать кеш после записи новой фразы.
 CACHE_TRIM_INTERVAL = 300.0
+
+#: Запас к длительности фразы при чтении PCM из ffmpeg в единый поток, сек.
+#: Больше длительности файла чтение идти не должно: декодирование быстрее
+#: реального времени, а зависший ffmpeg иначе держал бы объявление вечно.
+STREAM_READ_MARGIN = 2.0
+
+#: Минимальный лимит чтения одной фразы (для очень коротких фраз), сек.
+STREAM_MIN_TIMEOUT = 2.0
+
+#: Как долго ждать завершения ffmpeg после EOF/убийства, сек.
+STREAM_EXIT_TIMEOUT = 2.0
 
 #: Устаревшее имя порога: раньше кешировались только короткие фразы.
 SHORT_PHRASE_MAX_LEN = 40
@@ -187,6 +201,16 @@ class TTS:
         )
         #: Временные файлы длинных (некешируемых) фраз: удаляются после проигрывания.
         self._transient: Set[Path] = set()
+        #: Per-key замки синтеза: два потока не пишут один и тот же файл кеша.
+        #: Слабые ссылки: замок живёт, пока его держит вызывающий поток, и не
+        #: копит запись на каждый когда-либо озвученный текст.
+        self._synth_locks: "weakref.WeakValueDictionary[str, threading.Lock]" = (
+            weakref.WeakValueDictionary()
+        )
+        self._synth_locks_guard = threading.Lock()
+        #: Активные ``*.part`` (уникальные на попытку): trim_cache их не трогает.
+        self._active_parts: Set[Path] = set()
+        self._parts_guard = threading.Lock()
         #: Диагностика последнего синтеза: ``(секунды, кеш?, текст)``.
         self._last_synth: Optional[tuple] = None
         #: Момент последней подрезки кеша (monotonic): не чаще раза в 5 минут.
@@ -221,6 +245,29 @@ class TTS:
         """Путь к файлу кеша для текста (может ещё не существовать)."""
         return self.cache_dir / cache_filename(text)
 
+    def _key_lock(self, key: str) -> threading.Lock:
+        """Замок на один текст кеша (под общим замком словаря)."""
+        with self._synth_locks_guard:
+            lock = self._synth_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._synth_locks[key] = lock
+            return lock
+
+    def _register_part(self, path: Path) -> None:
+        """Помечает ``*.part`` активным: ``trim_cache`` его не удалит."""
+        with self._parts_guard:
+            self._active_parts.add(path)
+
+    def _drop_part(self, path: Path) -> None:
+        """Снимает пометку и удаляет незавершённую попытку (если осталась)."""
+        with self._parts_guard:
+            self._active_parts.discard(path)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:  # noqa: BLE001 - уборка не критична
+            log.debug("TTS: не удалось удалить %s: %s", path, exc)
+
     def synthesize(self, text: str, lang: str = "ru") -> Path:
         """Синтезирует текст в mp3 и возвращает путь к файлу.
 
@@ -230,6 +277,13 @@ class TTS:
         обращения к gTTS (быстрая проверка существования файла). Более длинные
         фразы синтезируются каждый раз во временный файл, который удаляется
         после проигрывания (см. :meth:`play_file`).
+
+        Запись атомарна: каждая попытка пишет в УНИКАЛЬНЫЙ ``.part`` в каталоге
+        кеша, а готовый файл публикуется через :func:`os.replace` только после
+        успеха. Поэтому оборванная/таймаутная попытка не может затереть готовый
+        кеш: брошенная нить пишет в свой временный файл, который подчищает
+        :meth:`trim_cache`. Для одного текста берётся per-key ``Lock`` — два
+        потока не синтезируют его одновременно.
 
         Сетевой синтез повторяется с ограничением времени; при исчерпании
         попыток поднимается :class:`TTSError`. Частичные/битые файлы в кеш
@@ -246,17 +300,83 @@ class TTS:
             return cached
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        if should_cache(text):
-            target: Optional[Path] = cached
-            tmp_path = target.with_suffix(".mp3.part")
-        else:
-            # Длинная фраза: в библиотеку сэмплов не кладём — пишем во временный
-            # файл вне кеша, он будет удалён после проигрывания.
-            handle, name = tempfile.mkstemp(prefix="tts_", suffix=".mp3")
-            os.close(handle)
-            target = None
-            tmp_path = Path(name)
+        if not should_cache(text):
+            return self._synthesize_transient(text, lang, started)
 
+        # Два потока на один текст: второй ждёт первый и берёт готовый кеш.
+        with self._key_lock(cached.name):
+            if cached.is_file() and cached.stat().st_size > 0:
+                self._remember_synthesis(started, True, text)
+                return cached
+
+            attempts, attempts_for, timeout, backoff_for = self._speech_retry_policy()
+            created: List[Path] = []
+
+            def attempt() -> Path:
+                """Одна попытка в СВОЙ временный файл (не в целевой кеш)."""
+                handle, name = tempfile.mkstemp(
+                    prefix=f".{cached.stem}.",
+                    suffix=".mp3.part",
+                    dir=str(self.cache_dir),
+                )
+                os.close(handle)
+                part = Path(name)
+                created.append(part)
+                self._register_part(part)
+                try:
+                    self._synthesize_attempt(text, lang, part)
+                    if part.stat().st_size <= 0:
+                        raise TTSError("Синтез вернул пустой файл")
+                except BaseException:
+                    self._drop_part(part)
+                    raise
+                return part
+
+            try:
+                produced = netutil.retry(
+                    attempt,
+                    attempts=attempts,
+                    attempts_for=attempts_for,
+                    backoff=self.net.backoff,
+                    backoff_for=backoff_for,
+                    timeout=timeout,
+                    description="синтез gTTS",
+                )
+            except netutil.RetryError as exc:
+                # Брошенная по таймауту нить могла ещё держать свой ``.part`` —
+                # снимаем все временные файлы этой серии.
+                for part in created:
+                    self._drop_part(part)
+                raise TTSError(
+                    f"Не удалось синтезировать озвучку за "
+                    f"{getattr(exc, 'attempts', attempts) or attempts} попыток"
+                ) from exc
+            except Exception as exc:  # noqa: BLE001 - прочие сбои синтеза
+                for part in created:
+                    self._drop_part(part)
+                raise TTSError(f"Не удалось синтезировать озвучку: {exc}") from exc
+
+            try:
+                if produced.stat().st_size <= 0:
+                    raise TTSError("Синтез вернул пустой файл")
+                # Публикация атомарна: читатель видит либо старый, либо целый
+                # новый файл, но не полузаписанный.
+                os.replace(str(produced), str(cached))
+            except OSError as exc:
+                self._drop_part(produced)
+                raise TTSError("Синтез не создал файл озвучки") from exc
+            finally:
+                self._drop_part(produced)
+
+        self._remember_synthesis(started, False, text)
+        self._maybe_trim_cache()
+        return cached
+
+    def _synthesize_transient(self, text: str, lang: str, started: float) -> Path:
+        """Синтез длинной (некешируемой) фразы во временный файл."""
+        handle, name = tempfile.mkstemp(prefix="tts_", suffix=".mp3")
+        os.close(handle)
+        tmp_path = Path(name)
         attempts, attempts_for, timeout, backoff_for = self._speech_retry_policy()
         try:
             netutil.retry(
@@ -270,8 +390,6 @@ class TTS:
             )
         except netutil.RetryError as exc:
             tmp_path.unlink(missing_ok=True)
-            # Число попыток реальное: сетевой сбой мог оборвать серию раньше
-            # (attempts_for → 3 вместо speech_attempts).
             raise TTSError(
                 f"Не удалось синтезировать озвучку за "
                 f"{getattr(exc, 'attempts', attempts) or attempts} попыток"
@@ -286,14 +404,9 @@ class TTS:
         except OSError as exc:
             raise TTSError("Синтез не создал файл озвучки") from exc
 
-        if target is None:
-            self._transient.add(tmp_path)
-            self._remember_synthesis(started, False, text)
-            return tmp_path
-        tmp_path.replace(target)
+        self._transient.add(tmp_path)
         self._remember_synthesis(started, False, text)
-        self._maybe_trim_cache()
-        return target
+        return tmp_path
 
     def _remember_synthesis(
         self, started: float, cache_hit: bool, text: str
@@ -311,6 +424,7 @@ class TTS:
         """
         self._last_cache_trim = time.monotonic() if now is None else float(now)
         limit = max(0, int(cap))
+        self._trim_parts()
         try:
             files = [path for path in self.cache_dir.glob("*.mp3") if path.is_file()]
         except OSError as exc:  # noqa: BLE001 - каталог может отсутствовать
@@ -335,6 +449,32 @@ class TTS:
                 log.debug("TTS: не удалось удалить %s: %s", path, exc)
         if removed:
             log.debug("TTS: кеш подрезан, удалено %d файлов (cap=%d)", removed, limit)
+        return removed
+
+    def _trim_parts(self) -> int:
+        """Удаляет брошенные ``*.part`` (в т.ч. старый ``.mp3.part``).
+
+        Активные попытки (зарегистрированные в :attr:`_active_parts`) не
+        трогаем: их прямо сейчас пишет gTTS. Появиться без регистрации они
+        могут только после таймаутной попытки, которую бросили.
+        """
+        try:
+            parts = [path for path in self.cache_dir.glob("*.part") if path.is_file()]
+        except OSError as exc:  # noqa: BLE001 - каталог может отсутствовать
+            log.debug("TTS: не удалось прочитать .part: %s", exc)
+            return 0
+        removed = 0
+        for path in parts:
+            with self._parts_guard:
+                if path in self._active_parts:
+                    continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError as exc:  # noqa: BLE001 - файл мог исчезнуть
+                log.debug("TTS: не удалось удалить %s: %s", path, exc)
+        if removed:
+            log.debug("TTS: удалено незавершённых синтезов: %d", removed)
         return removed
 
     def _maybe_trim_cache(self) -> None:
@@ -455,24 +595,23 @@ class TTS:
 
         # Первая фраза — до ducking'а: музыка не должна замолкать на синтез.
         first_path = self.synthesize(phrases[0])
-        prepared = {"done": False}
-
-        def synth(phrase: str) -> Path:
-            """Отдаёт заранее готовую первую фразу, остальные — синтезирует."""
-            if not prepared["done"]:
-                prepared["done"] = True
-                return first_path
-            return self.synthesize(phrase)
 
         def play(path: Path) -> None:
             """Играет фразу без собственного ducking'а (он открыт снаружи)."""
             self.play_file(path, duck=False, volume=volume, wait_pad=wait_pad)
 
+        # Первая фраза передаётся явным аргументом: замыкание synth не должно
+        # решать «кто первый вызвал» — при prefetch'е это могла быть фраза 1.
+        kwargs = {
+            "gap_ms": gap_ms,
+            "first_path": first_path,
+            "discard": self._discard_transient,
+        }
         if duck:
             with self._ducked():
-                run_sequence(phrases, synth, play, gap_ms=gap_ms)
+                run_sequence(phrases, self.synthesize, play, **kwargs)
         else:
-            run_sequence(phrases, synth, play, gap_ms=gap_ms)
+            run_sequence(phrases, self.synthesize, play, **kwargs)
 
     def prepare(self, text: str) -> Optional[Path]:
         """Готовит фразу в кеше БЕЗ проигрывания (``None`` при сбое синтеза).
@@ -535,6 +674,36 @@ class TTS:
             start_delay_ms=0,
         )
 
+    def _wait_process_bounded(self, process, timeout: float) -> Optional[int]:
+        """Ждёт процесс не дольше ``timeout``; ``None`` — не завершился.
+
+        ``Popen.wait(timeout=...)`` может быть проигнорирован фейковым/зависшим
+        процессом, поэтому ждём событие в daemon-нити, а не сам ``wait``.
+        """
+        done = threading.Event()
+        result: Dict[str, Optional[int]] = {}
+
+        def waiter() -> None:
+            try:
+                result["code"] = process.wait()
+            except Exception:  # noqa: BLE001 - код вернём из returncode
+                result["code"] = getattr(process, "returncode", None)
+            finally:
+                done.set()
+
+        threading.Thread(target=waiter, name="ffmpeg-wait", daemon=True).start()
+        if not done.wait(max(0.0, timeout)):
+            return None
+        return result.get("code")
+
+    @staticmethod
+    def _kill_quietly(process) -> None:
+        """Убивает процесс, не пережидая его (ожидание — отдельно)."""
+        try:
+            process.kill()
+        except Exception:  # noqa: BLE001 - процесс мог уже умереть
+            pass
+
     def stream_file(self, path, writer, volume: Optional[int] = None) -> bool:
         """Декодирует файл и пишет его PCM в общий ``writer`` (блокирующе).
 
@@ -542,37 +711,112 @@ class TTS:
         объявление продолжается); запустить ffmpeg не удалось — :class:`TTSError`.
         Временный файл длинной фразы удаляется и здесь (поток идёт мимо
         :meth:`play_file`, который обычно делает уборку).
+
+        Чтение ограничено дедлайном: ``длительность файла + STREAM_READ_MARGIN``
+        (для неизвестной длительности — ``audio.play_timeout``). Если ffmpeg
+        замолчал, процесс убивается, метод возвращает ``False`` — вызывающий
+        прерывает объявление, а не ждёт вечно. Файл проверяется ВНУТРИ
+        ``try/finally``: временный файл убирается даже при отсутствии источника.
         """
         path = Path(path)
-        if not path.is_file():
-            raise TTSError(f"Аудиофайл не найден: {path}")
-        command = self.pcm_command(path, volume)
+        process = None
+        reaped = False
+        stream = None
         try:
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except FileNotFoundError as exc:
-            raise TTSError(f"Команда не найдена: {command[0]}") from exc
-        except OSError as exc:
-            raise TTSError(
-                f"Не удалось запустить {command[0]}: {exc}"
-            ) from exc
+            if not path.is_file():
+                raise TTSError(f"Аудиофайл не найден: {path}")
+            command = self.pcm_command(path, volume)
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except FileNotFoundError as exc:
+                raise TTSError(f"Команда не найдена: {command[0]}") from exc
+            except OSError as exc:
+                raise TTSError(
+                    f"Не удалось запустить {command[0]}: {exc}"
+                ) from exc
 
-        try:
             stream = process.stdout
             if stream is None:  # pragma: no cover - защита от странного Popen
                 raise TTSError("ffmpeg запущен без stdout")
+
+            try:
+                duration = _DURATION_CACHE.duration(path)
+            except Exception as exc:  # noqa: BLE001 - ffprobe не обязателен
+                log.debug("TTS: длительность %s недоступна: %s", path.name, exc)
+                duration = None
+            if duration is not None:
+                limit = max(STREAM_MIN_TIMEOUT, float(duration) + STREAM_READ_MARGIN)
+            else:
+                cap = getattr(self.audio, "play_timeout", None)
+                try:
+                    limit = max(STREAM_MIN_TIMEOUT, float(cap or 0.0))
+                except (TypeError, ValueError):
+                    limit = STREAM_MIN_TIMEOUT
+            deadline = time.monotonic() + limit
+
+            # Читаем в отдельной нити: ``stream.read`` не умеет timeout, а
+            # молчащий ffmpeg не должен держать нить объявления.
+            chunks: "queue.Queue" = queue.Queue()
+            end = object()
+
+            def reader() -> None:
+                try:
+                    while True:
+                        chunk = stream.read(_STREAM_CHUNK)
+                        if not chunk:
+                            break
+                        chunks.put(("chunk", chunk))
+                except BaseException as exc:  # noqa: BLE001 - передаём наверх
+                    chunks.put(("error", exc))
+                finally:
+                    chunks.put(("end", end))
+
+            threading.Thread(target=reader, name="tts-stream", daemon=True).start()
+
+            timed_out = False
             while True:
-                chunk = stream.read(_STREAM_CHUNK)
-                if not chunk:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
                     break
-                writer.write(chunk)
-            code = process.wait()
+                try:
+                    kind, value = chunks.get(timeout=remaining)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                if kind == "end":
+                    break
+                if kind == "error":
+                    raise TTSError(f"Чтение ffmpeg не удалось: {value}")
+                writer.write(value)
+
+            if timed_out:
+                log.warning(
+                    "TTS: чтение ffmpeg превысило %.1f с на фразе %s — "
+                    "фраза прервана",
+                    limit,
+                    path.name,
+                )
+                self._kill_quietly(process)
+                return False
+
+            code = self._wait_process_bounded(process, STREAM_EXIT_TIMEOUT)
+            reaped = True
+            if code is None:
+                log.warning(
+                    "TTS: ffmpeg не завершился за %.1f с на фразе %s — убит",
+                    STREAM_EXIT_TIMEOUT,
+                    path.name,
+                )
+                self._kill_quietly(process)
+                return False
             if code:
-                detail = process_stderr(process) or str(code)
+                detail = self._process_stderr(process) or str(code)
                 log.warning(
                     "TTS: ffmpeg завершился с ошибкой (%s) на фразе %s — "
                     "она могла оборваться",
@@ -582,14 +826,15 @@ class TTS:
                 return False
             return True
         finally:
-            stream = getattr(process, "stdout", None)
+            if process is not None and not reaped and process.poll() is None:
+                self._kill_quietly(process)
+            if process is not None and not reaped:
+                self._wait_process_bounded(process, STREAM_EXIT_TIMEOUT)
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-            if process.poll() is None:
-                kill_pipeline_process(process)
             self._discard_transient(path)
 
     def play_file(
@@ -951,6 +1196,15 @@ class TTS:
             if remaining <= 0:
                 return False, time.monotonic() - began
             time.sleep(min(_DRAIN_POLL, remaining))
+
+    def discard_transient(self, path) -> None:
+        """Убирает временный файл длинной фразы (публичный алиас для аборта).
+
+        Вызывается ``run_sequence`` через ``discard``: если фраза была
+        синтезирована в prefetch, но объявление прервалось, её файл не должен
+        остаться на диске до перезагрузки.
+        """
+        self._discard_transient(Path(path))
 
     def _discard_transient(self, path: Path) -> None:
         """Удаляет временный файл длинной фразы после проигрывания (если это он)."""

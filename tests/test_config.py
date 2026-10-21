@@ -227,3 +227,27 @@ def test_stations_file_env_override(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("RADIO_STATIONS_FILE", str(tmp_path / "custom.txt"))
     cfg = load_config(tmp_path / "нет.yaml")
     assert cfg.paths.stations_file == Path(tmp_path / "custom.txt")
+
+def test_audio_defaults_match_config_example(tmp_path) -> None:
+    """Дефолты AudioConfig совпадают с config.example.yaml (устройство voiceHAT)."""
+    import yaml
+
+    cfg = load_config(tmp_path / "нет.yaml")
+    example_path = PROJECT_ROOT / "config.example.yaml"
+    example = yaml.safe_load(example_path.read_text(encoding="utf-8"))["audio"]
+
+    assert example["sample_latency_ms"] == 200
+    assert cfg.audio.sample_latency_ms == example["sample_latency_ms"]
+    assert example["sink_volume"] == 100
+    assert cfg.audio.sink_volume == example["sink_volume"]
+    assert example["error_sound"] == "r2d2.mp3"
+    assert Path(str(cfg.audio.error_sound)).name == example["error_sound"]
+    assert cfg.audio.player == example["player"] == "auto"
+
+
+def test_empty_sample_player_falls_back_to_ffmpeg(tmp_path) -> None:
+    """Пустая строка sample_player — это ffmpeg, а не vlc."""
+    path = tmp_path / "config.yaml"
+    path.write_text("audio:\n  sample_player: ''\n", encoding="utf-8")
+
+    assert load_config(path).audio.sample_player == "ffmpeg"

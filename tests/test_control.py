@@ -12,6 +12,7 @@ from radio import control as control_mod
 from radio import stations as station_catalog
 from radio.audio.ducking import MusicPauser
 from radio.audio.session import AudioSession
+from radio.audio.stream import PcmStreamError
 from radio.config import AudioConfig, Config
 from radio.control import SOURCE_PLAYLIST, SOURCE_RADIO, RadioController
 from radio.tts import TTSError
@@ -698,3 +699,30 @@ def test_volume_step_clamps_at_limit() -> None:
     ctrl = _controller()
     ctrl.mpd._volume = 98
     assert ctrl.volume_step(5) == 100
+
+
+class _BrokenTTS(FakeTTS):
+    """TTS, у которого аудио-слой падает не-TTSError'ом."""
+
+    def synthesize(self, text):
+        raise PcmStreamError("pacat умер")
+
+
+def test_speak_swallows_pcm_stream_error(caplog) -> None:
+    """PcmStreamError не выходит в вызывающий поток — только warning."""
+    ctrl = _controller()
+    ctrl.tts = _BrokenTTS()
+    ctrl._session = AudioSession(ctrl.tts, ctrl._pauser, ctrl._announcer)
+
+    with caplog.at_level(logging.WARNING):
+        ctrl.speak("Громкость 50")  # не должно бросить
+
+    assert any("Озвучка не удалась" in r.getMessage() for r in caplog.records)
+
+
+def test_beep_skipped_while_announcing() -> None:
+    """control.beep не запускает писк во время объявления (один pacat)."""
+    ctrl = _controller()
+    with ctrl._announcer:
+        ctrl.beep()
+    assert ctrl._beep.played == []

@@ -162,8 +162,8 @@ class AudioConfig:
     #: Громкость сэмплов расписания (звуковые образцы), 0..100.
     sample_volume: int = 40
     #: Буфер ``pacat`` для ffmpeg-пути сэмплов, мс (``--latency-msec``).
-    #: 500 мс — как у текущего sink; ``0``/``None`` — не передавать параметр.
-    sample_latency_ms: Optional[int] = 500
+    #: 200 мс — как у текущего sink; ``0``/``None`` — не передавать параметр.
+    sample_latency_ms: Optional[int] = 200
     #: Насколько громче ТЕКУЩЕЙ громкости MPD играть объявления (погода,
     #: праздники), в процентных пунктах. 10 = «текущая + 10%». Кап 0..100.
     announce_headroom: int = 10
@@ -180,7 +180,7 @@ class AudioConfig:
     speech_timeout: float = 8.0
     #: Сигнал при отказе синтеза: файл в ``paths.sounds_dir`` (``None`` — без
     #: сигнала). По умолчанию — ``r2d2.mp3`` (тот же джингл, что на загрузке).
-    error_sound: Optional[Path] = None
+    error_sound: Optional[Path] = Path("r2d2.mp3")
     #: Предохранитель проигрывания, сек (для НЕИЗВЕСТНОЙ длительности; известная
     #: длительность не урезается — см. ``tts.playback_timeout``).
     play_timeout: float = 30.0
@@ -196,9 +196,9 @@ class AudioConfig:
     #: до первых сэмплов, иначе начало фразы «съедается». 0 — выключить.
     start_delay_ms: int = 150
     #: Целевая громкость voiceHAT-sink (0..100): выставляется при загрузке, чтобы
-    #: не было двойного затухания (PA-sink × MPD-software). По умолчанию 60, а не
-    #: 100: полная шкала на voiceHAT слишком громкая.
-    sink_volume: int = 60
+    #: не было двойного затухания (PA-sink × MPD-software). По умолчанию 100:
+    #: громкостью управляет MPD, а не sink (иначе затухание двойное).
+    sink_volume: int = 100
     #: Громкость MPD при загрузке (0..100); ``None`` — не трогать сохранённую.
     boot_volume: Optional[int] = None
     mixer: str = "pactl"
@@ -521,7 +521,9 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
 
     audio_data = data.get("audio") or {}
     beep = _as_optional_str(audio_data.get("beep_file"))
-    error_sound = _as_optional_str(audio_data.get("error_sound"))
+    # Пустое/отсутствующее значение — дефолт ``r2d2.mp3`` (как в
+    # config.example.yaml). Явный ``null``/"" отключает сигнал.
+    error_sound = _as_optional_str(audio_data.get("error_sound", "r2d2.mp3"))
     cfg.audio = AudioConfig(
         sink=str(audio_data.get("sink", "@DEFAULT_SINK@")),
         duck_level=int(audio_data.get("duck_level", 0)),
@@ -534,11 +536,11 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         player=str(audio_data.get("player", "auto")),
         player_volume=_to_int_or_none(audio_data.get("player_volume")),
         sample_player=str(audio_data.get("sample_player", "ffmpeg")).strip().lower()
-        or "vlc",
+        or "ffmpeg",
         sample_tail_ms=max(0, int(audio_data.get("sample_tail_ms", 250))),
         sample_volume=max(0, min(100, int(audio_data.get("sample_volume", 40)))),
         sample_latency_ms=_to_non_negative_int_or_none(
-            audio_data.get("sample_latency_ms", 500)
+            audio_data.get("sample_latency_ms", 200)
         ),
         announce_headroom=int(audio_data.get("announce_headroom", 10)),
         announce_max=max(0, min(100, int(audio_data.get("announce_max", 60)))),

@@ -11,13 +11,21 @@
 (``audio.sample_latency_ms``), второй поток параллельно не открывается, и
 keepalive-тишина не доливается. Пейсинг — backpressure ``pacat`` на stdin:
 :meth:`PcmWriter.write` блокирующий, никаких ``sleep``.
+
+Дедлайны: оба блокирующих места (запись в stdin и ожидание процесса) ограничены
+по времени, чтобы зависший ``pacat`` не держал нить объявления вечно. ``stderr``
+читается отдельной daemon-нитью и хранит последние строки: ``PIPE`` без
+читателя заполняется (64 КБ) и блокирует процесс, а ``DEVNULL`` лишил бы
+диагностики (нужна причина ненулевого кода возврата).
 """
 
 from __future__ import annotations
 
 import logging
 import subprocess
-from typing import Any, Optional
+import threading
+from collections import deque
+from typing import Any, Callable, Dict, Optional
 
 from .pacat import (
     _PCM_CHANNELS,
@@ -25,8 +33,6 @@ from .pacat import (
     _PCM_RATE,
     _pulse_device,
     build_pacat_command,
-    kill_pipeline_process,
-    process_stderr,
 )
 
 log = logging.getLogger("radio.tts")
@@ -34,9 +40,22 @@ log = logging.getLogger("radio.tts")
 #: Ширина сэмпла формата ``s16le``, байт.
 DEFAULT_SAMPLE_WIDTH = 2
 
+#: Сколько ждать завершения ``pacat`` в :meth:`PcmWriter.close`, сек.
+DEFAULT_CLOSE_TIMEOUT = 5.0
+
+#: Сколько ждать после ``kill()``, сек (ограничено сверху close-таймаутом).
+DEFAULT_KILL_TIMEOUT = 1.0
+
+#: Предел одной блокирующей записи в stdin, сек. audiostream 64 КБ при 48 кГц
+#: стерео — это ~0.34 с звука; 10 с означают, что ``pacat`` реально завис.
+DEFAULT_WRITE_TIMEOUT = 10.0
+
+#: Сколько последних строк stderr храним для warning'а.
+STDERR_TAIL_LINES = 5
+
 
 class PcmStreamError(RuntimeError):
-    """Поток ``pacat`` не открылся или оборвался при записи."""
+    """Поток ``pacat`` не открылся, оборвался или завис при записи."""
 
 
 def build_stream_command(
@@ -72,16 +91,66 @@ def build_stream_command(
     return command
 
 
+class _StderrTail:
+    """Фоновая читка stderr с сохранением последних строк.
+
+    ``read()`` без размера читает до EOF и при этом постоянно вычерпывает трубу:
+    процесс не блокируется на заполненном буфере. Поток daemon — если процесс
+    убит, читка завершится сама, ожидание объявления не продлевается.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._lines: deque = deque(maxlen=STDERR_TAIL_LINES)
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        """Запускает читку (идемпотентно)."""
+        if self._stream is None or self._thread is not None:
+            return
+        thread = threading.Thread(
+            target=self._read, name="pacat-stderr", daemon=True
+        )
+        self._thread = thread
+        thread.start()
+
+    def _read(self) -> None:
+        try:
+            data = self._stream.read()
+        except Exception:  # noqa: BLE001 - диагностика не критична
+            return
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", "replace")
+        lines = [line.strip() for line in str(data or "").splitlines() if line.strip()]
+        if lines:
+            self._lines.extend(lines[-STDERR_TAIL_LINES:])
+
+    def tail(self) -> str:
+        """Последняя непустая строка stderr (``""``, если ничего не пришло)."""
+        return self._lines[-1] if self._lines else ""
+
+    def join(self, timeout: float) -> None:
+        """Дожидается читки не дольше ``timeout`` (после смерти процесса)."""
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(max(0.0, timeout))
+
+
 class PcmWriter:
     """Контекстный менеджер: ``pacat --playback`` с PCM в stdin.
 
     Один экземпляр = один sink-input на всё объявление. ``write`` блокирующий:
     когда буфер PulseAudio заполнен, ``pacat`` перестаёт читать stdin, и мы
-    ждём — это и есть пейсинг без ``sleep``.
+    ждём — это и есть пейсинг без ``sleep``. У ожидания есть верхний предел
+    (``write_timeout``): зависший процесс не должен держать нить объявления.
 
     ``device`` — sink из конфига (``@DEFAULT_SINK@``/``None`` → ``default``);
     ``latency_ms`` — ``audio.sample_latency_ms`` (на устройстве 200). Оба
     параметра НЕ меняются во время звука.
+
+    :meth:`close` ограничен ``timeout`` (по умолчанию 5 с): сначала процессу
+    дают дописать буфер, затем ``kill()`` + ограниченное ожидание. ``close``
+    идемпотентен и возвращает код возврата.
     """
 
     def __init__(
@@ -91,15 +160,20 @@ class PcmWriter:
         rate: int = _PCM_RATE,
         channels: int = _PCM_CHANNELS,
         sample_width: int = DEFAULT_SAMPLE_WIDTH,
+        *,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
     ) -> None:
         self.rate = int(rate)
         self.channels = int(channels)
         self.sample_width = int(sample_width)
+        self._write_timeout = max(0.1, float(write_timeout))
         self.command = build_stream_command(
             device, latency_ms, self.rate, self.channels
         )
         self._closed = False
+        self._broken = False
         self._returncode: Optional[int] = None
+        self._stderr: _StderrTail
         try:
             self._process = subprocess.Popen(
                 self.command,
@@ -111,9 +185,12 @@ class PcmWriter:
             raise PcmStreamError(f"pacat не запустился: {exc}") from exc
         stdin = getattr(self._process, "stdin", None)
         if stdin is None:  # pragma: no cover - защита от странного Popen
-            kill_pipeline_process(self._process)
+            self._kill_process()
             raise PcmStreamError("pacat запущен без stdin")
         self._stdin: Any = stdin
+        # stderr читаем сразу: иначе 64 КБ трубы переполнятся и pacat встанет.
+        self._stderr = _StderrTail(getattr(self._process, "stderr", None))
+        self._stderr.start()
 
     def __enter__(self) -> "PcmWriter":
         return self
@@ -132,21 +209,61 @@ class PcmWriter:
         """Код возврата ``pacat`` (``None``, пока поток не закрыт)."""
         return self._returncode
 
+    def _kill_process(self) -> None:
+        """Немедленно убивает ``pacat`` (ожидание — забота вызывающего)."""
+        try:
+            self._process.kill()
+        except Exception:  # noqa: BLE001 - процесс мог уже умереть
+            pass
+
     def write(self, data: bytes) -> None:
-        """Пишет блок PCM в поток (блокирующе, без собственных пауз)."""
+        """Пишет блок PCM в поток (блокирующе, с верхним пределом ожидания).
+
+        Сама запись идёт в отдельной daemon-нити, чтобы основной поток мог
+        выйти из ``write`` по таймауту. При таймауте поток считается
+        оборванным: ``pacat`` убивается, а повторная запись запрещена — иначе
+        два писателя перемешали бы PCM.
+        """
         if self._closed:
             raise PcmStreamError("PCM-поток уже закрыт")
+        if self._broken:
+            raise PcmStreamError("PCM-поток оборван после зависшей записи")
         if not data:
             return
-        try:
-            self._stdin.write(data)
-            # Сбрасываем буфер Python: иначе короткий хвост фразы мог бы
-            # задержаться до следующего блока и дать слышимую паузу.
-            flush = getattr(self._stdin, "flush", None)
-            if flush is not None:
-                flush()
-        except (OSError, ValueError) as exc:
-            raise PcmStreamError(f"запись в pacat не удалась: {exc}") from exc
+        error: Dict[str, BaseException] = {}
+        done = threading.Event()
+
+        def worker() -> None:
+            """Пишет блок и сбрасывает буфер Python (flush — часть записи)."""
+            try:
+                self._stdin.write(data)
+                # Сбрасываем буфер Python: иначе короткий хвост фразы мог бы
+                # задержаться до следующего блока и дать слышимую паузу.
+                flush = getattr(self._stdin, "flush", None)
+                if flush is not None:
+                    flush()
+            except (OSError, ValueError) as exc:
+                error["exc"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=worker, name="pacat-write", daemon=True)
+        thread.start()
+        if not done.wait(self._write_timeout):
+            self._broken = True
+            log.warning(
+                "PCM-поток: запись в pacat зависла (>%.0f с) — поток убит",
+                self._write_timeout,
+            )
+            self._kill_process()
+            raise PcmStreamError(
+                f"запись в pacat зависла (>{self._write_timeout:.0f} с)"
+            )
+        if "exc" in error:
+            self._broken = True
+            raise PcmStreamError(
+                f"запись в pacat не удалась: {error['exc']}"
+            ) from error["exc"]
 
     def write_silence(
         self,
@@ -174,28 +291,80 @@ class PcmWriter:
         if size > 0:
             self.write(bytes(size))
 
-    def close(self) -> int:
+    def _call_bounded(
+        self, action: Callable[[], Any], timeout: float
+    ) -> bool:
+        """Выполняет ``action`` в daemon-нити; ``False`` — не успела.
+
+        Нужен только для ``stdin.close()``: на переполненной трубе он тоже
+        может блокироваться, а зависший close не должен пережить объявление.
+        """
+        done = threading.Event()
+
+        def runner() -> None:
+            try:
+                action()
+            except Exception:  # noqa: BLE001 - закрытие не критично
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(
+            target=runner, name="pacat-close-stdin", daemon=True
+        ).start()
+        return done.wait(max(0.0, timeout))
+
+    def close(self, timeout: float = DEFAULT_CLOSE_TIMEOUT) -> int:
         """Закрывает stdin и ждёт ``pacat``; возвращает код возврата.
 
-        Ненулевой код не бросается (звук уже не вернуть): только warning.
-        Метод идемпотентен.
+        Общее ожидание ограничено ``timeout``: сначала даём процессу нормально
+        завершиться (дренаж буфера PA), затем ``kill()`` и ещё не дольше
+        :data:`DEFAULT_KILL_TIMEOUT`. Ненулевой код не бросается (звук уже не
+        вернуть): только warning. Метод идемпотентен.
         """
         if self._closed:
             return self._returncode or 0
         self._closed = True
-        try:
-            self._stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            code = self._process.wait()
-        except Exception as exc:  # noqa: BLE001 - ждать обязательно
-            log.warning("PCM-поток: pacat не дождался (%s)", exc)
-            kill_pipeline_process(self._process)
-            code = getattr(self._process, "returncode", -1)
+        timeout = max(0.0, float(timeout))
+        self._call_bounded(self._stdin.close, timeout)
+
+        # ``wait()`` нельзя звать напрямую: он может игнорировать timeout и
+        # зависнуть навсегда. Ждём событие завершения в отдельной нити.
+        done = threading.Event()
+        result: Dict[str, Any] = {}
+
+        def waiter() -> None:
+            try:
+                result["code"] = self._process.wait()
+            except Exception as exc:  # noqa: BLE001 - ждать всё равно нужно
+                result["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=waiter, name="pacat-wait", daemon=True).start()
+        if not done.wait(timeout):
+            log.warning(
+                "PCM-поток: pacat не завершился за %.1f с — убиваем", timeout
+            )
+            self._kill_process()
+            # После kill процесс обычно завершается сразу; ждём недолго.
+            done.wait(min(DEFAULT_KILL_TIMEOUT, timeout))
+
+        code: Optional[int]
+        if "error" in result:
+            log.warning("PCM-поток: pacat не дождался (%s)", result["error"])
+            code = getattr(self._process, "returncode", None)
+        elif "code" in result:
+            code = result["code"]
+        else:
+            code = getattr(self._process, "returncode", None)
+        if code is None:
+            code = -9  # процесс не отдал код (завис даже после kill)
         self._returncode = int(code or 0)
+
+        self._stderr.join(min(DEFAULT_KILL_TIMEOUT, timeout))
         if self._returncode:
-            detail = process_stderr(self._process) or str(self._returncode)
+            detail = self._stderr.tail() or str(self._returncode)
             log.warning(
                 "PCM-поток: pacat завершился с ошибкой (%s) — хвост "
                 "объявления мог потеряться",

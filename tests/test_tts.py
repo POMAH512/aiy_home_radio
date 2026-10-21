@@ -1402,6 +1402,17 @@ def test_trim_cache_keeps_newest_by_mtime(tmp_path) -> None:
     assert paths[1].exists() and paths[2].exists()
 
 
+def test_trim_cache_removes_stale_part_files(tmp_path) -> None:
+    """``trim_cache`` подчищает брошенные ``.part`` (в т.ч. ``.mp3.part``)."""
+    engine = TTS(AudioConfig(), tmp_path)
+    part = tmp_path / "abc.mp3.part"
+    part.write_bytes(b"half")
+
+    engine.trim_cache()
+
+    assert not part.exists()
+
+
 def test_should_cache_threshold() -> None:
     """Кешируем любую непустую фразу до ``CACHE_MAX_LEN``; пустую — нет."""
     from radio.tts import CACHE_MAX_LEN, should_cache
@@ -1526,10 +1537,10 @@ def test_config_sample_player_yaml(tmp_path) -> None:
 
 
 def test_config_sample_latency_ms_default_env_yaml(tmp_path, monkeypatch) -> None:
-    """``sample_latency_ms``: 500 по умолчанию, env и yaml (0/null — без параметра)."""
+    """``sample_latency_ms``: 200 по умолчанию, env и yaml (0/null — без параметра)."""
     from radio.config import load_config
 
-    assert load_config(tmp_path / "нет.yaml").audio.sample_latency_ms == 500
+    assert load_config(tmp_path / "нет.yaml").audio.sample_latency_ms == 200
 
     monkeypatch.setenv("RADIO_AUDIO_SAMPLE_LATENCY_MS", "350")
     assert load_config(tmp_path / "нет.yaml").audio.sample_latency_ms == 350

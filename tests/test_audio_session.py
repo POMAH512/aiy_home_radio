@@ -264,7 +264,10 @@ def test_speak_text_synthesizes_first_phrase_before_pausing() -> None:
     session.speak_text(synth, text, 50, gap_ms=0)
 
     assert order[0] == ("synth", 0)  # синтез до паузы
-    assert order[1] == ("play", 1)   # игра уже под паузой
+    # Первая фраза уже играет под паузой (префетч следующей мог начаться
+    # раньше — порядок synth/play соседних фраз не важен).
+    first_play = next(item for item in order if item[0] == "play")
+    assert first_play == ("play", 1)
 
 
 def test_speak_text_announcer_active_from_first_synthesis() -> None:
