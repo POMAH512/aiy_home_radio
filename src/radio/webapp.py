@@ -397,7 +397,20 @@ def _register_api(
     wave_state: WaveState,
     autoplay: Autoplay,
 ) -> None:
-    """REST API."""
+    """REST API: тонкий диспетчер по группам маршрутов."""
+    _register_api_system(app, controller, cfg)
+    _register_api_playback(app, controller)
+    _register_api_orders(app, controller, cfg)
+    _register_api_media(app, controller, cfg, wave_state, autoplay)
+    _register_api_errors(app)
+
+
+def _register_api_system(
+    app: Flask, controller: RadioController, cfg: Config
+) -> None:
+    """Состояние плеера, каталог станций, источник и объявления."""
+    # autoplay уже создан в create_app до регистрации маршрутов — берём тот же объект.
+    autoplay = app.extensions["autoplay"]
 
     # --- состояние --------------------------------------------------------
 
@@ -436,7 +449,7 @@ def _register_api(
             ]
         )
 
-    # --- воспроизведение --------------------------------------------------
+    # --- станции ----------------------------------------------------------
 
     @app.post("/api/play/station/<station_id>")
     def api_play_station(station_id: str) -> Any:
@@ -449,6 +462,60 @@ def _register_api(
             return _error("MPD занят, повторите", 503)
         autoplay.note_manual_source()
         return _ok(status=controller.status())
+
+    # --- источник и объявления --------------------------------------------
+
+    @app.post("/api/source")
+    def api_source() -> Any:
+        payload = request.get_json(silent=True) or {}
+        source = payload.get("source")
+        if source is None:
+            controller.toggle_source()
+        elif source == SOURCE_RADIO:
+            controller.play_station()
+        elif source == SOURCE_PLAYLIST:
+            controller.play_playlist()
+        else:
+            return _error("Неизвестный источник")
+        # Ручной выбор источника: fallback не должен возвращать список сам.
+        autoplay.note_manual_source()
+        _set_user_paused(cfg, False)
+        return _ok(status=controller.status())
+
+    # --- объявления -------------------------------------------------------
+
+    @app.get("/api/weather")
+    def api_weather() -> Any:
+        return _ok(text=get_weather_text(cfg.weather))
+
+    @app.get("/api/holidays")
+    def api_holidays() -> Any:
+        return _ok(
+            text=get_holiday_text(cfg.paths.holiday_file, cfg.paths.birthday_file)
+        )
+
+    @app.post("/api/announce")
+    def api_announce() -> Any:
+        payload = request.get_json(silent=True) or {}
+        kind = str(payload.get("kind", "")).strip().lower()
+        if kind == "weather":
+            text = get_weather_text(cfg.weather)
+        elif kind == "holidays":
+            text = get_holiday_text(cfg.paths.holiday_file, cfg.paths.birthday_file)
+        else:
+            return _error("Неизвестный тип объявления")
+        controller.speak(text)
+        return _ok(text=text)
+
+
+def _register_api_playback(
+    app: Flask, controller: RadioController
+) -> None:
+    """Воспроизведение: play/pause/stop/next/prev/volume."""
+    # cfg нужен для флага user_paused — берём тот же объект, что и create_app.
+    cfg = app.extensions["radio_config"]
+
+    # --- воспроизведение --------------------------------------------------
 
     @app.post("/api/play")
     def api_play() -> Any:
@@ -543,47 +610,13 @@ def _register_api(
             return _error("Некорректная громкость")
         return _ok(volume=volume)
 
-    @app.post("/api/source")
-    def api_source() -> Any:
-        payload = request.get_json(silent=True) or {}
-        source = payload.get("source")
-        if source is None:
-            controller.toggle_source()
-        elif source == SOURCE_RADIO:
-            controller.play_station()
-        elif source == SOURCE_PLAYLIST:
-            controller.play_playlist()
-        else:
-            return _error("Неизвестный источник")
-        # Ручной выбор источника: fallback не должен возвращать список сам.
-        autoplay.note_manual_source()
-        _set_user_paused(cfg, False)
-        return _ok(status=controller.status())
 
-    # --- объявления -------------------------------------------------------
-
-    @app.get("/api/weather")
-    def api_weather() -> Any:
-        return _ok(text=get_weather_text(cfg.weather))
-
-    @app.get("/api/holidays")
-    def api_holidays() -> Any:
-        return _ok(
-            text=get_holiday_text(cfg.paths.holiday_file, cfg.paths.birthday_file)
-        )
-
-    @app.post("/api/announce")
-    def api_announce() -> Any:
-        payload = request.get_json(silent=True) or {}
-        kind = str(payload.get("kind", "")).strip().lower()
-        if kind == "weather":
-            text = get_weather_text(cfg.weather)
-        elif kind == "holidays":
-            text = get_holiday_text(cfg.paths.holiday_file, cfg.paths.birthday_file)
-        else:
-            return _error("Неизвестный тип объявления")
-        controller.speak(text)
-        return _ok(text=text)
+def _register_api_orders(
+    app: Flask, controller: RadioController, cfg: Config
+) -> None:
+    """«Мой плейлист»: живая очередь, заказ и удаление треков."""
+    # wave_state уже создан в create_app — берём тот же объект из расширений.
+    wave_state = app.extensions["playlist_wave"]
 
     # --- «Мой плейлист» (заказы) ------------------------------------------
 
@@ -714,6 +747,16 @@ def _register_api(
             return _error(message)
         return _ok(removed=removed, kept=plan["kept"], blocked=plan["blocked"])
 
+
+def _register_api_media(
+    app: Flask,
+    controller: RadioController,
+    cfg: Config,
+    wave_state: WaveState,
+    autoplay: Autoplay,
+) -> None:
+    """Волна и файлы: playlist, sync, upload, delete, play_track."""
+
     # --- совместимость (загрузка файлов и такт волны) ---------------------
 
     @app.get("/api/playlist")
@@ -775,6 +818,10 @@ def _register_api(
         except PlaylistError as exc:
             return _error(str(exc), 404)
         return _ok(status=controller.status())
+
+
+def _register_api_errors(app: Flask) -> None:
+    """404: JSON для ``/api/``, HTML-страница — для остальных путей."""
 
     @app.errorhandler(404)
     def not_found(_error_obj) -> Any:
