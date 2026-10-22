@@ -2,15 +2,21 @@
 
 Снимок защищает от случайного изменения URL, методов и имён endpoint'ов (от них
 зависят ``url_for`` в шаблонах). Сценарные тесты идут через Flask test client:
-загрузка файла, объявления и ``/api/now`` при упавшем MPD. Настоящий MPD и сеть
-не поднимаются: приложение собирается с временными каталогами.
+загрузка файла, объявления, ``/api/weather`` и ``/api/now`` при упавшем MPD.
+Настоящий MPD, geoaddr и сеть не поднимаются: приложение собирается с временными
+каталогами, погода и геоданные подменяются.
 """
 
 from __future__ import annotations
 
 import io
+import json
+import time
 from pathlib import Path
 
+import pytest
+
+from radio import weather as weather_mod
 from radio import webapp as webapp_mod
 from radio.config import Config, PathsConfig
 
@@ -233,6 +239,168 @@ def test_announce_unknown_kind_does_not_speak(tmp_path, monkeypatch) -> None:
     assert response.status_code == 400
     assert response.get_json()["ok"] is False
     assert spoken == []
+
+
+# --- GET /api/weather: геоданные и погода ---------------------------------
+
+
+def _write_geo(path: Path) -> Path:
+    """Пишет geo.json в формате geoaddr (свежий timestamp)."""
+    data = {
+        "ok": True,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "city": "Пенза",
+        "coordinates": {"lat": 53.195688, "lon": 45.010768},
+        "address": "Россия, Пензенская область, Пенза",
+        "accuracy_m": 1058.4,
+    }
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _ok_weather(monkeypatch, seen=None):
+    """Подменяет сетевой fetch_weather успешным нормализованным ответом."""
+
+    def fetch(config, session=None, coordinates=None):
+        if seen is not None:
+            seen.append(coordinates)
+        return {
+            "current": {
+                "temperature_2m": 8.0,
+                "apparent_temperature": 6.0,
+                "wind_speed_10m": 2.0,
+                "weather_code": 3,
+                "relative_humidity_2m": 70,
+            }
+        }
+
+    monkeypatch.setattr(weather_mod, "fetch_weather", fetch)
+
+
+def test_weather_reports_geo_city_coordinates_and_age(tmp_path, monkeypatch) -> None:
+    """geo.json + успешная погода: город, координаты, точность и возраст."""
+    app, cfg = _app_cfg(tmp_path)
+    cfg.geo.out_file = _write_geo(tmp_path / "geo.json")
+    seen = []
+    _ok_weather(monkeypatch, seen)
+
+    response = app.test_client().get("/api/weather")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ok"] is True
+    assert payload["text"]  # непустая произносимая фраза
+    assert "Сейчас на улице" in payload["text"]
+    assert payload["city"] == "Пенза"
+    assert payload["coordinates"] == {"lat": 53.195688, "lon": 45.010768}
+    # Погода запрошена именно по координатам из geo.json.
+    assert seen == [(53.195688, 45.010768)]
+    assert payload["accuracy_m"] == 1058.4
+    # Возраст округляется до целых секунд.
+    assert isinstance(payload["age_s"], int)
+    assert 0 <= payload["age_s"] < 60
+
+
+def test_weather_geo_disabled_uses_config_coordinates(tmp_path, monkeypatch) -> None:
+    """geo.enabled=false: город не отдаётся, координаты — из конфига."""
+    app, cfg = _app_cfg(tmp_path)
+    cfg.geo.enabled = False
+    cfg.geo.out_file = _write_geo(tmp_path / "geo.json")
+    cfg.weather.latitude = 55.75
+    cfg.weather.longitude = 37.62
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Ясно, +20")
+
+    response = app.test_client().get("/api/weather")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["text"] == "Ясно, +20"
+    assert payload["coordinates"] == {"lat": 55.75, "lon": 37.62}
+    # geo.json игнорируется целиком: его метаданных в ответе нет.
+    assert "city" not in payload
+    assert "accuracy_m" not in payload
+    assert "age_s" not in payload
+
+
+def test_weather_without_any_coordinates_omits_field(tmp_path, monkeypatch) -> None:
+    """Ни geo.json, ни конфига: поле coordinates отсутствует, ответ 200."""
+    app, cfg = _app_cfg(tmp_path)
+    cfg.geo.out_file = tmp_path / "nope.json"
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Без данных")
+
+    response = app.test_client().get("/api/weather")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["text"] == "Без данных"
+    assert "coordinates" not in payload
+    assert "city" not in payload
+
+
+@pytest.mark.parametrize("content", ["{не json", ""])
+def test_weather_survives_broken_or_empty_geo(
+    tmp_path, monkeypatch, content
+) -> None:
+    """Битый/пустой geo.json: 200, метаданных нет, координаты из конфига."""
+    app, cfg = _app_cfg(tmp_path)
+    geo_file = tmp_path / "geo.json"
+    geo_file.write_text(content, encoding="utf-8")
+    cfg.geo.out_file = geo_file
+    cfg.weather.latitude = 55.75
+    cfg.weather.longitude = 37.62
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Облачно")
+
+    response = app.test_client().get("/api/weather")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ok"] is True
+    assert payload["text"] == "Облачно"
+    # read_geo вернул None — город/точность/возраст не добавляются.
+    assert "city" not in payload
+    assert "accuracy_m" not in payload
+    assert "age_s" not in payload
+    # Запасной источник координат — weather.latitude/longitude.
+    assert payload["coordinates"] == {"lat": 55.75, "lon": 37.62}
+
+
+def test_weather_empty_geo_object_keeps_fallback_coordinates(
+    tmp_path, monkeypatch
+) -> None:
+    """Пустой объект ``{}``: город не отдаётся, возраст есть, координаты из конфига."""
+    app, cfg = _app_cfg(tmp_path)
+    cfg.geo.out_file = tmp_path / "geo.json"
+    cfg.geo.out_file.write_text("{}", encoding="utf-8")
+    cfg.weather.latitude = 55.75
+    cfg.weather.longitude = 37.62
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Ветрено")
+
+    response = app.test_client().get("/api/weather")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["text"] == "Ветрено"
+    assert "city" not in payload
+    # age_s считается по mtime файла, даже если timestamp не задан.
+    assert isinstance(payload["age_s"], int)
+    assert payload["coordinates"] == {"lat": 55.75, "lon": 37.62}
+
+
+def test_weather_provider_failure_returns_200_fallback_text(
+    tmp_path, monkeypatch
+) -> None:
+    """Провайдер недоступен (fetch_weather -> None): 200 и текст-фолбэк."""
+    app, cfg = _app_cfg(tmp_path)
+    cfg.geo.out_file = tmp_path / "nope.json"
+    monkeypatch.setattr(weather_mod, "fetch_weather", lambda *a, **k: None)
+
+    response = app.test_client().get("/api/weather")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ok"] is True
+    assert payload["text"] == "Не удалось получить данные о погоде."
+    assert "coordinates" not in payload
 
 
 # --- GET /api/now при упавшем MPD -----------------------------------------
