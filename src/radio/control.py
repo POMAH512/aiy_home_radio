@@ -374,16 +374,30 @@ class RadioController(Controller):
     def _skip_playlist(self) -> None:
         """Переход вперёд с удалением покинутого трека — ОДНОЙ атомарной операцией.
 
-        Чтение текущего ≥ ``next()`` ≥ чтение текущего ≥ ``delete_file(left)`` идут
-        под одним замком, чтобы параллельный фоновый такт не вклинился между ними.
+        Чтение статуса/очереди ≥ ``next()`` ≥ чтение текущего ≥ ``delete_file(left)``
+        идут под одним замком, чтобы параллельный фоновый такт не вклинился между
+        ними. В состоянии ``stop`` MPD-команда ``next`` отвечает ошибкой (нет
+        текущей песни), поэтому «следующий» там — просто запуск первого локального
+        трека. На паузе после ``next`` включаем воспроизведение.
         """
         with self.mpd.locked():
+            status = self.mpd.status()
+            state = status.get("state", "stop")
             local = [
-                str(item.get("file") or "")
+                (item.get("pos"), str(item.get("file") or ""))
                 for item in self.mpd.queue()
                 if str(item.get("file") or "")
                 and not str(item.get("file") or "").startswith(("http://", "https://"))
             ]
+            if state == "stop":
+                # В ``stop`` у MPD нет текущей песни, и команда ``next``
+                # отвечает ошибкой. «Следующий» здесь — просто запуск первого
+                # локального трека. Пустую очередь молча пропускаем —
+                # вызывающий слой сам решит, что играть.
+                pos = next((p for p, _ in local if p is not None), None)
+                if pos is not None:
+                    self.mpd.play_pos(pos)
+                return
             if len(local) < 2:
                 # В буфере меньше двух локальных записей: «вперёд» некуда —
                 # ничего не удаляем и источник не трогаем (иначе последняя
@@ -391,6 +405,10 @@ class RadioController(Controller):
                 return
             left = self._current_basename()
             self.mpd.next()
+            if state == "pause":
+                # Жест «следующий» должен реально включить воспроизведение, а
+                # не оставить MPD на паузе.
+                self.mpd.play()
             if not left:
                 return
             if left != self._current_basename():

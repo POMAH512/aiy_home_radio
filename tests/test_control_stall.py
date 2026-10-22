@@ -35,6 +35,9 @@ class LockLogMPD:
         self.log.append("current")
         return {"file": self.playing} if self.playing else {}
 
+    def status(self):
+        return {"state": "play"}
+
     def queue(self):
         # Тихо: тест сверяет точный лог вызовов (queue не входит в него).
         return [

@@ -32,6 +32,7 @@ class FakeMPD:
         self.paused = 0
         self.played = 0
         self.consumed = []
+        self.deleted = []
         self.ops = []
 
     def status(self):
@@ -77,6 +78,20 @@ class FakeMPD:
     def play_pos(self, pos):
         self._current = self._queue[pos]
         self.ops.append(("play_pos", pos))
+
+    def next(self):
+        self.ops.append("next")
+        if self._current in self._queue:
+            index = self._queue.index(self._current)
+            if index + 1 < len(self._queue):
+                self._current = self._queue[index + 1]
+
+    def delete_file(self, name):
+        base = Path(str(name)).name
+        self.deleted.append(base)
+        self.ops.append(("delete_file", base))
+        self._queue = [f for f in self._queue if Path(f).name != base]
+        return True
 
 
 class FakeTTS:
@@ -301,6 +316,70 @@ def test_next_in_radio_plays_station() -> None:
     )
     assert ctrl.mpd.consumed and ctrl.mpd.consumed[0] is True
     assert False not in ctrl.mpd.consumed
+
+
+# --- «вперёд» в плейлисте из разных состояний MPD -------------------------
+
+def test_next_from_stopped_plays_first_local() -> None:
+    """MPD в ``stop``: не зовём ``next`` (он падает), играем первый локальный."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.mpd._state = "stop"
+    ctrl.mpd._queue = ["a.ogg", "b.ogg"]
+
+    ctrl.next()  # не должно бросить CommandError/OSError
+
+    assert "next" not in ctrl.mpd.ops
+    assert ("play_pos", 0) in ctrl.mpd.ops
+    assert ctrl.mpd.current()["file"] == "a.ogg"
+    assert ctrl.mpd.deleted == []
+
+
+def test_next_from_stopped_empty_queue_is_noop() -> None:
+    """MPD остановлен, очередь пуста: тихо ничего не играем и не падаем."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.mpd._state = "stop"
+    ctrl.mpd._queue = []
+
+    ctrl.next()
+
+    assert ctrl.mpd.ops == []
+    assert ctrl.mpd.deleted == []
+    assert ctrl.mpd.current() == {}
+
+
+def test_next_from_paused_resumes_playback() -> None:
+    """MPD на паузе: ``next`` переключает трек, затем ``play`` реально включает звук."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.mpd._state = "pause"
+    ctrl.mpd._queue = ["a.ogg", "b.ogg", "c.ogg"]
+    ctrl.mpd._current = "a.ogg"
+
+    ctrl.next()
+
+    assert "next" in ctrl.mpd.ops
+    assert "play" in ctrl.mpd.ops
+    assert ctrl.mpd.ops.index("next") < ctrl.mpd.ops.index("play")
+    assert ctrl.mpd.current()["file"] == "b.ogg"
+    assert ctrl.mpd.deleted == ["a.ogg"]
+
+
+def test_next_from_playing_keeps_old_behaviour() -> None:
+    """MPD играет: прежнее поведение — ``next`` и удаление покинутого трека."""
+    ctrl = _controller()
+    ctrl.source = SOURCE_PLAYLIST
+    ctrl.mpd._state = "play"
+    ctrl.mpd._queue = ["a.ogg", "b.ogg", "c.ogg"]
+    ctrl.mpd._current = "a.ogg"
+
+    ctrl.next()
+
+    assert "next" in ctrl.mpd.ops
+    assert "play" not in ctrl.mpd.ops
+    assert ctrl.mpd.current()["file"] == "b.ogg"
+    assert ctrl.mpd.deleted == ["a.ogg"]
 
 
 def test_prev_orders_radio_is_prev_station() -> None:
