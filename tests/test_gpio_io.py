@@ -1273,3 +1273,38 @@ def test_hold_with_milestone_does_not_count_as_click() -> None:
         assert gesture._click_count == 0
     finally:
         gesture.close()
+
+
+def test_hold_monitor_does_not_trust_is_pressed() -> None:
+    """``is_pressed=False`` во время удержания не срывает вехи (так бывает на железе)."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 3.0)
+    setattr(gesture._button, "is_pressed", False)
+    try:
+        gesture._on_held()
+        assert _wait_until(lambda: "toggle_source" in controller.calls)
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert "toggle_source" in controller.calls
+    assert "next" not in controller.calls
+
+
+def test_long_release_without_milestone_does_not_click() -> None:
+    """Долгое нажатие без вехи не превращается в клик (иначе смена станции)."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _gesture(controller, clock=clock)
+    try:
+        gesture._on_press()
+        clock.t = 5.0
+        gesture._held = True
+        gesture._hold_action_done = False
+        gesture._on_release()
+        time.sleep(0.1)
+        assert gesture._click_count == 0
+    finally:
+        gesture.close()
+    assert controller.calls == []

@@ -58,6 +58,9 @@ _NET_POLL_SECONDS = 5.0
 _STATUS_POLL_SECONDS = 0.5
 #: Шаг опроса времени в мониторе удержания (сек).
 _HOLD_POLL_SECONDS = 0.1
+#: Запас сверх ``poweroff_hold``: если отпускание потерялось, монитор
+#: останавливается сам, но устройство НЕ выключает.
+_HOLD_OVERRUN_SECONDS = 5.0
 #: Пауза после фразы «Выключение», чтобы она успела прозвучать (сек).
 _POWEROFF_PHRASE_DELAY = 1.2
 #: Пауза между вызовами gTTS при прогреве фраз (сек).
@@ -378,10 +381,20 @@ class GestureController:
                 held = self._held
             if not held:
                 break
-            if not self._button_pressed():
-                log.info("GPIO: монитор удержания остановлен — кнопка отпущена")
-                break
             elapsed = self._clock() - started
+            if elapsed > self.config.poweroff_hold + _HOLD_OVERRUN_SECONDS:
+                # Событие отпускания могло потеряться (дребезг/помеха): не
+                # выключаем устройство по ошибке и не крутим монитор вечно.
+                # Физическое отпускание ловит ``_on_release`` (он снимает
+                # ``_held``), поэтому опрашивать пин здесь не нужно — на этом
+                # железе ``is_pressed`` во время удержания бывает False.
+                log.warning(
+                    "GPIO: удержание дольше %.0f с — монитор остановлен без poweroff",
+                    self.config.poweroff_hold,
+                )
+                with self._lock:
+                    self._held = False
+                break
             if not source_done and elapsed >= self.config.source_hold_seconds:
                 source_done = True
                 with self._lock:
@@ -448,6 +461,16 @@ class GestureController:
             # when_held срабатывает уже на hold_time (0.7 с), но первая веха —
             # смена источника (2 с). Нажатие, не дошедшее до вехи, — это клик:
             # иначе всё, что длится 0.7–2 с, не делает ничего.
+            if duration >= self.config.source_hold_seconds:
+                # До вехи дошли не все: монитор мог не успеть/упасть. Долгое
+                # нажатие кликнуть не должно — иначе смена станции вместо
+                # удержания. Ничего не делаем и пишем почему.
+                log.warning(
+                    "GPIO: удержание %.1f с без вехи — считаем удержанием, "
+                    "без клика",
+                    duration,
+                )
+                return
             log.info(
                 "GPIO: нажатие %.1f с — короче первой вехи, считаем кликом",
                 duration,
