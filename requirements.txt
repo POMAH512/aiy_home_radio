@@ -8,4 +8,7 @@ requests==2.32.5
 paramiko==5.0.0
 gTTS==2.5.4
 gpiozero==2.0.1.post3
+# Бэкенд gpiozero на Raspberry Pi 3 (armv7l). На x86 (CI) не ставится:
+# пакет собирается только на ARM. gpio.enabled включается в deploy/install.sh.
+RPi.GPIO==0.7.1; platform_machine == "armv7l"
 PyYAML==6.0.3

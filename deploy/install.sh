@@ -143,6 +143,17 @@ else
     echo "==> Keeping existing config.yaml"
 fi
 
+# Свежая установка на Pi: включаем GPIO, если железо есть (/dev/gpiomem).
+# В config.example.yaml по умолчанию gpio.enabled: false (для дев-машин).
+if [ -e /dev/gpiomem ] && grep -q "gpio:" "$ROOT_DIR/config.yaml"; then
+    if sed -i '/^gpio:/,/^[^ ]/ s/^\(  enabled:\) *false/\1 true/' \
+            "$ROOT_DIR/config.yaml"; then
+        echo "==> GPIO найден: gpio.enabled включён в config.yaml"
+    fi
+else
+    echo "==> /dev/gpiomem нет: GPIO остаётся выключенным"
+fi
+
 # Seed the editable station list on a fresh install (data/ is gitignored).
 if [ ! -f "$ROOT_DIR/data/stations.txt" ] && [ -f "$ROOT_DIR/stations.example.txt" ]; then
     cp "$ROOT_DIR/stations.example.txt" "$ROOT_DIR/data/stations.txt"
