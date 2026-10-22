@@ -35,8 +35,18 @@ class FakeButton:
         self.when_pressed = None
         self.when_released = None
         self.when_held = None
-        self.is_pressed = pressed
+        self._pressed = pressed
+        self.reads = 0
         self.closed = 0
+
+    @property
+    def is_pressed(self) -> bool:
+        self.reads += 1
+        return self._pressed
+
+    @is_pressed.setter
+    def is_pressed(self, value: bool) -> None:
+        self._pressed = value
 
     def close(self) -> None:
         self.closed += 1
@@ -1137,7 +1147,8 @@ def test_run_enabled_wires_one_shared_led_and_closes(quiet_logging) -> None:
     assert indicator.started == 1 and indicator.stopped == 1
     assert callable(indicator.feedback)  # индикатор уступает окну отклика
     assert indicator.feedback() is False  # вне жеста LED не «занят»
-    assert fake_button.when_pressed is not None  # жесты подключены к кнопке
+    assert fake_button.when_pressed is None  # edge-колбэки больше не нужны
+    assert fake_button.reads > 0  # кнопку ведёт опрос пина (watchdog)
     assert fake_button.closed == 1  # ресурсы освобождены
 
 
@@ -1565,3 +1576,179 @@ def test_on_press_submits_single_feedback_job_for_flash_and_beep(monkeypatch) ->
         gesture.close()
     assert fake_led.on_calls == 1 and fake_led.off_calls == 1
     assert fake_beep.started == [80]
+
+# --- опрос пина: свой watchdog вместо edge-колбэков --------------------
+
+
+def _watch_gesture(controller, button, config: Optional[GPIOConfig] = None):
+    """Жест с реальным потоком опроса пина (маленькие пороги дребезга)."""
+    return GestureController(
+        controller,
+        config or GPIOConfig(
+            click_window=0.05, hold_time=0.15, source_hold_seconds=0.5
+        ),
+        button_factory=lambda: button,
+        beep_factory=lambda: None,
+        poll_seconds=0.005,
+        press_debounce=0.02,
+        release_debounce=0.04,
+    )
+
+
+def test_watch_pin_click_is_counted() -> None:
+    """Опрос пина: обычный клик доходит до жеста (edge-колбэки не нужны)."""
+    controller = FakeController()
+    button = FakeButton(pressed=False)
+    gesture = _watch_gesture(controller, button)
+    try:
+        gesture.start_watching()
+        assert _wait_until(lambda: button.reads > 0)
+
+        button.is_pressed = True
+        time.sleep(0.06)
+        button.is_pressed = False
+
+        assert _wait_until(lambda: "next" in controller.calls)
+        assert gesture._click_count == 0  # жест уже разобран
+    finally:
+        gesture.close()
+
+
+def test_watch_pin_spike_shorter_than_press_debounce_is_ignored() -> None:
+    """Дребезг короче press_debounce не считается нажатием."""
+    controller = FakeController()
+    button = FakeButton(pressed=False)
+    gesture = _watch_gesture(controller, button)
+    try:
+        gesture.start_watching()
+        assert _wait_until(lambda: button.reads > 0)
+
+        button.is_pressed = True
+        time.sleep(0.006)  # меньше press_debounce (20 мс)
+        button.is_pressed = False
+        time.sleep(0.08)
+
+        assert gesture._click_count == 0
+        assert controller.calls == []
+    finally:
+        gesture.close()
+
+
+def test_watch_pin_release_glitch_does_not_split_hold() -> None:
+    """Провал линии короче release_debounce не рвёт удержание на клики."""
+    controller = FakeController()
+    button = FakeButton(pressed=False)
+    gesture = _watch_gesture(
+        controller,
+        button,
+        GPIOConfig(click_window=0.05, hold_time=0.08, source_hold_seconds=0.25),
+    )
+    try:
+        gesture.start_watching()
+        assert _wait_until(lambda: button.reads > 0)
+
+        button.is_pressed = True
+        time.sleep(0.10)  # когда-то здесь when_held уже сработал бы
+        button.is_pressed = False
+        time.sleep(0.015)  # короче release_debounce (40 мс)
+        button.is_pressed = True
+
+        assert _wait_until(lambda: "toggle_source" in controller.calls, 1.0)
+        time.sleep(0.12)
+        button.is_pressed = False
+        time.sleep(0.1)
+
+        assert "next" not in controller.calls  # нажатие не превратилось в клик
+        assert gesture._click_count == 0
+    finally:
+        gesture.close()
+
+
+def test_watch_pin_starts_once() -> None:
+    """Повторный start_watching не создаёт второй поток опроса."""
+    controller = FakeController()
+    button = FakeButton(pressed=False)
+    gesture = _watch_gesture(controller, button)
+    try:
+        gesture.start_watching()
+        first = gesture._watcher_thread
+        gesture.start_watching()
+        assert gesture._watcher_thread is first
+    finally:
+        gesture.close()
+    assert gesture._watcher_thread is None
+
+def test_start_watching_detaches_edge_detection() -> None:
+    """edge-детект gpiozero снимается: остаётся только чтение пина."""
+
+    class Pin:
+        def __init__(self) -> None:
+            self.when_changed = object()
+
+    class WiredButton(FakeButton):
+        def __init__(self) -> None:
+            super().__init__(pressed=False)
+            self.pin = Pin()
+
+    button = WiredButton()
+    gesture = _watch_gesture(FakeController(), button)
+    try:
+        gesture.start_watching()
+        assert button.pin.when_changed is None
+    finally:
+        gesture.close()
+
+def test_release_during_long_speak_still_switches_source() -> None:
+    """Отпускание во время озвучки не отменяет смену: веха 2 с уже была."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    speak_entered = threading.Event()
+    speak_release = threading.Event()
+
+    def blocking_speak(text) -> None:
+        controller.calls.append(("speak", text))
+        speak_entered.set()
+        speak_release.wait(timeout=5.0)
+
+    controller.speak = blocking_speak
+    gesture = _hold_gesture(controller, clock, 2.0)
+    try:
+        gesture._on_press()
+        clock.t = 0.7
+        gesture._on_held()
+        assert speak_entered.wait(timeout=2.0)
+
+        clock.t = 3.0
+        gesture._on_release()  # отпустил, пока фраза ещё играет
+        speak_release.set()
+        _join_hold(gesture)
+        time.sleep(0.05)
+
+        assert "toggle_source" in controller.calls
+        assert gesture._click_count == 0
+    finally:
+        speak_release.set()
+        gesture.close()
+
+def test_watch_pin_read_error_is_not_a_press() -> None:
+    """Сбой чтения пина не считается нажатием (иначе poweroff по ошибке)."""
+
+    class BrokenButton(FakeButton):
+        @property
+        def is_pressed(self) -> bool:
+            raise RuntimeError("gpio read failed")
+
+        @is_pressed.setter
+        def is_pressed(self, value: bool) -> None:
+            pass
+
+    controller = FakeController()
+    gesture = _watch_gesture(controller, BrokenButton(pressed=False))
+    try:
+        gesture.start_watching()
+        time.sleep(0.06)
+        assert gesture._held is False
+        assert gesture._click_count == 0
+        assert controller.calls == []
+    finally:
+        gesture.close()

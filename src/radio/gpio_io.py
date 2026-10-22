@@ -1,6 +1,9 @@
 """Кнопка и светодиод на GPIO (gpiozero) с распознаванием жестов.
 
-Железо: ``Button(pin, hold_time=0.7, bounce_time=0.05)`` + ``LED(pin)``.
+Железо: ``Button(pin)`` + ``LED(pin)``. Нажатие/отпускание определяет не
+edge-событие gpiozero, а собственный поток опроса пина (``_watch_pin``):
+на Pi 3 с RPi.GPIO 0.7.1 события теряются, а чтение ``is_pressed`` — нет.
+
 Жесты:
 
 - 1 короткое нажатие — следующий трек/станция (``next``); на радио сразу
@@ -58,6 +61,17 @@ _NET_POLL_SECONDS = 5.0
 _STATUS_POLL_SECONDS = 0.5
 #: Шаг опроса времени в мониторе удержания (сек).
 _HOLD_POLL_SECONDS = 0.1
+#: Шаг опроса пина кнопки (сек). Edge-события RPi.GPIO 0.7.1 на этом Pi
+#: теряются (нажатие 5.98 с не дошло до сервиса вовсе, а отпускание 0.26 с
+#: пришло как удержание), поэтому кнопку ведёт собственный поток опроса.
+_PIN_POLL_SECONDS = 0.01
+#: Сколько пин должен стабильно читаться «нажато», чтобы засчитать нажатие:
+#: дребезг контакта — единицы миллисекунд.
+_PRESS_DEBOUNCE_SECONDS = 0.03
+#: То же для отпускания. 60 мс: дребезг контакта ~1-5 мс, а пауза между
+#: быстрыми кликами пользователя (замер 22.10.2026) — 120-190 мс, её нельзя
+#: «съедать» более длинным фильтром, иначе 3/4 клика сольются в один.
+_RELEASE_DEBOUNCE_SECONDS = 0.06
 #: Запас сверх ``poweroff_hold``: если отпускание потерялось, монитор
 #: останавливается сам, но устройство НЕ выключает.
 _HOLD_OVERRUN_SECONDS = 5.0
@@ -103,6 +117,9 @@ class GestureController:
         sleep: Callable[[float], None] = time.sleep,
         beep_factory: Optional[Callable[[], object]] = None,
         stations_file: Optional[Path] = None,
+        poll_seconds: float = _PIN_POLL_SECONDS,
+        press_debounce: float = _PRESS_DEBOUNCE_SECONDS,
+        release_debounce: float = _RELEASE_DEBOUNCE_SECONDS,
     ) -> None:
         self.actions = controller
         #: Прежнее имя: часть вызовов/тестов обращается к ``gesture.controller``.
@@ -156,12 +173,24 @@ class GestureController:
         self._feedback_lock = threading.Lock()
         self._closing = False
 
-        self._wire_events()
+        #: Опрос пина — источник истины о нажатии/отпускании (см. _watch_pin).
+        self._poll_seconds = float(poll_seconds)
+        self._press_debounce = float(press_debounce)
+        self._release_debounce = float(release_debounce)
+        self._watcher_thread: Optional[threading.Thread] = None
+        self._watch_lock = threading.Lock()
+        self._watch_stopped = threading.Event()
+        self._watch_stopped.set()
 
     # --- «железо» --------------------------------------------------------
 
     def _default_button(self):
-        """Кнопка на реальном GPIO (gpiozero импортируется лениво)."""
+        """Кнопка на реальном GPIO (gpiozero импортируется лениво).
+
+        ``bounce_time`` gpiozero не нужен: дребезг фильтрует ``_watch_pin``
+        (свои пороги для нажатия и отпускания). Кнопка остаётся ради чтения
+        пина (``is_pressed``) и общего ``close``.
+        """
         from gpiozero import Button
 
         return Button(
@@ -211,13 +240,116 @@ class GestureController:
                 log.debug("GPIO: замок через контроллер недоступен: %s", exc)
         return AudioLock(None, timeout=timeout)
 
-    def _wire_events(self) -> None:
-        if hasattr(self._button, "when_pressed"):
-            self._button.when_pressed = self._on_press
-        if hasattr(self._button, "when_released"):
-            self._button.when_released = self._on_release
-        if hasattr(self._button, "when_held"):
-            self._button.when_held = self._on_held
+    def start_watching(self) -> None:
+        """Запускает поток опроса пина (вместо edge-колбэков gpiozero).
+
+        Вызывается из :func:`run` после создания контроллера. В тестах, где
+        события подаются прямыми вызовами ``_on_press``/``_on_release``, поток
+        не нужен и не стартует.
+        """
+        with self._watch_lock:
+            thread = self._watcher_thread
+            if thread is not None and thread.is_alive():
+                return
+            self._detach_edge_detection()
+            self._watch_stopped.clear()
+            thread = threading.Thread(
+                target=self._watch_pin, name="gpio-pin", daemon=True
+            )
+            self._watcher_thread = thread
+            thread.start()
+
+    def _detach_edge_detection(self) -> None:
+        """Снимает edge-детект gpiozero/RPi.GPIO: кнопку ведёт опрос пина.
+
+        Именно этот механизм и терял события на Pi 3 (поток RPi.GPIO с
+        ``add_event_detect``). Оставляем только чтение уровня — ему сбой
+        edge-потока уже не может помешать.
+        """
+        pin = getattr(self._button, "pin", None)
+        if pin is None:
+            return
+        try:
+            pin.when_changed = None
+        except Exception as exc:  # noqa: BLE001 - опрос работает и без этого
+            log.debug("GPIO: не удалось снять edge-детект: %s", exc)
+
+    def _watch_pin(self) -> None:
+        """Ведёт кнопку по чтению пина: нажатие/отпускание/начало удержания.
+
+        Почему не ``when_pressed``/``when_released``: на этом Pi (RPi.GPIO
+        0.7.1, ядро 5.10.17-v7+) edge-события теряются — замер 22.10.2026
+        показал нажатие 5.98 с, которого сервис не увидел вовсе, и отпускание
+        0.26 с, после которого gpiozero всё равно выдал «удержание». Чтение
+        ``is_pressed`` при этом всегда корректно, поэтому источник истины —
+        опрос.
+
+        Дребезг: нажатие засчитывается после ``press_debounce`` стабильного
+        «нажато», отпускание — после ``release_debounce`` стабильного
+        «отпущено». Удержание начинает монитор ровно на ``hold_time`` от
+        фактического нажатия (как раньше делал ``when_held``).
+        """
+        initial = self._read_pin()
+        stable = bool(initial)  # None (ошибка чтения) — считаем «не нажато»
+        candidate = stable
+        candidate_since = self._clock()
+        pressed_at = candidate_since if stable else 0.0
+        hold_fired = False
+        log.info(
+            "GPIO: опрос пина запущен (шаг %.0f мс, дребезг %.0f/%.0f мс)",
+            self._poll_seconds * 1000,
+            self._press_debounce * 1000,
+            self._release_debounce * 1000,
+        )
+        while not self._closing:
+            try:
+                now = self._clock()
+                raw = self._read_pin()
+                if raw is None:
+                    # Сбой чтения: состояние не меняем, а отсчёт удержания
+                    # сдвигаем, чтобы зависшее чтение не превратилось в
+                    # «вечное нажатие» и poweroff на 30 с.
+                    if stable and pressed_at:
+                        pressed_at = now
+                    time.sleep(self._poll_seconds)
+                    continue
+                if raw != stable:
+                    if raw != candidate:
+                        candidate = raw
+                        candidate_since = now
+                    debounce = (
+                        self._press_debounce if raw else self._release_debounce
+                    )
+                    if now - candidate_since >= debounce:
+                        stable = candidate = raw
+                        if raw:
+                            pressed_at = candidate_since
+                            hold_fired = False
+                            log.info("GPIO: пин: нажатие")
+                            self._on_press()
+                        else:
+                            log.info(
+                                "GPIO: пин: отпускание через %.2f с",
+                                max(0.0, now - pressed_at),
+                            )
+                            self._on_release()
+                            pressed_at = 0.0
+                else:
+                    candidate = raw
+                # Удержание — от фактического нажатия, а не от edge.
+                if (
+                    stable
+                    and not hold_fired
+                    and pressed_at
+                    and now - pressed_at >= self.config.hold_time
+                ):
+                    hold_fired = True
+                    self._on_held()
+            except Exception:  # noqa: BLE001 - поток опроса не должен умирать
+                log.exception("GPIO: сбой в потоке опроса пина, продолжаю")
+            time.sleep(self._poll_seconds)
+        self._watch_stopped.set()
+        log.info("GPIO: опрос пина остановлен")
 
     def _button_pressed(self) -> bool:
         """Читает пин кнопки как страховку от потерянного ``when_released``.
@@ -230,6 +362,19 @@ class GestureController:
             return bool(getattr(self._button, "is_pressed", True))
         except Exception:  # noqa: BLE001 - сбой чтения не должен ронять монитор
             return True
+
+    def _read_pin(self) -> Optional[bool]:
+        """Читает пин для потока опроса; ``None`` — ошибка (состояние не меняем).
+
+        В отличие от :meth:`_button_pressed` ошибка здесь НЕ равна «нажато»:
+        иначе зависшее чтение выглядело бы вечным удержанием и на 30 с
+        выключило бы устройство.
+        """
+        try:
+            return bool(getattr(self._button, "is_pressed", True))
+        except Exception as exc:  # noqa: BLE001 - поток опроса не роняем
+            log.debug("GPIO: ошибка чтения пина: %s", exc)
+            return None
 
     # --- обработчики -----------------------------------------------------
 
@@ -408,6 +553,16 @@ class GestureController:
                 and self._released_seq != seq
             )
 
+    def _hold_press_is_current(self, seq: int) -> bool:
+        """То же ли это нажатие (отпускание его не отменяет).
+
+        Нужно после блокирующего ``speak()``: отменить веху должно только
+        НОВОЕ нажатие, а не отпускание — иначе жест «удержание 2 с» не
+        срабатывает, если фраза длиннее остатка удержания.
+        """
+        with self._lock:
+            return seq == self._press_seq
+
     def _hold_monitor(self, started: float, seq: int) -> None:
         """Следит за удержанием и срабатывает на вехах один раз.
 
@@ -471,11 +626,14 @@ class GestureController:
                     except Exception as exc:  # noqa: BLE001
                         log.warning("GPIO: источник не озвучен: %s", exc)
                     speak_elapsed = time.monotonic() - speak_started
-                    # speak() блокирующий: за это время кнопку могли отпустить
-                    # или нажать снова — тогда чужой источник не переключаем.
-                    if not self._hold_token_alive(seq):
+                    # speak() блокирующий: за это время могло прийти НОВОЕ
+                    # нажатие — тогда чужой источник не переключаем. Отпускание
+                    # же веху не отменяет: пользователь уже удержал 2 с, а
+                    # озвучка сама длится дольше, чем остаток удержания
+                    # (на практике «источник не переключаем» на каждом 2-3 с).
+                    if not self._hold_press_is_current(seq):
                         log.info(
-                            "GPIO: нажатие сменилось/отпущено во время озвучки — "
+                            "GPIO: нажатие сменилось новым во время озвучки — "
                             "источник не переключаем"
                         )
                         break
@@ -704,7 +862,13 @@ class GestureController:
             self._set_feedback_until(hold_until)
 
     def close(self) -> None:
-        """Освобождает ресурсы GPIO (сначала останавливает удержание и фон)."""
+        """Освобождает ресурсы GPIO (сначала останавливает опрос и удержание)."""
+        self._closing = True
+        watcher = self._watcher_thread
+        if watcher is not None and watcher.is_alive():
+            self._watch_stopped.wait(timeout=1.0)
+            watcher.join(timeout=1.0)
+        self._watcher_thread = None
         with self._lock:
             self._held = False  # ДО закрытия устройств: монитор удержания выйдет
             self._feedback_until = 0.0
@@ -712,7 +876,6 @@ class GestureController:
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
         self._hold_thread = None
-        self._closing = True
         if self._feedback_thread is not None:
             # Сигнал в хвост очереди: уже поставленные задачи успевают сыграть,
             # затем поток завершается. Демон — не переживёт процесс в любом случае.
@@ -911,6 +1074,8 @@ def run(
         # Фразы удержания (gTTS) готовим в фоне: запуск сервиса не задерживаем.
         workers.spawn("gpio-phrases", gesture.prepare_hold_phrases)
         workers.register("gesture", gesture.close)
+        # Кнопку ведёт опрос пина (edge-события RPi.GPIO на этом Pi теряются).
+        gesture.start_watching()
         indicator = (indicator_factory or led.LedIndicator)(
             led_device, provider, feedback=gesture.feedback_active
         )
