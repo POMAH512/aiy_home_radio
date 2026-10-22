@@ -193,6 +193,61 @@ def test_greeting_text_default_hour_uses_now() -> None:
     assert init.greeting_text("1.2.3.4").endswith("1 2 3 4")
 
 
+def test_greeting_text_with_city() -> None:
+    """Город встаёт перед IP в «Мой адрес: …»."""
+    text = init.greeting_text("192.168.2.224", hour=9, city="Пенза")
+    assert text.endswith("Мой адрес: Пенза, 192 168 2 224")
+
+
+def test_greeting_text_blank_city_is_ignored() -> None:
+    """Пустой город не добавляет лишнюю запятую."""
+    assert init.greeting_text("1.2.3.4", hour=9, city="  ").endswith(
+        "Мой адрес: 1 2 3 4"
+    )
+
+
+def _geo_runner(tmp_path, cfg) -> "init.InitRunner":
+    """InitRunner с минимумом заглушек — для проверки чтения geo.json."""
+    return init.InitRunner(
+        cfg,
+        run=FakeRun(),
+        boot_id="GEO",
+        report_path=tmp_path / "init_report.json",
+        tts=FakeTTS(),
+        mpd=FakeMPD(),
+    )
+
+
+def test_geo_city_reads_geo_json(tmp_path) -> None:
+    """Город для приветствия берётся из geo.json."""
+    import json
+
+    cfg = Config()
+    cfg.geo.out_file = tmp_path / "geo.json"
+    cfg.geo.out_file.write_text(
+        json.dumps({"city": "Пенза"}), encoding="utf-8"
+    )
+    assert _geo_runner(tmp_path, cfg)._geo_city() == "Пенза"
+
+
+def test_geo_city_missing_file(tmp_path) -> None:
+    """Нет geo.json -> город не называем, без исключения."""
+    cfg = Config()
+    cfg.geo.out_file = tmp_path / "nope.json"
+    assert _geo_runner(tmp_path, cfg)._geo_city() is None
+
+
+def test_geo_city_disabled(tmp_path) -> None:
+    """geo.enabled=false -> город не читаем."""
+    import json
+
+    cfg = Config()
+    cfg.geo.enabled = False
+    cfg.geo.out_file = tmp_path / "geo.json"
+    cfg.geo.out_file.write_text(json.dumps({"city": "Пенза"}), encoding="utf-8")
+    assert _geo_runner(tmp_path, cfg)._geo_city() is None
+
+
 def test_ensure_amp_best_effort(monkeypatch) -> None:
     monkeypatch.setattr(init.amp, "ensure_amp", lambda pin: True)
     assert init.ensure_amp(Config()) is True

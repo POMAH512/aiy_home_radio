@@ -517,7 +517,7 @@ class WaveSyncWorker:
         action = getattr(entry, "action", "")
         try:
             if getattr(entry, "is_weather", False):
-                text = get_weather_text(self._cfg.weather)
+                text = get_weather_text(self._cfg)
                 if text:
                     self._queue.speak(text)
                 return True

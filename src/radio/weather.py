@@ -15,7 +15,8 @@ import logging
 import time
 from typing import Any
 
-from .config import WeatherConfig
+from .config import Config, WeatherConfig
+from .geo import resolve_coordinates
 
 log = logging.getLogger(__name__)
 
@@ -256,20 +257,30 @@ def _wwo_to_wmo(code: Any, desc: str = "") -> int:
     return 0
 
 
-def fetch_weather(config: WeatherConfig, session: Any = None) -> dict[str, Any] | None:
+def fetch_weather(
+    config: WeatherConfig,
+    session: Any = None,
+    coordinates: tuple[float, float] | None = None,
+) -> dict[str, Any] | None:
     """Запрашивает текущую погоду у wttr.in с повторами.
 
     Ответ нормализуется к форме Open-Meteo (``{"current": {...}}``).
 
+    :param coordinates: явные координаты ``(широта, долгота)``; ``None`` —
+        взять из ``config.latitude/longitude``.
     :returns: нормализованный ответ API или ``None`` при неудаче.
     """
-    if not config.configured:
+    if coordinates is not None:
+        lat, lon = coordinates
+    else:
+        lat, lon = config.latitude, config.longitude
+    if lat is None or lon is None:
         log.warning("Координаты погоды не заданы — запрос пропущен")
         return None
 
     import requests
 
-    url = f"{WTTR_URL}/{config.latitude},{config.longitude}"
+    url = f"{WTTR_URL}/{lat},{lon}"
     params = {"format": "j1"}
     headers = {"User-Agent": USER_AGENT}
     http = session or requests
@@ -351,6 +362,13 @@ def format_weather(data: dict[str, Any] | None) -> str:
     )
 
 
-def get_weather_text(config: WeatherConfig, session: Any = None) -> str:
-    """Полная фраза о погоде для озвучки."""
-    return format_weather(fetch_weather(config, session=session))
+def get_weather_text(cfg: Config, session: Any = None) -> str:
+    """Полная фраза о погоде для озвучки.
+
+    Координаты: ``geo.json`` (автоопределение по IP), затем
+    ``weather.latitude/longitude`` из конфига.
+    """
+    coordinates = resolve_coordinates(cfg)
+    return format_weather(
+        fetch_weather(cfg.weather, session=session, coordinates=coordinates)
+    )

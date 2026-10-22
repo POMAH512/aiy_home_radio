@@ -105,7 +105,7 @@ class YoutubotConfig:
 
 @dataclass
 class WeatherConfig:
-    """Open-Meteo: координаты и сетевые параметры."""
+    """Погода (wttr.in): координаты и сетевые параметры."""
 
     latitude: Optional[float] = None
     longitude: Optional[float] = None
@@ -116,6 +116,25 @@ class WeatherConfig:
     def configured(self) -> bool:
         """Заданы ли координаты (иначе запрос погоды невозможен)."""
         return self.latitude is not None and self.longitude is not None
+
+
+@dataclass
+class GeoConfig:
+    """Геоданные устройства (geoaddr → ``geo.json``).
+
+    Координаты и город определяются по публичному IP; файл обновляет фоновый
+    поток radio-web. ``geo.json`` приоритетнее ``weather.latitude/longitude``.
+    """
+
+    enabled: bool = True
+    #: Команда geoaddr; к ней добавляется ``--out <out_file>``.
+    command: str = "/usr/local/bin/geoaddr"
+    #: Куда geoaddr пишет результат (контракт с внешним скриптом).
+    out_file: Path = Path("/home/pi/geo.json")
+    #: Предел выполнения одной попытки, сек.
+    timeout: float = 60.0
+    #: Пауза между неудачными попытками в фоне, сек.
+    retry_seconds: float = 60.0
 
 
 @dataclass
@@ -300,6 +319,7 @@ class Config:
     mpd: MPDConfig = field(default_factory=MPDConfig)
     youtubot: YoutubotConfig = field(default_factory=YoutubotConfig)
     weather: WeatherConfig = field(default_factory=WeatherConfig)
+    geo: GeoConfig = field(default_factory=GeoConfig)
     web: WebConfig = field(default_factory=WebConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
     gpio: GPIOConfig = field(default_factory=GPIOConfig)
@@ -428,6 +448,20 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         longitude=_to_float_or_none(weather_data.get("longitude")),
         timeout=float(weather_data.get("timeout", 15.0)),
         retries=int(weather_data.get("retries", 3)),
+    )
+
+    geo_data = data.get("geo") or {}
+    cfg.geo = GeoConfig(
+        enabled=_as_bool(geo_data.get("enabled"), True),
+        command=_as_optional_str(geo_data.get("command"))
+        or "/usr/local/bin/geoaddr",
+        out_file=_resolve_path(
+            geo_data.get("out_file", "/home/pi/geo.json"), root
+        ),
+        timeout=max(1.0, float(geo_data.get("timeout", 60.0))),
+        retry_seconds=max(
+            1.0, float(geo_data.get("retry_seconds", 60.0))
+        ),
     )
 
     web_data = data.get("web") or {}
@@ -671,6 +705,21 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.weather.latitude = float(get("RADIO_WEATHER_LATITUDE"))
     if get("RADIO_WEATHER_LONGITUDE"):
         cfg.weather.longitude = float(get("RADIO_WEATHER_LONGITUDE"))
+
+    # Геоданные (geoaddr): город и координаты из geo.json
+    if get("RADIO_GEO_ENABLED"):
+        cfg.geo.enabled = _as_bool(get("RADIO_GEO_ENABLED"), cfg.geo.enabled)
+    if get("RADIO_GEO_COMMAND"):
+        cfg.geo.command = get("RADIO_GEO_COMMAND")
+    geo_out = _env_path("RADIO_GEO_OUT_FILE")
+    if geo_out is not None:
+        cfg.geo.out_file = geo_out
+    if get("RADIO_GEO_TIMEOUT"):
+        cfg.geo.timeout = max(1.0, float(get("RADIO_GEO_TIMEOUT")))
+    if get("RADIO_GEO_RETRY_SECONDS"):
+        cfg.geo.retry_seconds = max(
+            1.0, float(get("RADIO_GEO_RETRY_SECONDS"))
+        )
 
     # Веб
     if get("RADIO_WEB_HOST"):

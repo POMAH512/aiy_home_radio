@@ -52,6 +52,7 @@ from .audio.pacat import resolve_player
 from .audio.session import AudioSession, NullPauser
 from .autoplay import set_user_paused
 from .config import Config, load_config
+from .geo import read_city
 from .logsetup import setup_logging
 from .tts import TTS, TTSError
 
@@ -391,10 +392,13 @@ def spell_ip(address: str) -> str:
     return address.replace(".", " ")
 
 
-def greeting_text(address: str, hour: Optional[int] = None) -> str:
+def greeting_text(
+    address: str, hour: Optional[int] = None, city: Optional[str] = None
+) -> str:
     """Фраза приветствия по времени суток, с адресом, удобным для произнесения.
 
     ``hour`` (0..23) — для тестов; по умолчанию берётся текущий локальный час.
+    ``city`` — город из ``geo.json``; если его нет, называем только IP.
     """
     if hour is None:
         hour = datetime.now().hour
@@ -406,7 +410,10 @@ def greeting_text(address: str, hour: Optional[int] = None) -> str:
         welcome = "Добрый вечер!"
     else:
         welcome = "Доброй ночи!"
-    return f"{welcome} Я домашнее радио. Мой адрес: {spell_ip(address)}"
+    place = spell_ip(address)
+    if city and city.strip():
+        place = f"{city.strip()}, {place}"
+    return f"{welcome} Я домашнее радио. Мой адрес: {place}"
 
 
 def ensure_amp(config: Config) -> bool:
@@ -967,6 +974,22 @@ class InitRunner:
         headroom = int(getattr(self.cfg.audio, "announce_headroom", 10) or 0)
         return max(0, min(100, mpd_volume + headroom))
 
+    def _geo_city(self) -> Optional[str]:
+        """Город из ``geo.json`` без ожидания сети.
+
+        ``radio-init`` стартует раньше ``radio-web`` (где живёт фоновое
+        обновление), поэтому здесь используется то, что уже лежит на диске
+        (обычно данные прошлой загрузки). Нет файла — приветствие без города.
+        """
+        geo_cfg = getattr(self.cfg, "geo", None)
+        if geo_cfg is None or not getattr(geo_cfg, "enabled", True):
+            return None
+        try:
+            return read_city(geo_cfg.out_file)
+        except Exception as exc:  # noqa: BLE001 - город не критичен для загрузки
+            log.debug("init: город не прочитан: %s", exc)
+            return None
+
     def _greeting_done(self) -> Dict[str, bool]:
         prior = self._prior
         if isinstance(prior, dict) and prior.get("boot_id") == self.boot_id:
@@ -1039,13 +1062,14 @@ class InitRunner:
             else:
                 log.debug("init: сеть не ждём — бюджет приветствия исчерпан")
             address = self._ip_resolver()
+            city = self._geo_city()
             try:
                 # Во время boot MPD не играет — пауза не нужна. Речь идёт без
                 # ducking'а и с pad_ms=0 на фразу: начинается, пока хвостовой
                 # пад джингла ещё доигрывается.
                 AudioSession(tts, NullPauser(), AnnouncingFlag()).speak_text(
                     tts.synthesize,
-                    greeting_text(address),
+                    greeting_text(address, city=city),
                     volume=volume,
                     duck=False,
                 )
@@ -1054,6 +1078,7 @@ class InitRunner:
             except Exception as exc:  # noqa: BLE001
                 log.warning("init: сбой приветствия: %s", exc)
             done["speech"] = True
+            done["city"] = city
 
         if not done.get("jingle2"):
             # Финальный джингл ждёт полный duration + pad: хвост защищён.

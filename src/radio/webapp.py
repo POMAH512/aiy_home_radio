@@ -43,6 +43,7 @@ from . import stations as station_catalog
 from .autoplay import Autoplay, set_user_paused
 from .config import Config, load_config
 from .control import SOURCE_PLAYLIST, SOURCE_RADIO, RadioController
+from .geo import GeoRefresher, active_geo, resolve_coordinates
 from .holidays import get_holiday_text
 from .mpdctl import MPDBusyError
 from .order import (
@@ -487,7 +488,22 @@ def _register_api_system(
 
     @app.get("/api/weather")
     def api_weather() -> Any:
-        return _ok(text=get_weather_text(cfg.weather))
+        payload: Dict[str, Any] = {"text": get_weather_text(cfg)}
+        geo = active_geo(cfg)
+        if geo is not None:
+            if geo.city:
+                payload["city"] = geo.city
+            if geo.accuracy_m is not None:
+                payload["accuracy_m"] = geo.accuracy_m
+            if geo.age_s is not None:
+                payload["age_s"] = round(geo.age_s)
+        coordinates = resolve_coordinates(cfg)
+        if coordinates is not None:
+            payload["coordinates"] = {
+                "lat": coordinates[0],
+                "lon": coordinates[1],
+            }
+        return _ok(**payload)
 
     @app.get("/api/holidays")
     def api_holidays() -> Any:
@@ -500,7 +516,7 @@ def _register_api_system(
         payload = request.get_json(silent=True) or {}
         kind = str(payload.get("kind", "")).strip().lower()
         if kind == "weather":
-            text = get_weather_text(cfg.weather)
+            text = get_weather_text(cfg)
         elif kind == "holidays":
             text = get_holiday_text(cfg.paths.holiday_file, cfg.paths.birthday_file)
         else:
@@ -847,6 +863,11 @@ def main() -> None:
     cfg = load_config()
     logsetup.setup_logging(cfg, "webapp")
     app = create_app(cfg)
+    # Геоданные: одна попытка при старте, затем повторы до первого успеха.
+    # Поток живёт в radio-web, потому что radio-init — oneshot и уже завершён.
+    geo_refresher = GeoRefresher(cfg)
+    geo_refresher.start()
+    atexit.register(geo_refresher.stop)
     log.info("Веб-интерфейс: http://%s:%s/", cfg.web.host, cfg.web.port)
     app.run(host=cfg.web.host, port=cfg.web.port, debug=cfg.web.debug, threaded=True)
 

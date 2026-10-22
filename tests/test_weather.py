@@ -312,12 +312,68 @@ def test_format_weather_uses_raw_wind_for_hint() -> None:
 
 
 def test_get_weather_text_without_coords() -> None:
-    """Без координат запрос не выполняется и возвращается фраза-заглушка."""
-    from radio.config import WeatherConfig
+    """Без координат (geo выключен и конфиг пуст) запрос не выполняется."""
+    from radio.config import Config
 
-    config = WeatherConfig()
-    assert config.configured is False
-    assert "Не удалось" in weather.get_weather_text(config)
+    cfg = Config()
+    cfg.geo.enabled = False
+    assert cfg.weather.configured is False
+    assert "Не удалось" in weather.get_weather_text(cfg)
+
+
+class _FakeResponse:
+    """Ответ wttr.in для проверки подстановки координат в URL."""
+
+    status_code = 200
+
+    def json(self) -> dict:
+        return _wttr_data()
+
+
+class _FakeSession:
+    """Сессия requests-совместимая: запоминает URL и отдаёт фикстуру."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.urls.append(url)
+        return _FakeResponse()
+
+
+def _weather_config(lat: float, lon: float):
+    from radio.config import Config
+
+    cfg = Config()
+    cfg.geo.enabled = False
+    cfg.weather.latitude = lat
+    cfg.weather.longitude = lon
+    return cfg
+
+
+def test_get_weather_text_uses_config_coordinates() -> None:
+    """Без geo.json координаты берутся из конфига."""
+    session = _FakeSession()
+    text = weather.get_weather_text(_weather_config(55.75, 37.62), session=session)
+    assert session.urls == ["https://wttr.in/55.75,37.62"]
+    assert "Сейчас на улице" in text
+
+
+def test_get_weather_text_uses_geo_coordinates(tmp_path) -> None:
+    """geo.json приоритетнее координат из конфига."""
+    import json
+
+    geo_file = tmp_path / "geo.json"
+    geo_file.write_text(
+        json.dumps({"city": "Пенза", "coordinates": {"lat": 53.2, "lon": 45.0}}),
+        encoding="utf-8",
+    )
+    cfg = _weather_config(55.75, 37.62)
+    cfg.geo.enabled = True
+    cfg.geo.out_file = geo_file
+    session = _FakeSession()
+    weather.get_weather_text(cfg, session=session)
+    assert session.urls == ["https://wttr.in/53.2,45.0"]
 
 
 def test_plural_forms() -> None:
