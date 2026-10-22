@@ -236,6 +236,9 @@ class GPIOConfig:
     #: Пин SDMODE аппаратного усилителя voiceHAT (включаем при тишине).
     amp_pin: int = 16
     hold_time: float = 0.7
+    #: НЕ ИСПОЛЬЗУЕТСЯ кнопкой: нажатие/отпускание ведёт ``_watch_pin`` со
+    #: своими порогами (30/60 мс), edge-детект gpiozero снят. Ключ оставлен,
+    #: чтобы старые config.yaml читались без ошибок.
     bounce_time: float = 0.05
     poweroff_hold: float = 30.0
     click_window: float = 0.7

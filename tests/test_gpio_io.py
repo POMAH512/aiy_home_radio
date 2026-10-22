@@ -1752,3 +1752,88 @@ def test_watch_pin_read_error_is_not_a_press() -> None:
         assert controller.calls == []
     finally:
         gesture.close()
+
+def test_watch_pin_start_pressed_counts_click_not_phantom_hold() -> None:
+    """Кнопка нажата ДО старта сервиса: это клик, а не «удержание N с»."""
+    controller = FakeController()
+    button = FakeButton(pressed=True)
+    gesture = _watch_gesture(controller, button)
+    try:
+        gesture.start_watching()
+        assert _wait_until(lambda: gesture._press_seq == 1)
+        time.sleep(0.03)  # короче hold_time (0.15 с)
+        button.is_pressed = False
+
+        assert _wait_until(lambda: "next" in controller.calls)
+        assert gesture._released_seq == gesture._press_seq == 1
+        assert gesture._hold_thread is None  # монитор удержания не запускался
+        assert "poweroff" not in controller.calls
+    finally:
+        gesture.close()
+
+
+def _timed_watch_gesture(controller, button, clock):
+    """Жест с ускоренными часами: вехи 2/20/30 с без реального ожидания."""
+    def fake_sleep(_seconds: float) -> None:
+        time.sleep(0.002)
+        clock.t += 0.05
+
+    return GestureController(
+        controller,
+        GPIOConfig(
+            click_window=0.05,
+            hold_time=0.7,
+            source_hold_seconds=2.0,
+            poweroff_warn_seconds=20.0,
+            poweroff_hold=30.0,
+        ),
+        button_factory=lambda: button,
+        beep_factory=lambda: None,
+        clock=clock,
+        sleep=fake_sleep,
+        poll_seconds=0.005,
+        press_debounce=0.02,
+        release_debounce=0.04,
+    )
+
+
+def test_watch_pin_hold_twenty_seconds_plays_warning() -> None:
+    """Веха 20 с через поток опроса: предупреждение, но БЕЗ poweroff."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    button = FakeButton(pressed=False)
+    gesture = _timed_watch_gesture(controller, button, clock)
+    gesture._poweroff_warn_path = "/tmp/warn.mp3"
+    try:
+        button.is_pressed = True
+        gesture.start_watching()
+
+        assert _wait_until(
+            lambda: ("/tmp/warn.mp3", True) in controller.tts.played, 10.0
+        )
+        assert "toggle_source" in controller.calls  # веха 2 с тоже прошла
+        assert "poweroff" not in controller.calls
+
+        button.is_pressed = False
+        assert _wait_until(lambda: gesture._held is False, 2.0)
+        assert "poweroff" not in controller.calls
+    finally:
+        gesture.close()
+
+
+def test_watch_pin_hold_thirty_seconds_powers_off_once() -> None:
+    """Веха 30 с через поток опроса: выключение ровно один раз, без клика."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    button = FakeButton(pressed=False)
+    gesture = _timed_watch_gesture(controller, button, clock)
+    gesture._poweroff_path = "/tmp/off.mp3"
+    try:
+        button.is_pressed = True
+        gesture.start_watching()
+
+        assert _wait_until(lambda: "poweroff" in controller.calls, 15.0)
+        assert controller.calls.count("poweroff") == 1
+        assert gesture._click_count == 0
+    finally:
+        gesture.close()

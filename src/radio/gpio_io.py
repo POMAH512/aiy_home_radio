@@ -16,11 +16,9 @@ edge-событие gpiozero, а собственный поток опроса 
 - удержание 30 с — «Выключение», пауза на фразу и выключение питания.
 
 На нажатие — короткая вспышка и писк. Обратную связь НЕ выполняем прямо в
-колбэке кнопки: gpiozero/RPi.GPIO вызывают
-``when_pressed``/``when_released`` в одном общем событийном потоке, поэтому
-блокирующий звук задержал бы ``when_released`` и потерял бы быстрые нажатия.
-Обратная связь уходит в отдельный демон-поток (см.
-:meth:`GestureController._submit_feedback`).
+потоке опроса: блокирующий звук/вспышка сдвинули бы определение отпускания
+(и, значит, границы клика). Обратная связь уходит в отдельный демон-поток
+(см. :meth:`GestureController._submit_feedback`).
 
 Модуль — точка входа юнита ``radio-gpio``: :func:`run` создаёт ОДИН ``LED``
 (общий для обратной связи жестов и для :class:`radio.led.LedIndicator`),
@@ -75,6 +73,11 @@ _RELEASE_DEBOUNCE_SECONDS = 0.06
 #: Запас сверх ``poweroff_hold``: если отпускание потерялось, монитор
 #: останавливается сам, но устройство НЕ выключает.
 _HOLD_OVERRUN_SECONDS = 5.0
+#: Сколько подряд опросов пина (по ``_HOLD_POLL_SECONDS``) должны показать
+#: «отпущено», чтобы монитор завершил нажатие сам. Это ТОЛЬКО страховка на
+#: случай смерти потока опроса: штатно отпускание приходит из ``_watch_pin``
+#: через 60 мс, поэтому 1.0 с здесь никогда не срабатывает раньше него.
+_MONITOR_RELEASE_POLLS = 10
 #: Пауза после фразы «Выключение», чтобы она успела прозвучать (сек).
 _POWEROFF_PHRASE_DELAY = 1.2
 #: Пауза между вызовами gTTS при прогреве фраз (сек).
@@ -91,7 +94,7 @@ _FEEDBACK_STOP = object()
 #: Насколько писк короткого нажатия громче текущей громкости плеера.
 BEEP_BOOST = 40
 #: Предел ожидания межпроцессного замка для фразы удержания, сек. Это реакция
-#: на кнопку: ждать полный ``audio.lock_timeout`` (30 с) нельзя.
+#: на кнопку: ждать полный ``audio.lock_timeout`` (по умолчанию 5 с) нельзя.
 _PREPARED_LOCK_MAX_WAIT = 2.0
 
 #: Количество коротких нажатий -> имя действия.
@@ -248,6 +251,11 @@ class GestureController:
         не нужен и не стартует.
         """
         with self._watch_lock:
+            if self._closing:
+                # Перезапуск на уже закрытом контроллере не имеет смысла:
+                # поток сразу вышел бы. Говорим явно, а не «молча ничего».
+                log.warning("GPIO: опрос пина не запущен — сервис остановлен")
+                return
             thread = self._watcher_thread
             if thread is not None and thread.is_alive():
                 return
@@ -275,6 +283,16 @@ class GestureController:
             log.debug("GPIO: не удалось снять edge-детект: %s", exc)
 
     def _watch_pin(self) -> None:
+        """Обёртка потока опроса: гарантирует отметку остановки и лог сбоя."""
+        try:
+            self._watch_loop()
+        except Exception:  # noqa: BLE001 - поток не должен умереть молча
+            log.exception("GPIO: поток опроса пина остановился")
+        finally:
+            self._watch_stopped.set()
+            log.info("GPIO: опрос пина остановлен")
+
+    def _watch_loop(self) -> None:
         """Ведёт кнопку по чтению пина: нажатие/отпускание/начало удержания.
 
         Почему не ``when_pressed``/``when_released``: на этом Pi (RPi.GPIO
@@ -290,11 +308,24 @@ class GestureController:
         фактического нажатия (как раньше делал ``when_held``).
         """
         initial = self._read_pin()
-        stable = bool(initial)  # None (ошибка чтения) — считаем «не нажато»
-        candidate = stable
+        # Нажатие, существующее на старте, НЕ считаем уже совершённым: иначе
+        # _press_seq/_pressed_at остались бы нулевыми и отпускание дало бы
+        # «удержание N с» без вехи (а poweroff считался бы от старта сервиса).
+        # Ведём его как кандидата — обычный путь нажатия сработает через
+        # press_debounce.
+        stable = False
+        candidate = bool(initial)
         candidate_since = self._clock()
-        pressed_at = candidate_since if stable else 0.0
+        #: None — нажатия нет. Именно None, а не 0.0: с инъекцией часов время
+        #: может начинаться с нуля, и `if pressed_at` тогда врал бы.
+        pressed_at: Optional[float] = None
         hold_fired = False
+        #: Монитор удержания стартует не позже первой вехи, иначе нажатие
+        #: длиннее hold_time, но короче source_hold_seconds, уйдёт в
+        #: «удержание без вехи — без клика» и не сделает ничего.
+        hold_after = min(
+            self.config.hold_time, self.config.source_hold_seconds
+        )
         log.info(
             "GPIO: опрос пина запущен (шаг %.0f мс, дребезг %.0f/%.0f мс)",
             self._poll_seconds * 1000,
@@ -309,9 +340,9 @@ class GestureController:
                     # Сбой чтения: состояние не меняем, а отсчёт удержания
                     # сдвигаем, чтобы зависшее чтение не превратилось в
                     # «вечное нажатие» и poweroff на 30 с.
-                    if stable and pressed_at:
+                    if stable and pressed_at is not None:
                         pressed_at = now
-                    time.sleep(self._poll_seconds)
+                    self._sleep(self._poll_seconds)
                     continue
                 if raw != stable:
                     if raw != candidate:
@@ -330,26 +361,24 @@ class GestureController:
                         else:
                             log.info(
                                 "GPIO: пин: отпускание через %.2f с",
-                                max(0.0, now - pressed_at),
+                                max(0.0, now - (pressed_at or now)),
                             )
                             self._on_release()
-                            pressed_at = 0.0
+                            pressed_at = None
                 else:
                     candidate = raw
                 # Удержание — от фактического нажатия, а не от edge.
                 if (
                     stable
                     and not hold_fired
-                    and pressed_at
-                    and now - pressed_at >= self.config.hold_time
+                    and pressed_at is not None
+                    and now - pressed_at >= hold_after
                 ):
                     hold_fired = True
                     self._on_held()
             except Exception:  # noqa: BLE001 - поток опроса не должен умирать
                 log.exception("GPIO: сбой в потоке опроса пина, продолжаю")
-            time.sleep(self._poll_seconds)
-        self._watch_stopped.set()
-        log.info("GPIO: опрос пина остановлен")
+            self._sleep(self._poll_seconds)
 
     def _button_pressed(self) -> bool:
         """Читает пин кнопки как страховку от потерянного ``when_released``.
@@ -371,7 +400,8 @@ class GestureController:
         выключило бы устройство.
         """
         try:
-            return bool(getattr(self._button, "is_pressed", True))
+            value = getattr(self._button, "is_pressed", None)
+            return bool(value) if value is not None else None
         except Exception as exc:  # noqa: BLE001 - поток опроса не роняем
             log.debug("GPIO: ошибка чтения пина: %s", exc)
             return None
@@ -381,10 +411,9 @@ class GestureController:
     def _on_press(self) -> None:
         """Нажатие: окно отклика, отметка времени, новое поколение и писк.
 
-        Вспышку и писк здесь НЕ выполняем напрямую: этот колбэк идёт в
-        единственном событийном потоке gpiozero/RPi.GPIO, поэтому блокирующая
-        обратная связь задержала бы ``when_released`` и потеряла бы быстрые
-        нажатия. Одна задача (вспышка + писк) уходит в
+        Вспышку и писк здесь НЕ выполняем напрямую: метод вызывается из потока
+        опроса пина, поэтому блокирующая обратная связь сдвинула бы
+        определение отпускания. Одна задача (вспышка + писк) уходит в
         :meth:`_submit_feedback` и играет в фоне.
         """
         self._set_feedback_until(self._clock() + _FEEDBACK_SECONDS)
@@ -586,10 +615,10 @@ class GestureController:
                 unpressed_polls = 0
             else:
                 unpressed_polls += 1
-                if unpressed_polls >= 2:
-                    log.info(
+                if unpressed_polls >= _MONITOR_RELEASE_POLLS:
+                    log.warning(
                         "GPIO: монитор: кнопка отпущена (по пину) — "
-                        "завершаю нажатие"
+                        "завершаю нажатие; поток опроса молчит"
                     )
                     self._finish_press()
                     break
@@ -679,6 +708,9 @@ class GestureController:
         На удержании ничего не озвучиваем и не выключаем: все вехи отработал
         монитор, а завершение лишь останавливает его (и помечает поколение).
         """
+        if self._closing:
+            # Сервис остановлен: позднее отпускание не должно включить жест.
+            return
         with self._lock:
             if self._released_seq == self._press_seq:
                 # Это нажатие уже завершено (монитор или when_released успели
@@ -729,6 +761,8 @@ class GestureController:
 
     def _resolve_clicks(self) -> None:
         """Разбирает накопленные короткие нажатия в жест."""
+        if self._closing:
+            return
         with self._lock:
             count = self._click_count
             self._click_count = 0
@@ -864,6 +898,11 @@ class GestureController:
     def close(self) -> None:
         """Освобождает ресурсы GPIO (сначала останавливает опрос и удержание)."""
         self._closing = True
+        # Таймер клика — первым: поток/монитор уже не должны включить жест
+        # после остановки сервиса (_finish_press и _resolve_clicks это тоже
+        # проверяют).
+        if self._click_timer is not None:
+            self._click_timer.cancel()
         watcher = self._watcher_thread
         if watcher is not None and watcher.is_alive():
             self._watch_stopped.wait(timeout=1.0)
