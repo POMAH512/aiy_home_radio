@@ -72,7 +72,7 @@ MPD; затем `radio-init` доводит MPD, громкость, прове�
 | P2 PA+sink | audio+all | `pactl info`; настроенный voiceHAT-sink присутствует; при только `auto_null` — рестарт PulseAudio (≤2); `pactl set-default-sink`. |
 | P3 amp | audio+all | `ensure_amp`: включаем усилитель GPIO16, при неэффективности — форсируем PCM STOP→START. |
 | P4 MPD | all | ждём MPD; если играет — пауза; `boot.silent` → флаг `user_paused` (тот же механизм, что в autoplay). |
-| P5 volume | all | sink = `audio.sink_volume` (по умолчанию 100) + unmute; sink-input MPD = 100 %; программная громкость MPD = `audio.boot_volume`, ТОЛЬКО если задана. |
+| P5 volume | all | sink = `audio.sink_volume` (по умолчанию 100) + unmute; sink-input MPD = 100 %; программная громкость MPD = `audio.boot_volume`, ТОЛЬКО если задана. В лог — цепочка `mpd=…% sink=…% stream=…%`. |
 | P6 verify | all | `chain_ready()` (карта/sink/default/unmute/volume/плеер/усилитель) и, при `boot.probe`, короткий тест-сигнал: sink-input RUNNING + рост `hw_ptr`. |
 | P7 greeting | all | `probe → jingle1 → речь → jingle2`; идемпотентно в пределах `boot_id`. |
 
@@ -81,6 +81,13 @@ MPD; затем `radio-init` доводит MPD, громкость, прове�
 остаётся сохранённой (`audio.boot_volume` по умолчанию `null` — не трогаем; было
 50 % и снизу ещё 50 % sink = вдвое тише). Громкость приветствия задаётся явно:
 `boot.volume`, иначе `min(100, громкость MPD + audio.announce_headroom)`.
+
+**Владение громкостью.** У каждой ручки ровно один писатель: MPD — ручка
+пользователя (кнопка, веб); sink — константа при загрузке; громкость потока
+MPD — только ducking (пол `audio.duck_level: 10`) плюс ремонт
+`repair_music_volume` (0→100) после воспроизведения/объявления. Полная таблица,
+правила и диагностика (`GET /api/audio`) — `docs/AUDIO.md`; инвариант закреплён
+`tests/test_volume_ownership.py`.
 
 **Тишина после загрузки.** При `boot.silent: true` `radio.init` ставит флаг
 `user_paused` (persist в `data/autoplay_state.json`) — эфир молчит, пока

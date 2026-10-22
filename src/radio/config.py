@@ -153,8 +153,9 @@ class AudioConfig:
 
     sink: str = "@DEFAULT_SINK@"
     #: До какого процента приглушать ЗВУК MPD (его sink-input) под TTS/бип.
-    #: По умолчанию 0 — станция полностью замолкает на время объявления.
-    duck_level: int = 0
+    #: По умолчанию 10 — «пол»: при утечке ducking музыка становится тихой,
+    #: а не пропадает (0 превращал утечку в полную тишину, см. f3de414).
+    duck_level: int = 10
     #: ``application.name`` sink-input MPD в PulseAudio (кого приглушать).
     duck_input_name: str = "Music Player Daemon"
     volume_min: int = 0
@@ -484,7 +485,7 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
     error_sound = _as_optional_str(audio_data.get("error_sound", "r2d2.mp3"))
     cfg.audio = AudioConfig(
         sink=str(audio_data.get("sink", "@DEFAULT_SINK@")),
-        duck_level=int(audio_data.get("duck_level", 0)),
+        duck_level=max(0, min(100, int(audio_data.get("duck_level", 10)))),
         duck_input_name=str(
             audio_data.get("duck_input_name", "Music Player Daemon")
         ),
@@ -735,7 +736,7 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     if get("RADIO_AUDIO_SINK"):
         cfg.audio.sink = get("RADIO_AUDIO_SINK")
     if get("RADIO_AUDIO_DUCK_LEVEL"):
-        cfg.audio.duck_level = int(get("RADIO_AUDIO_DUCK_LEVEL"))
+        cfg.audio.duck_level = max(0, min(100, int(get("RADIO_AUDIO_DUCK_LEVEL"))))
     if get("RADIO_AUDIO_DUCK_INPUT_NAME"):
         cfg.audio.duck_input_name = get("RADIO_AUDIO_DUCK_INPUT_NAME")
     if get("RADIO_AUDIO_PLAYER"):

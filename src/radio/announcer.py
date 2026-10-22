@@ -176,6 +176,10 @@ class Announcer:
                 log.warning("Озвучка не удалась: %s", exc)
         finally:
             lock.release()
+            # Ducking мог не восстановить громкость потока MPD (поток
+            # пересоздан во время озвучки) — ремонтируем сразу, а не при
+            # следующем «плей».
+            self._repair_music_volume()
 
     def play_sample(self, path: Path) -> None:
         """Проигрывает звуковой образец как объявление (для расписания).
@@ -215,6 +219,22 @@ class Announcer:
                 log.warning("Образец объявления не сыграл: %s", exc)
         finally:
             lock.release()
+            self._repair_music_volume()
+
+    def _repair_music_volume(self) -> None:
+        """Ремонт громкости потока MPD после ducking (не регулировка).
+
+        Громкость sink-input принадлежит ducking'у; если пара duck/unduck
+        разошлась (поток пересоздан во время озвучки), следующий поток
+        унаследует 0% и музыка останется без звука. Один ``pactl list``.
+        """
+        repair = getattr(self.tts, "repair_music_volume", None)
+        if repair is None:
+            return
+        try:
+            repair()
+        except Exception as exc:  # noqa: BLE001 - объявление не критично
+            log.debug("Громкость потока MPD не проверена: %s", exc)
 
     # --- писк -------------------------------------------------------------
 

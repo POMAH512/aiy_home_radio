@@ -119,6 +119,22 @@ def test_audio_volume_fields_defaults(tmp_path) -> None:
     assert cfg.audio.boot_volume is None
 
 
+def test_audio_duck_level_defaults_to_floor(tmp_path) -> None:
+    """duck_level по умолчанию 10 — «пол», а не 0: утечка не даёт тишину."""
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.audio.duck_level == 10
+
+
+def test_audio_duck_level_clamped(tmp_path, monkeypatch) -> None:
+    """RADIO_AUDIO_DUCK_LEVEL вне 0..100 зажимается."""
+    monkeypatch.setenv("RADIO_AUDIO_DUCK_LEVEL", "250")
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.audio.duck_level == 100
+    monkeypatch.setenv("RADIO_AUDIO_DUCK_LEVEL", "-5")
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.audio.duck_level == 0
+
+
 def test_audio_volume_fields_env_override(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("RADIO_AUDIO_SINK_VOLUME", "80")
     monkeypatch.setenv("RADIO_AUDIO_BOOT_VOLUME", "55")

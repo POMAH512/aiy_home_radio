@@ -7,7 +7,7 @@
   (`snd_rpi_googlevoicehat_soundcard`), единственный sink
   `alsa_output.platform-soc_sound.stereo-fallback`, 48 кГц.
 - Git: тег `known-good-2026-10-20` (коммит с этим файлом), ветка `master`.
-- Тесты: `926 passed` (`python -m pytest`, конфиг в `pyproject.toml`).
+- Тесты: `940 passed` (`python -m pytest`, конфиг в `pyproject.toml`).
 - Кнопка (GPIO23): эталон поведения — коммит `01097ee`; границы 2/20/30 с считаются от нажатия; правила и чек-лист деплоя — `docs/BUTTON.md`.
 
 ## Аудио-путь сэмплов: ffmpeg → pacat

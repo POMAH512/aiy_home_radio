@@ -221,18 +221,18 @@ class RadioController(Controller):
             raise
         self._set_user_paused(False)
         log.info("Играет станция: %s", station.name)
-        self._ensure_music_volume()
+        self._repair_music_volume()
 
-    def _ensure_music_volume(self) -> None:
-        """Страховка от «играет, но тишина»: PA помнит громкость потока MPD.
+    def _repair_music_volume(self) -> None:
+        """Страховка после ducking: поток MPD не должен остаться на 0%.
 
-        ``module-stream-restore`` запоминает громкость sink-input. Если ducking
-        оставил её на 0 (поток MPD пересоздан во время объявления), следующий
-        поток стартует в тишину — хотя ``mpc volume`` показывает своё. После
-        старта воспроизведения возвращаем 100%, если поток оказался на нуле.
+        Пользовательская ручка громкости — только MPD (кнопка, веб). Громкость
+        sink-input в PulseAudio принадлежит ducking'у; если пара duck/unduck
+        разошлась (поток пересоздан во время объявления), новый поток
+        наследует 0% и музыка играет «в тишину». Здесь — ремонт, не регулировка.
         """
         try:
-            self.tts.ensure_music_volume()
+            self.tts.repair_music_volume()
         except Exception as exc:  # noqa: BLE001 - звук не должен ломать жест
             log.debug("Громкость MPD-потока не проверена: %s", exc)
 
@@ -274,7 +274,7 @@ class RadioController(Controller):
             self.mpd.purge_streams()
             self._play_named_local(name)
             self._set_user_paused(False)
-            self._ensure_music_volume()
+            self._repair_music_volume()
             return
 
         if not self.queue_files():
@@ -292,7 +292,7 @@ class RadioController(Controller):
                     break
         self._set_user_paused(False)
         log.info("Играет «Мой плейлист»")
-        self._ensure_music_volume()
+        self._repair_music_volume()
 
     def _play_named_local(self, name: str) -> None:
         """Переводит названный локальный трек в начало очереди и играет его.
@@ -374,7 +374,7 @@ class RadioController(Controller):
             return
         self._set_user_paused(not playing)
         if playing:
-            self._ensure_music_volume()
+            self._repair_music_volume()
 
     def next(self) -> None:
         """Следующий трек (плейлист) или станция (радио).

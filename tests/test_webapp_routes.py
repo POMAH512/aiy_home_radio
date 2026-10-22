@@ -25,6 +25,7 @@ from radio.config import Config, PathsConfig
 EXPECTED_ROUTES = [
     "DELETE,OPTIONS /api/playlist/<path:name> api_delete",
     "GET,HEAD,OPTIONS / index",
+    "GET,HEAD,OPTIONS /api/audio api_audio",
     "GET,HEAD,OPTIONS /api/boot api_boot",
     "GET,HEAD,OPTIONS /api/holidays api_holidays",
     "GET,HEAD,OPTIONS /api/now api_now",
@@ -447,3 +448,16 @@ def test_now_survives_broken_mpd_without_traceback(tmp_path, monkeypatch) -> Non
     assert "Traceback" not in body
     assert "MPD недоступен" not in body
     assert calls == []  # никаких побочных эффектов (история/удаления)
+
+
+def test_audio_endpoint_reports_volume_chain(tmp_path) -> None:
+    """GET /api/audio: ручка (MPD) отдельно от громкости потока в PA."""
+    app = _app(tmp_path)
+    response = app.test_client().get("/api/audio")
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["ok"] is True
+    assert isinstance(data["volume"], int)  # -1, если MPD недоступен
+    assert "stream_volume" in data  # None, если нет pactl/потока
+    assert data["duck_level"] >= 0
+    assert "sink" in data

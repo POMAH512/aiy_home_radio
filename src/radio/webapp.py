@@ -516,6 +516,40 @@ def _register_api_system(
             payload["coordinates"] = {"lat": coordinates[0], "lon": coordinates[1]}
         return _ok(**payload)
 
+    @app.get("/api/audio")
+    def api_audio() -> Any:
+        """Диагностика цепочки громкости.
+
+        Ручка одна — громкость MPD (её пишут кнопка и ``POST /api/volume``).
+        ``stream_volume`` — громкость потока MPD в PulseAudio: её владелец —
+        ducking (временно, на время объявления) плюс ремонт 0→100. Если
+        ``volume`` > 0, а ``stream_volume`` == 0 — музыка играет «в тишину»;
+        именно этот случай дал баг 22.10.2026 (f3de414).
+
+        Отдельный эндпоинт, а не поле в ``/api/status``: ``pactl`` — это
+        subprocess, в опросе статуса он лишний.
+        """
+        try:
+            status = controller.status() or {}
+        except Exception:  # noqa: BLE001 - диагностика не должна падать
+            status = {}
+        volume = _to_int(status.get("volume"), -1)
+        stream_volume: Any = None
+        tts = getattr(controller, "tts", None)
+        if tts is not None:
+            try:
+                index = tts.find_sink_input()
+                if index is not None:
+                    stream_volume = tts.get_sink_input_volume(index)
+            except Exception:  # noqa: BLE001 - нет pactl/потока — это ответ
+                stream_volume = None
+        return _ok(
+            volume=volume,
+            stream_volume=stream_volume,
+            duck_level=int(getattr(cfg.audio, "duck_level", 10)),
+            sink=str(getattr(cfg.audio, "sink", "")),
+        )
+
     @app.get("/api/holidays")
     def api_holidays() -> Any:
         return _ok(

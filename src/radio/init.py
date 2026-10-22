@@ -746,16 +746,22 @@ class InitRunner:
         cfg = self.cfg
         sink = target_sink(cfg)
         level = max(0, min(100, int(getattr(cfg.audio, "sink_volume", 100))))
+        # ЕДИНСТВЕННОЕ место записи громкости sink (константа железа).
+        # Пользовательская ручка — громкость MPD; sink в рантайме не меняем.
         self._run(["pactl", "set-sink-volume", sink, f"{level}%"])
         self._run(["pactl", "set-sink-mute", sink, "0"])
 
         input_idx = self._find_sink_input(
             str(getattr(cfg.audio, "duck_input_name", "") or "")
         )
+        stream_volume: Optional[int] = None
         if input_idx is not None:
+            # Громкость потока MPD — владение ducking'а; здесь только стартовое
+            # значение 100%, пока музыка ещё не играла.
             self._run(
                 ["pactl", "set-sink-input-volume", str(input_idx), "100%"]
             )
+            stream_volume = 100
 
         boot_volume = getattr(cfg.audio, "boot_volume", None)
         if boot_volume is None:
@@ -769,7 +775,25 @@ class InitRunner:
                 md.set_volume(int(boot_volume))
             except Exception as exc:  # noqa: BLE001
                 log.debug("init: не удалось задать громкость MPD: %s", exc)
-        self.report["volume"] = {"sink": level, "mpd_boot": boot_volume}
+        try:
+            mpd_volume: Optional[int] = int(md.volume())
+            if mpd_volume is not None and mpd_volume < 0:
+                mpd_volume = None
+        except Exception:  # noqa: BLE001 - MPD может быть недоступен
+            mpd_volume = None
+        log.info(
+            "init: громкость mpd=%s%% sink=%s%% stream=%s%% "
+            "(ручка = MPD; sink — константа; поток — только ducking)",
+            "?" if mpd_volume is None else mpd_volume,
+            level,
+            "?" if stream_volume is None else stream_volume,
+        )
+        self.report["volume"] = {
+            "sink": level,
+            "mpd_boot": boot_volume,
+            "stream": stream_volume,
+            "mpd": mpd_volume,
+        }
         return "ok"
 
     def _find_sink_input(self, app_name: str) -> Optional[int]:

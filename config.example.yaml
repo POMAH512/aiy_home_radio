@@ -83,7 +83,7 @@ web:
 # --- Аудио / PulseAudio ------------------------------------------------
 audio:
   sink: "@DEFAULT_SINK@"    # имя sink PulseAudio (или @DEFAULT_SINK@)
-  duck_level: 0             # громкость ЗВУКА MPD под TTS/бип (0 — молчит)
+  duck_level: 10            # громкость ЗВУКА MPD под TTS/бип, % (10 — «пол»: тихо, но не пропадает)
   duck_input_name: "Music Player Daemon"  # application.name sink-input MPD
   volume_min: 0
   volume_max: 100

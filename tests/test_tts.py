@@ -1361,7 +1361,7 @@ def test_synthesize_attempt_passes_explicit_socket_timeout(tmp_path, monkeypatch
     assert target.read_bytes() == b"audio"
 
 
-def test_ensure_music_volume_restores_stuck_stream(tmp_path) -> None:
+def test_repair_music_volume_restores_stuck_stream(tmp_path) -> None:
     """Поток MPD на 0% (наследие ducking) — возвращаем 100%."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
 
@@ -1381,11 +1381,11 @@ def test_ensure_music_volume_restores_stuck_stream(tmp_path) -> None:
 
     mixer = _Mixer()
     engine._mixer_port = mixer
-    assert engine.ensure_music_volume() is True
+    assert engine.repair_music_volume() is True
     assert mixer.calls == [(9, 100)]
 
 
-def test_ensure_music_volume_keeps_working_stream(tmp_path) -> None:
+def test_repair_music_volume_keeps_working_stream(tmp_path) -> None:
     """Поток уже на 100% — ничего не трогаем (лишних pactl нет)."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
 
@@ -1405,5 +1405,5 @@ def test_ensure_music_volume_keeps_working_stream(tmp_path) -> None:
 
     mixer = _Mixer()
     engine._mixer_port = mixer
-    assert engine.ensure_music_volume() is False
+    assert engine.repair_music_volume() is False
     assert mixer.calls == []
