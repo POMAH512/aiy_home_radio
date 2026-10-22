@@ -1287,23 +1287,145 @@ def test_hold_with_milestone_does_not_count_as_click() -> None:
         gesture.close()
 
 
-def test_hold_monitor_does_not_trust_is_pressed() -> None:
-    """``is_pressed=False`` во время удержания не срывает вехи (так бывает на железе)."""
+def _pin_hold_gesture(controller, clock, cap, button, click_window=10.0):
+    """Жест с явной кнопкой: монитор читает её ``is_pressed`` как страховку."""
+    def fake_sleep(_seconds: float) -> None:
+        time.sleep(0.001)
+        clock.t = min(clock.t + 0.1, float(cap))
+
+    return _gesture(
+        controller,
+        GPIOConfig(click_window=click_window),
+        clock=clock,
+        button_factory=lambda: button,
+        sleep=fake_sleep,
+    )
+
+
+def test_hold_monitor_finishes_press_by_pin_when_release_is_lost() -> None:
+    """``when_released`` потерян: пин отпущен — монитор завершает нажатие кликом."""
     controller = FakeController()
     clock = _Clock(0.0)
-    gesture = _hold_gesture(controller, clock, 2.0)
-    setattr(gesture._button, "is_pressed", False)
+    button = FakeButton(pressed=True)
+    gesture = _pin_hold_gesture(controller, clock, 2.0, button)
+    try:
+        gesture._on_press()
+        clock.t = 0.8
+        gesture._on_held()
+        button.is_pressed = False  # событие отпускания так и не придёт
+
+        assert _wait_until(lambda: gesture._click_count == 1)
+        _join_hold(gesture)
+
+        assert gesture._click_count == 1
+        assert gesture._released_seq == gesture._press_seq
+    finally:
+        gesture.close()
+    assert "toggle_source" not in controller.calls
+    assert "poweroff" not in controller.calls
+
+
+def test_hold_monitor_with_pin_still_pressed_powers_off() -> None:
+    """Пин читается нажатым всё удержание — poweroff на 30 с как раньше."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    button = FakeButton(pressed=True)
+    gesture = _pin_hold_gesture(controller, clock, 30.0, button)
+    try:
+        gesture._on_press()
+        clock.t = 0.7
+        gesture._on_held()
+
+        assert _wait_until(lambda: "poweroff" in controller.calls)
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert "poweroff" in controller.calls
+    assert gesture._click_count == 0
+
+
+def test_hold_monitor_single_unpressed_poll_is_debounce() -> None:
+    """Одиночное ``is_pressed=False`` (дребезг) не завершает нажатие."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    button = FakeButton(pressed=True)
+    sleeps = {"n": 0}
+
+    def fake_sleep(_seconds: float) -> None:
+        time.sleep(0.001)
+        clock.t = min(clock.t + 0.1, 2.0)
+        sleeps["n"] += 1
+        # Первый опрос после сна увидит False, следующий — снова True.
+        button.is_pressed = sleeps["n"] != 1
+
+    gesture = _gesture(
+        controller,
+        GPIOConfig(click_window=10.0),
+        clock=clock,
+        button_factory=lambda: button,
+        sleep=fake_sleep,
+    )
+    try:
+        gesture._on_press()
+        clock.t = 0.7
+        gesture._on_held()
+
+        assert _wait_until(lambda: "toggle_source" in controller.calls)
+        assert gesture._released_seq is None  # нажатие не завершено дребезгом
+
+        clock.t = 2.0
+        gesture._on_release()
+        _join_hold(gesture)
+    finally:
+        gesture.close()
+    assert gesture._click_count == 0
+
+
+def test_pin_finish_then_when_released_counts_one_click() -> None:
+    """Монитор и ``when_released`` оба завершили нажатие — клик ровно один."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    button = FakeButton(pressed=True)
+    gesture = _pin_hold_gesture(controller, clock, 2.0, button)
+    try:
+        gesture._on_press()
+        clock.t = 0.8
+        gesture._on_held()
+        button.is_pressed = False
+
+        assert _wait_until(lambda: gesture._click_count == 1)
+        gesture._on_release()  # запоздавшее when_released
+        _join_hold(gesture)
+
+        assert gesture._click_count == 1
+    finally:
+        gesture.close()
+
+
+def test_pin_finish_then_release_after_hold_does_not_click() -> None:
+    """Удержание с вехой: завершение монитором и отпускание не дают клика."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    button = FakeButton(pressed=True)
+    gesture = _pin_hold_gesture(controller, clock, 2.0, button)
     try:
         gesture._on_press()
         clock.t = 0.7
         gesture._on_held()
         assert _wait_until(lambda: "toggle_source" in controller.calls)
-        gesture._on_release()
+
+        button.is_pressed = False
+        assert _wait_until(
+            lambda: gesture._released_seq == gesture._press_seq
+        )
+        gesture._on_release()  # когда-нибудь придёт и оно
         _join_hold(gesture)
+
+        assert gesture._click_count == 0
     finally:
         gesture.close()
     assert "toggle_source" in controller.calls
-    assert "next" not in controller.calls
 
 
 def test_long_release_without_milestone_does_not_click() -> None:

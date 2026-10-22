@@ -219,6 +219,18 @@ class GestureController:
         if hasattr(self._button, "when_held"):
             self._button.when_held = self._on_held
 
+    def _button_pressed(self) -> bool:
+        """Читает пин кнопки как страховку от потерянного ``when_released``.
+
+        Бэкенд RPi.GPIO на Pi 3 может задерживать/терять edge отпускания, хотя
+        чтение ``is_pressed`` остаётся корректным. При ошибке чтения считаем
+        кнопку нажатой: так монитор удержания не завершит нажатие по сбою.
+        """
+        try:
+            return bool(getattr(self._button, "is_pressed", True))
+        except Exception:  # noqa: BLE001 - сбой чтения не должен ронять монитор
+            return True
+
     # --- обработчики -----------------------------------------------------
 
     def _on_press(self) -> None:
@@ -406,14 +418,29 @@ class GestureController:
         """
         source_done = False
         warn_done = False
+        unpressed_polls = 0
         while True:
             # (1) Токен поколения: отпускание или новое нажатие останавливает
             # этот монитор, даже если он проспал/застрял в speak().
             if not self._hold_token_alive(seq):
                 break
-            # (2) Все вехи — от момента нажатия.
+            # (2) Страховка от потерянного edge отпускания: RPi.GPIO может не
+            # доставить ``when_released``, но чтение пина корректно. Одиночное
+            # False — дребезг, подтверждаем двумя опросами (~0.2 с).
+            if self._button_pressed():
+                unpressed_polls = 0
+            else:
+                unpressed_polls += 1
+                if unpressed_polls >= 2:
+                    log.info(
+                        "GPIO: монитор: кнопка отпущена (по пину) — "
+                        "завершаю нажатие"
+                    )
+                    self._finish_press()
+                    break
+            # (3) Все вехи — от момента нажатия.
             elapsed = self._clock() - started
-            # (3) Выключение проверяем ПЕРВЫМ: speak() на прошлой вехе мог
+            # (4) Выключение проверяем ПЕРВЫМ: speak() на прошлой вехе мог
             # блокироваться дольше guard'а, и удержание 36 с обязано выключить.
             if elapsed >= self.config.poweroff_hold:
                 log.info("GPIO: веха %.0f с — выключение", elapsed)
@@ -424,7 +451,7 @@ class GestureController:
                 except Exception as exc:  # noqa: BLE001 - выключение не роняем
                     log.error("GPIO: poweroff не удался: %s", exc)
                 break
-            # (4) Вехи смены источника и предупреждения.
+            # (5) Вехи смены источника и предупреждения.
             if not source_done and elapsed >= self.config.source_hold_seconds:
                 source_done = True
                 with self._lock:
@@ -480,16 +507,25 @@ class GestureController:
                     self._hold_action_done = True
                     self._held = False
                 break
-            # (5) Спим шаг опроса.
+            # (6) Спим шаг опроса.
             self._sleep(_HOLD_POLL_SECONDS)
 
-    def _on_release(self) -> None:
-        """Отпускание: завершение удержания либо учёт короткого клика.
+    def _finish_press(self) -> None:
+        """Завершает текущее нажатие: удержание либо учёт клика.
+
+        Единая точка для ``when_released`` и страховки монитора по чтению пина.
+        События могут прийти оба и в любом порядке, поэтому ``_released_seq``
+        гасит повторное завершение того же поколения нажатия (иначе был бы
+        двойной клик).
 
         На удержании ничего не озвучиваем и не выключаем: все вехи отработал
-        монитор, а отпускание лишь останавливает его (и помечает поколение).
+        монитор, а завершение лишь останавливает его (и помечает поколение).
         """
         with self._lock:
+            if self._released_seq == self._press_seq:
+                # Это нажатие уже завершено (монитор или when_released успели
+                # раньше) — второй клик не начисляем.
+                return
             held = self._held
             acted = self._hold_action_done
             self._held = False
@@ -528,6 +564,10 @@ class GestureController:
             self._click_timer = threading.Timer(self.config.click_window, self._resolve_clicks)
             self._click_timer.daemon = True
             self._click_timer.start()
+
+    def _on_release(self) -> None:
+        """Отпускание кнопки: тонкий вызов :meth:`_finish_press`."""
+        self._finish_press()
 
     def _resolve_clicks(self) -> None:
         """Разбирает накопленные короткие нажатия в жест."""

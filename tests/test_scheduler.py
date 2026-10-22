@@ -328,6 +328,54 @@ def test_zero_catch_up_matches_exact_hh_mm(caplog) -> None:
     assert not [r for r in caplog.records if "пропущено" in r.getMessage()]
 
 
+# --- Scheduler: звуковые образцы не догоняются после рестарта ------------
+
+def test_sound_before_start_is_not_caught_up(caplog) -> None:
+    """Старт 10:09, звук 10:00 — не возвращается (куранты не повторяются)."""
+    entry = scheduler.ScheduleEntry("10:00", "bombombom.mp3")
+    sched = scheduler.Scheduler(
+        [entry],
+        cooldown=0.0,
+        clock=lambda: 0.0,
+        catch_up_minutes=15,
+        started_at=datetime(2026, 10, 17, 10, 9, 0),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="radio.scheduler"):
+        assert sched.poll(datetime(2026, 10, 17, 10, 9, 0)) == []
+
+    # Это не наш пропуск: WARNING о пропуске не пишем.
+    assert not [r for r in caplog.records if "пропущено" in r.getMessage()]
+
+
+def test_sound_live_fire_is_returned() -> None:
+    """Сервис работал с 09:50, опрос ровно в 10:00 — событие играется."""
+    entry = scheduler.ScheduleEntry("10:00", "bombombom.mp3")
+    sched = scheduler.Scheduler(
+        [entry],
+        cooldown=0.0,
+        clock=lambda: 0.0,
+        catch_up_minutes=15,
+        started_at=datetime(2026, 10, 17, 9, 50, 0),
+    )
+
+    assert sched.poll(datetime(2026, 10, 17, 10, 0, 0)) == [entry]
+
+
+def test_weather_before_start_is_still_caught_up() -> None:
+    """Старт 10:09, погода 10:00 — объявление по-прежнему догоняется."""
+    entry = scheduler.ScheduleEntry("10:00", "weather")
+    sched = scheduler.Scheduler(
+        [entry],
+        cooldown=0.0,
+        clock=lambda: 0.0,
+        catch_up_minutes=15,
+        started_at=datetime(2026, 10, 17, 10, 9, 0),
+    )
+
+    assert sched.poll(datetime(2026, 10, 17, 10, 9, 0)) == [entry]
+
+
 # --- config: autoplay.catch_up_minutes ----------------------------------
 
 def test_config_catch_up_minutes_default(tmp_path) -> None:
