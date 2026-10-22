@@ -768,3 +768,55 @@ def test_error_in_one_work_does_not_stop_its_loop(monkeypatch, tmp_path) -> None
 
     worker.stop()
     worker.join(timeout=5)
+
+
+def test_kick_after_stop_does_not_leave_running(monkeypatch) -> None:
+    """``kick()`` после ``stop()`` не оставляет ``running=True`` навсегда."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    worker = WaveSyncWorker(
+        _cfg(),
+        FakeWave(),
+        object(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: {"added": []},
+    )
+    worker.stop()
+
+    snapshot = worker.kick()
+
+    assert snapshot["running"] is False
+    assert worker.wait_idle(timeout=0.5)["running"] is False
+
+
+def test_start_failure_keeps_worker_restartable(monkeypatch, caplog) -> None:
+    """Сбой spawn не оставляет ``_started=True`` и не роняет вызывающего."""
+    monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
+    workers = Workers()
+    original_spawn = workers.spawn
+    attempts = {"n": 0}
+
+    def flaky_spawn(name, target, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 2:
+            raise RuntimeError("spawn сломан")
+        return original_spawn(name, target, **kwargs)
+
+    monkeypatch.setattr(workers, "spawn", flaky_spawn)
+    worker = WaveSyncWorker(
+        _cfg(),
+        FakeWave(),
+        object(),
+        fetcher_factory=RecordingFetcher,
+        tick_fn=lambda *a, **k: {"added": []},
+        workers=workers,
+    )
+
+    with caplog.at_level("ERROR"):
+        worker.start()  # не должен бросить наружу
+
+    assert "Синхронизация волны не запущена" in caplog.text
+    assert worker.snapshot()["running"] is False
+    assert worker._started is False
+
+    worker.stop()
+    worker.join(timeout=5)

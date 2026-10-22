@@ -82,3 +82,24 @@ def test_stop_all_does_not_join_current_thread() -> None:
 
     assert result["alive"] == []
     assert not thread.is_alive()
+
+
+def test_spawn_after_stop_does_not_start_thread() -> None:
+    """После stop_all новые потоки не запускаются (реестр уже закрыт)."""
+    workers = Workers()
+    workers.stop_all(timeout=0.1)
+    called = threading.Event()
+
+    thread = workers.spawn("late", called.set)
+
+    assert thread.ident is None
+    assert not called.wait(timeout=0.05)
+
+
+def test_stop_all_survives_unstarted_thread() -> None:
+    """join ещё не запущенного потока не роняет stop_all."""
+    workers = Workers()
+    thread = threading.Thread(target=lambda: None, name="idle")
+    workers._threads.append(("idle", thread))
+
+    assert workers.stop_all(timeout=0.1) == []

@@ -55,8 +55,14 @@ class Workers:
             daemon=daemon,
         )
         with self._lock:
+            if getattr(self, "_stopped", False):
+                # Реестр уже остановлен: не плодим потоки после stop_all.
+                return thread
             self._threads.append((name, thread))
-        thread.start()
+            # Стартуем под замком: stop_all не должен успеть сделать join()
+            # ещё не запущенного потока (RuntimeError: cannot join thread
+            # before it is started).
+            thread.start()
         return thread
 
     def register(self, name: str, stop: Callable[[], None]) -> None:
@@ -98,7 +104,12 @@ class Workers:
             if thread is current:
                 continue
             remaining = deadline - time.monotonic()
-            thread.join(timeout=max(0.0, remaining))
+            try:
+                thread.join(timeout=max(0.0, remaining))
+            except RuntimeError as exc:
+                # Поток мог быть зарегистрирован, но не запущен (например,
+                # stop_all пришёл раньше start).
+                log.debug("Поток %s не запущен, join пропущен: %s", name, exc)
 
         still_alive = [
             name for name, thread in threads if thread is not current and thread.is_alive()

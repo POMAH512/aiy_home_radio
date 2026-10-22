@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from types import SimpleNamespace
 from typing import Optional
@@ -334,7 +335,7 @@ def test_release_accrues_clicks_in_window() -> None:
     )
     try:
         gesture._on_press()
-        # На нажатии только вспышка, писка нет (он играет на отпускании).
+        # На нажатии вспышка (писк в этом тесте выключен).
         assert _wait_until(lambda: fake_led.on_calls == 1)
         assert "beep" not in controller.calls
         gesture._on_release()
@@ -674,8 +675,8 @@ def _hold_gesture(controller, clock, cap):
     return _gesture(controller, clock=clock, sleep=fake_sleep)
 
 
-def test_hold_before_three_seconds_does_nothing() -> None:
-    """Отпускание раньше 3 с: ни громкости, ни озвучки; писк только с нажатия."""
+def test_hold_before_source_milestone_does_nothing() -> None:
+    """Отпускание раньше 2 с: ни смены источника, ни озвучки; писк с нажатия."""
     controller = FakeController()
     clock = _Clock(0.0)
     fake_beep = FakeTone()
@@ -687,8 +688,9 @@ def test_hold_before_three_seconds_does_nothing() -> None:
     )
     try:
         gesture._on_press()
-        clock.t = 2.0
+        clock.t = 0.7
         gesture._on_held()
+        clock.t = 1.5
         gesture._on_release()
         _join_hold(gesture)
     finally:
@@ -697,12 +699,14 @@ def test_hold_before_three_seconds_does_nothing() -> None:
     assert len(fake_beep.started) == 1  # ровно один — с нажатия
 
 
-def test_hold_three_seconds_speaks_then_switches_source() -> None:
-    """3 с удержания: сначала озвучка целевого источника, затем переключение."""
+def test_hold_source_milestone_at_two_seconds_speaks_then_switches_source() -> None:
+    """2 с от нажатия: сначала озвучка целевого источника, затем переключение."""
     controller = FakeController()
     clock = _Clock(0.0)
-    gesture = _hold_gesture(controller, clock, 3.0)
+    gesture = _hold_gesture(controller, clock, 2.0)
     try:
+        gesture._on_press()
+        clock.t = 0.7
         gesture._on_held()
         assert _wait_until(lambda: "toggle_source" in controller.calls)
         gesture._on_release()
@@ -717,9 +721,11 @@ def test_hold_source_logs_speak_duration(caplog) -> None:
     """В INFO-логе вехи есть измеренная длительность озвучки."""
     controller = FakeController()
     clock = _Clock(0.0)
-    gesture = _hold_gesture(controller, clock, 3.0)
+    gesture = _hold_gesture(controller, clock, 2.0)
     try:
         with caplog.at_level(logging.INFO):
+            gesture._on_press()
+            clock.t = 0.7
             gesture._on_held()
             assert _wait_until(lambda: "toggle_source" in controller.calls)
             gesture._on_release()
@@ -736,8 +742,10 @@ def test_hold_source_speak_failure_still_switches() -> None:
     controller = FakeController()
     controller.speak_error = True
     clock = _Clock(0.0)
-    gesture = _hold_gesture(controller, clock, 3.0)
+    gesture = _hold_gesture(controller, clock, 2.0)
     try:
+        gesture._on_press()
+        clock.t = 0.7
         gesture._on_held()
         assert _wait_until(lambda: "toggle_source" in controller.calls)
         gesture._on_release()
@@ -748,12 +756,14 @@ def test_hold_source_speak_failure_still_switches() -> None:
 
 
 def test_hold_twenty_seconds_plays_prepared_warning() -> None:
-    """20 с: играет заранее подготовленный файл предупреждения."""
+    """20 с от нажатия: играет заранее подготовленный файл предупреждения."""
     controller = FakeController()
     clock = _Clock(0.0)
     gesture = _hold_gesture(controller, clock, 20.0)
     gesture._poweroff_warn_path = "/tmp/warn.mp3"
     try:
+        gesture._on_press()
+        clock.t = 0.7
         gesture._on_held()
         assert _wait_until(
             lambda: ("/tmp/warn.mp3", True) in controller.tts.played
@@ -766,13 +776,15 @@ def test_hold_twenty_seconds_plays_prepared_warning() -> None:
 
 
 def test_hold_thirty_seconds_plays_phrase_and_powers_off() -> None:
-    """30 с: «Выключение», пауза на фразу и poweroff."""
+    """30 с от нажатия: «Выключение», пауза на фразу и poweroff."""
     controller = FakeController()
     clock = _Clock(0.0)
     gesture = _hold_gesture(controller, clock, 30.0)
     gesture._poweroff_warn_path = "/tmp/warn.mp3"
     gesture._poweroff_path = "/tmp/off.mp3"
     try:
+        gesture._on_press()
+        clock.t = 0.7
         gesture._on_held()
         assert _wait_until(lambda: "poweroff" in controller.calls)
         gesture._on_release()
@@ -856,7 +868,7 @@ def test_feedback_active_window() -> None:
 
 
 def test_on_press_flashes_once_without_beep() -> None:
-    """Нажатие: только вспышка, писка нет (писк — на отпускании)."""
+    """Нажатие: вспышка; писк в этом тесте выключен."""
     controller = FakeController()
     fake_led = FakeLED()
     gesture = GestureController(
@@ -1279,9 +1291,11 @@ def test_hold_monitor_does_not_trust_is_pressed() -> None:
     """``is_pressed=False`` во время удержания не срывает вехи (так бывает на железе)."""
     controller = FakeController()
     clock = _Clock(0.0)
-    gesture = _hold_gesture(controller, clock, 3.0)
+    gesture = _hold_gesture(controller, clock, 2.0)
     setattr(gesture._button, "is_pressed", False)
     try:
+        gesture._on_press()
+        clock.t = 0.7
         gesture._on_held()
         assert _wait_until(lambda: "toggle_source" in controller.calls)
         gesture._on_release()
@@ -1308,3 +1322,124 @@ def test_long_release_without_milestone_does_not_click() -> None:
     finally:
         gesture.close()
     assert controller.calls == []
+
+
+def test_late_when_held_after_release_is_ignored() -> None:
+    """Запоздавший ``_on_held`` после тапа не запускает монитор (регресс)."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 31.0)
+    try:
+        gesture._on_press()
+        clock.t = 0.8
+        gesture._on_release()  # обычный тап: клик
+        assert gesture._click_count == 1
+
+        gesture._on_held()  # gpiozero HoldThread опоздал уже после отпускания
+        assert gesture._hold_thread is None
+
+        clock.t = 31.0
+        time.sleep(0.05)
+        assert "toggle_source" not in controller.calls
+        assert "poweroff" not in controller.calls
+        assert gesture._click_count == 1
+    finally:
+        gesture.close()
+
+
+def test_release_without_when_held_does_not_click() -> None:
+    """Долгое нажатие без ``when_held`` не кликает (held=False)."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _gesture(controller, clock=clock)
+    try:
+        gesture._on_press()
+        clock.t = 10.0
+        gesture._on_release()
+        time.sleep(0.1)
+        assert gesture._click_count == 0
+        assert controller.calls == []
+    finally:
+        gesture.close()
+
+
+def test_poweroff_at_thirty_seconds_and_no_click_after() -> None:
+    """Poweroff ровно на 30 с от нажатия; отпускание после него не даёт клика."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    gesture = _hold_gesture(controller, clock, 30.0)
+    gesture._poweroff_path = "/tmp/off.mp3"
+    try:
+        gesture._on_press()
+        clock.t = 0.7
+        gesture._on_held()
+        assert _wait_until(lambda: "poweroff" in controller.calls)
+        gesture._on_release()
+        time.sleep(0.1)
+        assert gesture._click_count == 0
+    finally:
+        gesture.close()
+    assert "poweroff" in controller.calls
+
+
+def test_second_press_during_long_speak_stops_old_monitor() -> None:
+    """Старый монитор, застрявший в ``speak()``, не трогает новое нажатие."""
+    controller = FakeController()
+    clock = _Clock(0.0)
+    speak_entered = threading.Event()
+    speak_release = threading.Event()
+
+    def blocking_speak(text) -> None:
+        controller.calls.append(("speak", text))
+        speak_entered.set()
+        speak_release.wait(timeout=5.0)
+
+    controller.speak = blocking_speak
+    gesture = _hold_gesture(controller, clock, 2.0)
+    try:
+        gesture._on_press()
+        clock.t = 0.7
+        gesture._on_held()
+        assert speak_entered.wait(timeout=2.0)
+
+        # Отпускаем и нажимаем снова, пока старый монитор ещё в speak().
+        clock.t = 2.0
+        gesture._on_release()
+        gesture._on_press()
+        clock.t = 21.0
+        speak_release.set()
+        _join_hold(gesture)
+        time.sleep(0.05)
+
+        assert "toggle_source" not in controller.calls
+        assert "poweroff" not in controller.calls
+    finally:
+        speak_release.set()
+        gesture.close()
+
+
+def test_on_press_submits_single_feedback_job_for_flash_and_beep(monkeypatch) -> None:
+    """Одна задача в очереди отклика: вспышка и писк оба случаются."""
+    controller = FakeController()
+    controller.volume = 40
+    fake_led = FakeLED()
+    fake_beep = FakeTone()
+    gesture = GestureController(
+        controller,
+        GPIOConfig(),
+        button_factory=lambda: FakeButton(),
+        led_factory=lambda: fake_led,
+        clock=lambda: 0.0,
+        sleep=lambda _s: None,
+        beep_factory=lambda: fake_beep,
+    )
+    jobs = []
+    monkeypatch.setattr(gesture, "_submit_feedback", jobs.append)
+    try:
+        gesture._on_press()
+        assert len(jobs) == 1
+        jobs[0]()
+    finally:
+        gesture.close()
+    assert fake_led.on_calls == 1 and fake_led.off_calls == 1
+    assert fake_beep.started == [80]

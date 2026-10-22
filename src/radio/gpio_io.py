@@ -8,12 +8,12 @@
 - 2 — пауза/играть (``play_pause``);
 - 3 — громкость +5 и озвучка «Громкость N» (ВВЕРХ);
 - 4 — громкость −5 и озвучка «Громкость N» (ВНИЗ);
-- удержание 3 с — смена источника и озвучка источника;
+- удержание 2 с — смена источника и озвучка источника;
 - удержание 20 с — предупреждение «Выключение через 10 секунд»;
 - удержание 30 с — «Выключение», пауза на фразу и выключение питания.
 
-На нажатие — короткая вспышка; на отпускании короткого нажатия — писк.
-Обратную связь НЕ выполняем прямо в колбэке кнопки: gpiozero/RPi.GPIO вызывают
+На нажатие — короткая вспышка и писк. Обратную связь НЕ выполняем прямо в
+колбэке кнопки: gpiozero/RPi.GPIO вызывают
 ``when_pressed``/``when_released`` в одном общем событийном потоке, поэтому
 блокирующий звук задержал бы ``when_released`` и потерял бы быстрые нажатия.
 Обратная связь уходит в отдельный демон-поток (см.
@@ -136,6 +136,12 @@ class GestureController:
         self._click_timer: Optional[threading.Timer] = None
         self._pressed_at = 0.0
         self._held = False
+        #: Поколение нажатия: ``when_held`` приходит из отдельного ``HoldThread``
+        #: и может опоздать уже после отпускания. Монитор вех сверяет номер
+        #: поколения, чтобы запоздавшее событие/старый монитор не трогали новое
+        #: нажатие и не выключали устройство.
+        self._press_seq = 0
+        self._released_seq: Optional[int] = None
         #: Дошло ли удержание до первой вехи (смена источника). Нужно, чтобы
         #: отпускание решало «клик или удержание» по факту действия, а не по
         #: факту срабатывания ``when_held``: gpiozero считает удержанием всё,
@@ -216,22 +222,26 @@ class GestureController:
     # --- обработчики -----------------------------------------------------
 
     def _on_press(self) -> None:
-        """Нажатие: окно отклика, отметка времени и метка «не удерживается».
+        """Нажатие: окно отклика, отметка времени, новое поколение и писк.
 
-        Вспышку здесь НЕ выполняем: этот колбэк идёт в единственном
-        событийном потоке gpiozero/RPi.GPIO, поэтому блокирующая обратная связь
-        задержала бы ``when_released`` и потеряла быстрые нажатия. Она уходит в
+        Вспышку и писк здесь НЕ выполняем напрямую: этот колбэк идёт в
+        единственном событийном потоке gpiozero/RPi.GPIO, поэтому блокирующая
+        обратная связь задержала бы ``when_released`` и потеряла бы быстрые
+        нажатия. Одна задача (вспышка + писк) уходит в
         :meth:`_submit_feedback` и играет в фоне.
         """
         self._set_feedback_until(self._clock() + _FEEDBACK_SECONDS)
         with self._lock:
             self._pressed_at = self._clock()
             self._held = False
-        self._submit_feedback(self._press_feedback)
+            self._press_seq += 1
+            self._released_seq = None
         # Писк — здесь, а не на отпускании: подтверждение должно совпасть со
         # вспышкой LED. Удержание тоже начинается с писка (это «кнопка
-        # услышана»), дальше по вехам идут фразы.
-        self._submit_feedback(self._play_beep)
+        # услышана»), дальше по вехам идут фразы. Одна задача, а не две: очередь
+        # вмещает один элемент и второй put вытеснил бы первый.
+        self._submit_feedback(lambda: (self._press_feedback(), self._play_beep()))
+
 
     def _press_feedback(self) -> None:
         """Короткая вспышка на нажатие (выполняется в фоне)."""
@@ -343,13 +353,24 @@ class GestureController:
             lock.release()
 
     def _on_held(self) -> None:
-        """Длинное нажатие: запускает монитор вех 3/20/30 с."""
+        """Длинное нажатие: запускает монитор вех 2/20/30 с от нажатия."""
         with self._lock:
             if self._held:
                 return
+            if self._press_seq > 0 and self._released_seq == self._press_seq:
+                # ``when_held`` приходит из отдельного HoldThread gpiozero и
+                # может опоздать уже после ``_on_release``. Это нажатие уже
+                # отпущено (и, возможно, учтено кликом) — новый монитор не нужен.
+                log.info("GPIO: запоздавший when_held после отпускания — игнор")
+                return
+            # Вехи считаем от нажатия, а не от when_held (0.7 с): иначе первая
+            # веха сдвигается на 2.7 с, а poweroff — на 30.7 с. Для нажатия,
+            # которого не было (тесты/прямой вызов), отсчёт идёт от текущего
+            # момента; ``_press_seq`` отличает t=0 от «нажатия не было».
+            started = self._pressed_at if self._press_seq > 0 else self._clock()
+            seq = self._press_seq
             self._held = True
             self._hold_action_done = False
-            started = self._clock()
         log.info(
             "GPIO: удержание взято (источник %.0f с, предупреждение %.0f с, "
             "выключение %.0f с)",
@@ -359,42 +380,51 @@ class GestureController:
         )
         thread = threading.Thread(
             target=self._hold_monitor,
-            args=(started,),
+            args=(started, seq),
             name="hold-monitor",
             daemon=True,
         )
         self._hold_thread = thread
         thread.start()
 
-    def _hold_monitor(self, started: float) -> None:
+    def _hold_token_alive(self, seq: int) -> bool:
+        """Живо ли нажатие ``seq``: не отпущено и не заменено новым нажатием."""
+        with self._lock:
+            return (
+                self._held
+                and seq == self._press_seq
+                and self._released_seq != seq
+            )
+
+    def _hold_monitor(self, started: float, seq: int) -> None:
         """Следит за удержанием и срабатывает на вехах один раз.
 
-        Отпускание сбрасывает ``_held`` (см. :meth:`_on_release`), физическое
-        отпускание тоже останавливает монитор — залипшее событие не выключит
-        устройство. На 3 с переключаем источник и озвучиваем его, на 20 с играем
-        готовое предупреждение, на 30 с — «Выключение», пауза на фразу и poweroff.
+        Отпускание сбрасывает ``_held`` (см. :meth:`_on_release`), новое нажатие
+        увеличивает ``_press_seq`` — старый монитор видит чужой токен и выходит.
+        На 2 с переключаем источник и озвучиваем его, на 20 с играем готовое
+        предупреждение, на 30 с — «Выключение», пауза на фразу и poweroff.
         """
         source_done = False
         warn_done = False
         while True:
-            with self._lock:
-                held = self._held
-            if not held:
+            # (1) Токен поколения: отпускание или новое нажатие останавливает
+            # этот монитор, даже если он проспал/застрял в speak().
+            if not self._hold_token_alive(seq):
                 break
+            # (2) Все вехи — от момента нажатия.
             elapsed = self._clock() - started
-            if elapsed > self.config.poweroff_hold + _HOLD_OVERRUN_SECONDS:
-                # Событие отпускания могло потеряться (дребезг/помеха): не
-                # выключаем устройство по ошибке и не крутим монитор вечно.
-                # Физическое отпускание ловит ``_on_release`` (он снимает
-                # ``_held``), поэтому опрашивать пин здесь не нужно — на этом
-                # железе ``is_pressed`` во время удержания бывает False.
-                log.warning(
-                    "GPIO: удержание дольше %.0f с — монитор остановлен без poweroff",
-                    self.config.poweroff_hold,
-                )
-                with self._lock:
-                    self._held = False
+            # (3) Выключение проверяем ПЕРВЫМ: speak() на прошлой вехе мог
+            # блокироваться дольше guard'а, и удержание 36 с обязано выключить.
+            if elapsed >= self.config.poweroff_hold:
+                log.info("GPIO: веха %.0f с — выключение", elapsed)
+                self._play_prepared(self._poweroff_path)
+                self._sleep(_POWEROFF_PHRASE_DELAY)
+                try:
+                    self.actions.poweroff()
+                except Exception as exc:  # noqa: BLE001 - выключение не роняем
+                    log.error("GPIO: poweroff не удался: %s", exc)
                 break
+            # (4) Вехи смены источника и предупреждения.
             if not source_done and elapsed >= self.config.source_hold_seconds:
                 source_done = True
                 with self._lock:
@@ -414,6 +444,14 @@ class GestureController:
                     except Exception as exc:  # noqa: BLE001
                         log.warning("GPIO: источник не озвучен: %s", exc)
                     speak_elapsed = time.monotonic() - speak_started
+                    # speak() блокирующий: за это время кнопку могли отпустить
+                    # или нажать снова — тогда чужой источник не переключаем.
+                    if not self._hold_token_alive(seq):
+                        log.info(
+                            "GPIO: нажатие сменилось/отпущено во время озвучки — "
+                            "источник не переключаем"
+                        )
+                        break
                 else:
                     speak_elapsed = 0.0
                 try:
@@ -429,48 +467,55 @@ class GestureController:
                 warn_done = True
                 log.info("GPIO: веха %.0f с — предупреждение", elapsed)
                 self._play_prepared(self._poweroff_warn_path)
-            if elapsed >= self.config.poweroff_hold:
-                log.info("GPIO: веха %.0f с — выключение", elapsed)
-                self._play_prepared(self._poweroff_path)
-                self._sleep(_POWEROFF_PHRASE_DELAY)
-                try:
-                    self.actions.poweroff()
-                except Exception as exc:  # noqa: BLE001 - выключение не роняем
-                    log.error("GPIO: poweroff не удался: %s", exc)
+            if elapsed > self.config.poweroff_hold + _HOLD_OVERRUN_SECONDS:
+                # Последняя страховка (почти недостижима: poweroff выше
+                # срабатывает раньше). Отпускание потерялось — не выключаем по
+                # ошибке, но и не крутим монитор вечно. ``_hold_action_done``
+                # ставим, чтобы отпускание не превратилось в клик.
+                log.warning(
+                    "GPIO: удержание дольше %.0f с — монитор остановлен без poweroff",
+                    self.config.poweroff_hold,
+                )
+                with self._lock:
+                    self._hold_action_done = True
+                    self._held = False
                 break
+            # (5) Спим шаг опроса.
             self._sleep(_HOLD_POLL_SECONDS)
 
     def _on_release(self) -> None:
         """Отпускание: завершение удержания либо учёт короткого клика.
 
         На удержании ничего не озвучиваем и не выключаем: все вехи отработал
-        монитор, а отпускание лишь останавливает его.
+        монитор, а отпускание лишь останавливает его (и помечает поколение).
         """
         with self._lock:
             held = self._held
             acted = self._hold_action_done
             self._held = False
             self._hold_action_done = False
+            self._released_seq = self._press_seq
             duration = self._clock() - self._pressed_at
 
-        if held and acted:
+        if acted:
             log.info("GPIO: удержание завершено (%.1f с)", duration)
+            return
+
+        # Долгое нажатие без вехи не должно кликнуть — иначе смена станции
+        # вместо удержания. Проверяем и при ``held=False``: ``when_held`` мог
+        # не прийти вовсе, а по длительности это всё равно удержание.
+        if duration >= self.config.source_hold_seconds:
+            log.warning(
+                "GPIO: удержание %.1f с без вехи — считаем удержанием, "
+                "без клика",
+                duration,
+            )
             return
 
         if held:
             # when_held срабатывает уже на hold_time (0.7 с), но первая веха —
             # смена источника (2 с). Нажатие, не дошедшее до вехи, — это клик:
             # иначе всё, что длится 0.7–2 с, не делает ничего.
-            if duration >= self.config.source_hold_seconds:
-                # До вехи дошли не все: монитор мог не успеть/упасть. Долгое
-                # нажатие кликнуть не должно — иначе смена станции вместо
-                # удержания. Ничего не делаем и пишем почему.
-                log.warning(
-                    "GPIO: удержание %.1f с без вехи — считаем удержанием, "
-                    "без клика",
-                    duration,
-                )
-                return
             log.info(
                 "GPIO: нажатие %.1f с — короче первой вехи, считаем кликом",
                 duration,
@@ -510,16 +555,9 @@ class GestureController:
             flashes = min(count, 3)
             self._submit_feedback(lambda: self.flash(flashes))
 
-    def _button_pressed(self) -> bool:
-        """Физически ли нажата кнопка (True, если прочитать нельзя)."""
-        try:
-            return bool(getattr(self._button, "is_pressed", True))
-        except Exception:  # noqa: BLE001 - не смогли прочитать → считаем нажатой
-            return True
-
     # --- фон обратной связи (бип/вспышки вне потока кнопки) ---------------
 
-    def _submit_feedback(self, job: Callable[[], None]) -> None:
+    def _submit_feedback(self, job: Callable[[], object]) -> None:
         """Ставит работу (бип/вспышку/озвучку) в фон, не блокируя поток кнопки.
 
         Очередь вмещает ОДНУ отложенную задачу: новый запрос вытесняет ещё не

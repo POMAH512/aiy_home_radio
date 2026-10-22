@@ -205,14 +205,21 @@ class WaveSyncWorker:
                 return
             self._started = True
 
-        self._workers.register("wave-sync", self._request_stop)
-        network = self._workers.spawn("wave-sync", self._network_loop)
-        threads = [
-            network,
-            self._workers.spawn("wave-schedule", self._schedule_loop),
-            self._workers.spawn("wave-amp", self._amp_loop),
-            self._workers.spawn("wave-maintenance", self._maintenance_loop),
-        ]
+        try:
+            self._workers.register("wave-sync", self._request_stop)
+            network = self._workers.spawn("wave-sync", self._network_loop)
+            threads = [
+                network,
+                self._workers.spawn("wave-schedule", self._schedule_loop),
+                self._workers.spawn("wave-amp", self._amp_loop),
+                self._workers.spawn("wave-maintenance", self._maintenance_loop),
+            ]
+        except Exception as exc:  # noqa: BLE001 - webapp не должен падать
+            # Раньше ``_started`` оставался True, и синк был выключен навсегда.
+            with self._lock:
+                self._started = False
+            log.error("Синхронизация волны не запущена: %s", exc)
+            return
         with self._lock:
             self._thread = network
             self._threads = threads
@@ -231,8 +238,12 @@ class WaveSyncWorker:
     def kick(self) -> Dict[str, Any]:
         """Просит немедленный такт и сразу возвращает снимок (не блокирует)."""
         self.start()
+        if self._stop.is_set():
+            # После stop() новый такт не запускаем: иначе ``_running`` остался
+            # бы True навсегда и ``wait_idle()`` без таймаута завис.
+            return self.snapshot()
         with self._lock:
-            if not self._started or self._running:
+            if not self._started or self._running or self._stop.is_set():
                 return self._snapshot_locked()
             self._running = True
             self._added = []
