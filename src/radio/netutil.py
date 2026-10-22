@@ -79,6 +79,13 @@ def call_with_timeout(fn: Callable[[], T], timeout: Optional[float]) -> T:
     Вызов идёт в отдельном daemon-потоке: если он не завершился вовремя,
     поднимается :class:`TimeoutError` и основной поток не блокируется.
     При ``timeout=None`` вызов выполняется синхронно.
+
+    ВНИМАНИЕ: поток НЕ отменяется — Python не умеет прерывать поток, застрявший
+    в сокете. Оставленный поток держит открытое соединение (SSL/SFTP/HTTP),
+    пока сам вызов не завершится ошибкой, поэтому это последний рубеж.
+    Предпочитайте таймауты на уровне клиента (``requests``/``paramiko``): они
+    и обрывают операцию, и освобождают сокет. Оставленный поток пишется в
+    журнал WARNING, чтобы утечку было видно.
     """
     if timeout is None:
         return fn()
@@ -97,6 +104,12 @@ def call_with_timeout(fn: Callable[[], T], timeout: Optional[float]) -> T:
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
+        log.warning(
+            "netutil: вызов не уложился в %.1f с; поток %s оставлен "
+            "(сокет освободится по таймауту клиента)",
+            timeout,
+            thread.name,
+        )
         raise TimeoutError(f"превышен таймаут {timeout:.0f} с")
     if "exc" in error:
         raise error["exc"]

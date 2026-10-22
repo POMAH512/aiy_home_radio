@@ -156,3 +156,16 @@ def test_retry_attempts_for_other_error_uses_all_tries(monkeypatch) -> None:
         netutil.retry(boom, attempts=5, attempts_for=attempts_for)
 
     assert calls["n"] == 5
+
+def test_call_with_timeout_logs_abandoned_thread(caplog) -> None:
+    """Оставленный поток пишется в журнал WARNING: утечку видно."""
+    import logging
+
+    def slow():
+        time.sleep(2)
+        return "поздно"
+
+    with caplog.at_level(logging.WARNING, logger="radio.netutil"):
+        with pytest.raises(TimeoutError):
+            netutil.call_with_timeout(slow, timeout=0.02)
+    assert any("оставлен" in record.getMessage() for record in caplog.records)

@@ -1337,3 +1337,25 @@ def test_stream_file_ffmpeg_error_is_only_warning(tmp_path, monkeypatch, caplog)
         assert engine.stream_file(path, _CollectWriter(), 50) is False
 
     assert any("ffmpeg завершился с ошибкой" in r.getMessage() for r in caplog.records)
+
+def test_synthesize_attempt_passes_explicit_socket_timeout(tmp_path, monkeypatch) -> None:
+    """gTTS получает явные connect/read таймауты (сокет освобождается сам)."""
+    import gtts
+
+    seen = {}
+
+    class FakeEngine:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def save(self, path) -> None:
+            Path(path).write_bytes(b"audio")
+
+    monkeypatch.setattr(gtts, "gTTS", FakeEngine)
+    engine = TTS(AudioConfig(), tmp_path, NetConfig())
+    target = tmp_path / "probe.mp3"
+    engine._synthesize_attempt("привет", "ru", target)
+
+    timeout = float(AudioConfig().speech_timeout)
+    assert seen["timeout"] == (timeout, timeout)
+    assert target.read_bytes() == b"audio"

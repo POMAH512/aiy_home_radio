@@ -485,9 +485,11 @@ class TTS:
         socket.setdefaulttimeout(timeout)
         try:
             try:
-                engine = gTTS(text=text, lang=lang, timeout=timeout)
+                # Явные connect/read таймауты: обрывает и операцию, и сокет.
+                engine = gTTS(text=text, lang=lang, timeout=(timeout, timeout))
             except TypeError:
-                # Старые версии gTTS без параметра timeout.
+                # Старая версия gTTS без параметра timeout — остаётся
+                # socket.setdefaulttimeout выше.
                 engine = gTTS(text=text, lang=lang)
             engine.save(str(tmp_path))
         finally:
