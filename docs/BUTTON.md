@@ -163,24 +163,30 @@ edge-события: нажатие 5.98 с сервис не увидел во�
    используется.
 9. Не трогать другие подсистемы в том же деплое, что и кнопку.
 
-## geoaddr → радио (реализовано 22.10.2026)
+## geoaddr → радио (упрощено 22.10.2026)
 
 - Приветствие: «… Я домашнее радио. Мой адрес: **Пенза**, 192 168 2 224»
   (город + локальный IP). Город берётся из `geo.json`, если файл есть; иначе
   называем только IP.
 - Погода: город в тексте **не называем**.
-- Источник данных: `/home/pi/geo.json` (пишет `geoaddr.py`, `--out`, атомарно;
-  exit 0 — успех, 2 — геоданные не получены, 130 — Ctrl-C). Поля: `city`,
-  `coordinates{lat,lon}`, `accuracy_m`, `address`, `providers`.
-- `src/radio/geo.py`: `read_geo`/`read_city` (терпимый разбор), `ensure_geo`
-  (subprocess `--out`), `active_geo`, `resolve_coordinates` (приоритет:
-  `geo.json` → `weather.latitude/longitude`), `GeoRefresher`.
-- `radio-web` запускает geoaddr фоновым потоком `GeoRefresher`: одна попытка
-  при старте, при неудаче — повтор каждые `retry_seconds` (60 с) до первого
-  успеха; после успеха поток выходит. `radio-gpio` не участвует.
-- Конфиг: `geo: {enabled, command, out_file, timeout, retry_seconds}` + env
-  `RADIO_GEO_*`. Приветствие `init.p7_greeting` читает `geo.json` мгновенно,
-  без запуска geoaddr и без сети.
+- **Внешнего `geoaddr.py` больше нет** (1010 строк → модуль в радио): логика
+  живёт в `src/radio/geo.py` — публичный IP → 3 провайдера (ipwho.is,
+  ip-api.com, ipinfo.io) → кластеризация 400 м → `city` + координаты +
+  `accuracy_m`/`spread_m` + `public_ip` + `timestamp`. Убраны реверс-геокодирование
+  (Nominatim/Photon), адрес, `tally`/голосование, `candidates`, `links`, `wifi`:
+  радио их никогда не читало.
+- CLI вместо симлинка: `python -m radio.geo [--out F] [--json] [--ip]`
+  (`--ip` — только публичный IP, код 0/2).
+- `radio-web`: `GeoRefresher` — одна попытка при старте, повтор каждые
+  `retry_seconds` до успеха; `radio-gpio` не участвует.
+- **Приветствие и переезд:** `city_for_greeting` сверяет текущий публичный IP с
+  `public_ip` кэша. IP тот же (в том числе после ночи выключения) — город из
+  кэша, мгновенно. IP изменился — `refresh_geo` ДО приветствия (бюджет
+  `greeting_refresh_timeout`), говорим новый город; не вышло — без города.
+  Возраст файла сам по себе не признак: ночь в том же городе не должна глушить
+  город.
+- Конфиг: `geo: {enabled, out_file, timeout, retry_seconds,
+  greeting_refresh_timeout}` + env `RADIO_GEO_*` (без `COMMAND`).
 
 ## Реализовано 22.10.2026, 13:00–13:05: опрос пина вместо edge-событий
 

@@ -183,7 +183,7 @@ def test_announce_weather_speaks_once(tmp_path, monkeypatch) -> None:
     controller = app.extensions["radio"]
     spoken = []
     monkeypatch.setattr(controller, "speak", spoken.append)
-    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Солнечно, +20")
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg, coordinates=None: "Солнечно, +20")
     monkeypatch.setattr(
         webapp_mod,
         "get_holiday_text",
@@ -308,7 +308,7 @@ def test_weather_geo_disabled_uses_config_coordinates(tmp_path, monkeypatch) -> 
     cfg.geo.out_file = _write_geo(tmp_path / "geo.json")
     cfg.weather.latitude = 55.75
     cfg.weather.longitude = 37.62
-    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Ясно, +20")
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg, coordinates=None: "Ясно, +20")
 
     response = app.test_client().get("/api/weather")
 
@@ -326,7 +326,7 @@ def test_weather_without_any_coordinates_omits_field(tmp_path, monkeypatch) -> N
     """Ни geo.json, ни конфига: поле coordinates отсутствует, ответ 200."""
     app, cfg = _app_cfg(tmp_path)
     cfg.geo.out_file = tmp_path / "nope.json"
-    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Без данных")
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg, coordinates=None: "Без данных")
 
     response = app.test_client().get("/api/weather")
 
@@ -348,7 +348,7 @@ def test_weather_survives_broken_or_empty_geo(
     cfg.geo.out_file = geo_file
     cfg.weather.latitude = 55.75
     cfg.weather.longitude = 37.62
-    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Облачно")
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg, coordinates=None: "Облачно")
 
     response = app.test_client().get("/api/weather")
 
@@ -373,7 +373,7 @@ def test_weather_empty_geo_object_keeps_fallback_coordinates(
     cfg.geo.out_file.write_text("{}", encoding="utf-8")
     cfg.weather.latitude = 55.75
     cfg.weather.longitude = 37.62
-    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg: "Ветрено")
+    monkeypatch.setattr(webapp_mod, "get_weather_text", lambda cfg, coordinates=None: "Ветрено")
 
     response = app.test_client().get("/api/weather")
 

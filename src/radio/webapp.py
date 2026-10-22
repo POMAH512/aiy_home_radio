@@ -43,7 +43,7 @@ from . import stations as station_catalog
 from .autoplay import Autoplay, set_user_paused
 from .config import Config, load_config
 from .control import SOURCE_PLAYLIST, SOURCE_RADIO, RadioController
-from .geo import GeoRefresher, active_geo, resolve_coordinates
+from .geo import GeoRefresher, active_geo
 from .holidays import get_holiday_text
 from .mpdctl import MPDBusyError
 from .order import (
@@ -488,8 +488,10 @@ def _register_api_system(
 
     @app.get("/api/weather")
     def api_weather() -> Any:
-        payload: Dict[str, Any] = {"text": get_weather_text(cfg)}
+        # geo.json читаем ОДИН раз: и для города, и для координат.
         geo = active_geo(cfg)
+        payload: Dict[str, Any] = {}
+        coordinates = None
         if geo is not None:
             if geo.city:
                 payload["city"] = geo.city
@@ -497,12 +499,21 @@ def _register_api_system(
                 payload["accuracy_m"] = geo.accuracy_m
             if geo.age_s is not None:
                 payload["age_s"] = round(geo.age_s)
-        coordinates = resolve_coordinates(cfg)
+            if geo.lat is not None and geo.lon is not None:
+                coordinates = (geo.lat, geo.lon)
+                payload["source"] = "geo"
+        if coordinates is None:
+            weather_cfg = getattr(cfg, "weather", None)
+            if (
+                weather_cfg is not None
+                and weather_cfg.latitude is not None
+                and weather_cfg.longitude is not None
+            ):
+                coordinates = (weather_cfg.latitude, weather_cfg.longitude)
+                payload["source"] = "config"
+        payload["text"] = get_weather_text(cfg, coordinates=coordinates)
         if coordinates is not None:
-            payload["coordinates"] = {
-                "lat": coordinates[0],
-                "lon": coordinates[1],
-            }
+            payload["coordinates"] = {"lat": coordinates[0], "lon": coordinates[1]}
         return _ok(**payload)
 
     @app.get("/api/holidays")

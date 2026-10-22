@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Optional, Tuple
 
 from .config import Config, WeatherConfig
 from .geo import resolve_coordinates
@@ -362,13 +362,19 @@ def format_weather(data: dict[str, Any] | None) -> str:
     )
 
 
-def get_weather_text(cfg: Config, session: Any = None) -> str:
-    """Полная фраза о погоде для озвучки.
+def get_weather_text(
+    cfg: Config,
+    session: Any = None,
+    coordinates: Optional[Tuple[float, float]] = None,
+) -> str:
+    """Готовый текст о погоде для озвучки.
 
-    Координаты: ``geo.json`` (автоопределение по IP), затем
-    ``weather.latitude/longitude`` из конфига.
+    ``coordinates`` — уже разрешённые координаты (``geo.json`` → конфиг).
+    Если не переданы, разрешаются здесь; веб-обработчик передаёт их, чтобы
+    не читать ``geo.json`` дважды на один запрос.
     """
-    coordinates = resolve_coordinates(cfg)
+    if coordinates is None:
+        coordinates = resolve_coordinates(cfg)
     return format_weather(
         fetch_weather(cfg.weather, session=session, coordinates=coordinates)
     )

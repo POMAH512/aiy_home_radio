@@ -69,10 +69,10 @@ weather:
 # geo.json приоритетнее weather.latitude/longitude.
 geo:
   enabled: true
-  command: "/usr/local/bin/geoaddr"   # к команде добавляется --out <out_file>
-  out_file: "/home/pi/geo.json"
-  timeout: 60.0             # предел одной попытки, сек
-  retry_seconds: 60.0       # пауза между неудачными попытками, сек
+  out_file: "/home/pi/geo.json"   # кэш: пишет радио, читают погода и приветствие
+  timeout: 12.0             # таймаут одного HTTP-запроса к провайдеру, сек
+  retry_seconds: 60.0       # пауза между неудачными попытками в фоне, сек
+  greeting_refresh_timeout: 25.0  # бюджет обновления перед приветствием при смене IP
 
 # --- Веб-интерфейс -----------------------------------------------------
 web:

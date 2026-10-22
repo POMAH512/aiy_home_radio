@@ -120,21 +120,22 @@ class WeatherConfig:
 
 @dataclass
 class GeoConfig:
-    """Геоданные устройства (geoaddr → ``geo.json``).
+    """Геоданные устройства: город и координаты по публичному IP.
 
-    Координаты и город определяются по публичному IP; файл обновляет фоновый
-    поток radio-web. ``geo.json`` приоритетнее ``weather.latitude/longitude``.
+    Определяются в процессе радио (``radio.geo``, без внешнего скрипта);
+    ``geo.json`` — кэш, который пишет ``radio-web`` и читает ``radio-init``
+    перед приветствием. ``geo.json`` приоритетнее ``weather.latitude/longitude``.
     """
 
     enabled: bool = True
-    #: Команда geoaddr; к ней добавляется ``--out <out_file>``.
-    command: str = "/usr/local/bin/geoaddr"
-    #: Куда geoaddr пишет результат (контракт с внешним скриптом).
+    #: Путь кэша: пишет радио, читают погода и приветствие.
     out_file: Path = Path("/home/pi/geo.json")
-    #: Предел выполнения одной попытки, сек.
-    timeout: float = 60.0
+    #: Таймаут одного HTTP-запроса к провайдеру, сек.
+    timeout: float = 12.0
     #: Пауза между неудачными попытками в фоне, сек.
     retry_seconds: float = 60.0
+    #: Бюджет обновления гео перед приветствием при смене публичного IP, сек.
+    greeting_refresh_timeout: float = 25.0
 
 
 @dataclass
@@ -456,14 +457,16 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
     geo_data = data.get("geo") or {}
     cfg.geo = GeoConfig(
         enabled=_as_bool(geo_data.get("enabled"), True),
-        command=_as_optional_str(geo_data.get("command"))
-        or "/usr/local/bin/geoaddr",
         out_file=_resolve_path(
             geo_data.get("out_file", "/home/pi/geo.json"), root
         ),
-        timeout=max(1.0, float(geo_data.get("timeout", 60.0))),
+        timeout=max(1.0, float(geo_data.get("timeout", 12.0))),
         retry_seconds=max(
             1.0, float(geo_data.get("retry_seconds", 60.0))
+        ),
+        greeting_refresh_timeout=max(
+            1.0,
+            float(geo_data.get("greeting_refresh_timeout", 25.0)),
         ),
     )
 
@@ -709,11 +712,9 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     if get("RADIO_WEATHER_LONGITUDE"):
         cfg.weather.longitude = float(get("RADIO_WEATHER_LONGITUDE"))
 
-    # Геоданные (geoaddr): город и координаты из geo.json
+    # Геоданные: город и координаты из geo.json
     if get("RADIO_GEO_ENABLED"):
         cfg.geo.enabled = _as_bool(get("RADIO_GEO_ENABLED"), cfg.geo.enabled)
-    if get("RADIO_GEO_COMMAND"):
-        cfg.geo.command = get("RADIO_GEO_COMMAND")
     geo_out = _env_path("RADIO_GEO_OUT_FILE")
     if geo_out is not None:
         cfg.geo.out_file = geo_out

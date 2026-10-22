@@ -232,7 +232,7 @@ voiceHAT DAC:  48000 Hz, S32_LE
 | `wave_worker` | `WaveSyncWorker` — четыре фоновых цикла (`wave-schedule`, `wave-sync`, `wave-amp`, `wave-maintenance`) через `Workers`; расписание/история, сетевой добор, страховка усилителя и consume разведены по своим периодам; ленивая загрузка расписания; `kick`/`snapshot`/`wait_idle`. |
 | `tts` | Синтез gTTS с кешем по sha256 и robust-плеер (``ffmpeg`` → PulseAudio по умолчанию; цепочка `volume → aresample=48000 → areverse/afade → apad=pad_len`) + PulseAudio-ducking sink-входа MPD. |
 | `weather` | Погода через wttr.in и rule-based фраза о погоде/одежде (`get_weather_text`). |
-| `geo` | Геоданные из `geo.json` (geoaddr): `read_geo`/`read_city`, `ensure_geo` (subprocess `--out`), `resolve_coordinates` (geo.json → `weather.latitude/longitude`), `GeoRefresher` — фоновое обновление в `radio-web`. |
+| `geo` | Геоданные в процессе радио (внешнего `geoaddr` нет): `detect_public_ip`, `query_providers` (ipwho.is / ip-api.com / ipinfo.io), `build_clusters` + `accuracy_stats`, `refresh_geo` (пишет `geo.json`), `resolve_coordinates` (geo.json → `weather.latitude/longitude`), `city_for_greeting` (смена IP → обновление до приветствия), `GeoRefresher` (фон в `radio-web`). CLI: `python -m radio.geo`. |
 | `holidays` | Праздники/дни рождения/Пасха: разбор файлов и `get_holiday_text` («Сегодня/Завтра …»). |
 | `scheduler` | Расписание: `parse_schedule` (`schedule.txt`), `resolve_sound` (образец в `sounds_dir`), `Scheduler.poll` (совпадение `HH:MM`, дедуп раз в сутки, кулдаун). |
 | `amp` | Best-effort управление усилителем voiceHAT: поиск ALSA-карты voiceHAT ПО ИМЕНИ (`card_index_by_name`), чтение/установка GPIO16, форсирование PCM STOP→START, `ensure_amp`. |

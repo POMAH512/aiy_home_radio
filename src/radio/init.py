@@ -52,7 +52,7 @@ from .audio.pacat import resolve_player
 from .audio.session import AudioSession, NullPauser
 from .autoplay import set_user_paused
 from .config import Config, load_config
-from .geo import read_city
+from .geo import city_for_greeting
 from .logsetup import setup_logging
 from .tts import TTS, TTSError
 
@@ -975,19 +975,17 @@ class InitRunner:
         return max(0, min(100, mpd_volume + headroom))
 
     def _geo_city(self) -> Optional[str]:
-        """Город из ``geo.json`` без ожидания сети.
+        """Город для приветствия: кэш, а при смене публичного IP — свежий.
 
-        ``radio-init`` стартует раньше ``radio-web`` (где живёт фоновое
-        обновление), поэтому здесь используется то, что уже лежит на диске
-        (обычно данные прошлой загрузки). Нет файла — приветствие без города.
+        Возраст кэша сам по себе не признак устаревания: устройство может
+        стоять выключенным ночь в том же городе. Признак переезда — смена
+        публичного IP; тогда гео обновляется ДО приветствия (вариант B).
+        Нет сети или IP не изменился — говорим кэшированный город мгновенно.
         """
-        geo_cfg = getattr(self.cfg, "geo", None)
-        if geo_cfg is None or not getattr(geo_cfg, "enabled", True):
-            return None
         try:
-            return read_city(geo_cfg.out_file)
+            return city_for_greeting(self.cfg)
         except Exception as exc:  # noqa: BLE001 - город не критичен для загрузки
-            log.debug("init: город не прочитан: %s", exc)
+            log.debug("init: город не определён: %s", exc)
             return None
 
     def _greeting_done(self) -> Dict[str, bool]:

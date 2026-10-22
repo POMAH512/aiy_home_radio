@@ -308,48 +308,46 @@ def test_autoplay_intervals_from_yaml_and_env(tmp_path, monkeypatch) -> None:
 
 
 def test_geo_defaults(tmp_path) -> None:
-    """Геоданные включены по умолчанию и указывают на geoaddr/geo.json."""
+    """Дефолты геоданных: свои провайдеры в процессе, кэш geo.json."""
     cfg = load_config(tmp_path / "нет.yaml")
     assert cfg.geo.enabled is True
-    assert cfg.geo.command == "/usr/local/bin/geoaddr"
-    # На Windows пути без диска не абсолютны — сверяем хвост, а не литерал.
+    # На Windows этот путь не существует - сверяем хвост, а не корень.
     assert str(cfg.geo.out_file).replace("\\", "/").endswith("home/pi/geo.json")
-    assert cfg.geo.timeout == 60.0
+    assert cfg.geo.timeout == 12.0
     assert cfg.geo.retry_seconds == 60.0
+    assert cfg.geo.greeting_refresh_timeout == 25.0
 
 
 def test_geo_from_yaml(tmp_path) -> None:
-    """Секция geo читается из yaml; относительный путь — от корня проекта."""
+    """Секция geo читается из yaml; относительный путь - от корня проекта."""
     path = tmp_path / "config.yaml"
     path.write_text(
         "geo:\n"
         "  enabled: false\n"
-        "  command: /opt/geo.sh\n"
         "  out_file: geo.json\n"
         "  timeout: 12\n"
-        "  retry_seconds: 5\n",
+        "  retry_seconds: 5\n"
+        "  greeting_refresh_timeout: 8\n",
         encoding="utf-8",
     )
     cfg = load_config(path)
     assert cfg.geo.enabled is False
-    assert cfg.geo.command == "/opt/geo.sh"
     assert cfg.geo.out_file == PROJECT_ROOT / "geo.json"
     assert cfg.geo.timeout == 12.0
     assert cfg.geo.retry_seconds == 5.0
+    assert cfg.geo.greeting_refresh_timeout == 8.0
 
 
 def test_geo_env_overrides(tmp_path, monkeypatch) -> None:
-    """Переменные RADIO_GEO_* важнее yaml."""
+    """Переменные RADIO_GEO_* сильнее yaml."""
     path = tmp_path / "config.yaml"
     path.write_text("geo:\n  enabled: false\n", encoding="utf-8")
     monkeypatch.setenv("RADIO_GEO_ENABLED", "true")
-    monkeypatch.setenv("RADIO_GEO_COMMAND", "/usr/bin/geoaddr")
     monkeypatch.setenv("RADIO_GEO_OUT_FILE", str(tmp_path / "env_geo.json"))
     monkeypatch.setenv("RADIO_GEO_TIMEOUT", "30")
     monkeypatch.setenv("RADIO_GEO_RETRY_SECONDS", "7")
     cfg = load_config(path)
     assert cfg.geo.enabled is True
-    assert cfg.geo.command == "/usr/bin/geoaddr"
     assert cfg.geo.out_file == tmp_path / "env_geo.json"
     assert cfg.geo.timeout == 30.0
     assert cfg.geo.retry_seconds == 7.0
