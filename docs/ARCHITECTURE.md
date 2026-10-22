@@ -45,7 +45,7 @@ HTTP-запроса**. Их делают долгоживущие фоновые
 | `radio-web.service` | simple | Flask-веб-интерфейс и API (`python -m radio.webapp`) + фоновый `WaveSyncWorker`. `After=network-online.target radio-mpd.service radio-init.service`; `Restart=on-failure`. |
 | `radio-audio-init.service` | oneshot | Аудио-инициализация (`python -m radio.init --stage audio`): карта voiceHAT ПО ИМЕНИ (не `card0`), реальный sink (не `auto_null`), усилитель GPIO16. `After=sound.target pulseaudio.service`, **`Before=radio-mpd.service`**, `RemainAfterExit=yes`. |
 | `radio-init.service` | oneshot | Полная инициализация (`python -m radio.init`): MPD, политика громкости, проверка звуковой цепочки (тест-сигнал), приветствие (джингл → речь → джингл). `After=radio-mpd.service radio-audio-init.service network-online.target pulseaudio.service`, **`Before=radio-web.service`**, `TimeoutStartSec=180`, `RemainAfterExit=yes`. |
-| `radio-gpio.service` | simple | Кнопка и LED на GPIO (`python -m radio.gpio_io`): жесты (play/pause, next, источник, громкость по удержанию, выключение удержанием 30 с) и индикация состояния. `After=radio-mpd.service radio-init.service`, `Wants=radio-mpd.service`, `Restart=on-failure`, `RestartSec=5`. При `gpio.enabled=false` не трогает GPIO. |
+| `radio-gpio.service` | simple | Кнопка и LED на GPIO (`python -m radio.gpio_io`): жесты (1/2/3/4 клика — next, play/pause, громкость ±5; удержание 2/20/30 с — источник, предупреждение, выключение) и индикация состояния. `After=radio-mpd.service radio-init.service`, `Wants=radio-mpd.service`, `Restart=on-failure`, `RestartSec=5`. При `gpio.enabled=false` не трогает GPIO. |
 
 ### Системные (system)
 
@@ -232,6 +232,7 @@ voiceHAT DAC:  48000 Hz, S32_LE
 | `wave_worker` | `WaveSyncWorker` — четыре фоновых цикла (`wave-schedule`, `wave-sync`, `wave-amp`, `wave-maintenance`) через `Workers`; расписание/история, сетевой добор, страховка усилителя и consume разведены по своим периодам; ленивая загрузка расписания; `kick`/`snapshot`/`wait_idle`. |
 | `tts` | Синтез gTTS с кешем по sha256 и robust-плеер (``ffmpeg`` → PulseAudio по умолчанию; цепочка `volume → aresample=48000 → areverse/afade → apad=pad_len`) + PulseAudio-ducking sink-входа MPD. |
 | `weather` | Погода через wttr.in и rule-based фраза о погоде/одежде (`get_weather_text`). |
+| `geo` | Геоданные из `geo.json` (geoaddr): `read_geo`/`read_city`, `ensure_geo` (subprocess `--out`), `resolve_coordinates` (geo.json → `weather.latitude/longitude`), `GeoRefresher` — фоновое обновление в `radio-web`. |
 | `holidays` | Праздники/дни рождения/Пасха: разбор файлов и `get_holiday_text` («Сегодня/Завтра …»). |
 | `scheduler` | Расписание: `parse_schedule` (`schedule.txt`), `resolve_sound` (образец в `sounds_dir`), `Scheduler.poll` (совпадение `HH:MM`, дедуп раз в сутки, кулдаун). |
 | `amp` | Best-effort управление усилителем voiceHAT: поиск ALSA-карты voiceHAT ПО ИМЕНИ (`card_index_by_name`), чтение/установка GPIO16, форсирование PCM STOP→START, `ensure_amp`. |
@@ -240,7 +241,7 @@ voiceHAT DAC:  48000 Hz, S32_LE
 | `boot` | Тонкая совместимость: `python -m radio.boot` → `radio.init.main` (логика в `init`). |
 | `stations` | Каталог радиостанций: загрузка из `stations.txt`/встроенного списка, поиск `by_id`/`by_url`, сосед `neighbour`, жанры. |
 | `playlist` | Локальная музыка «Моего плейлиста»: список/добавление/удаление, `exists`, `add_bytes` (загрузка файла), ошибка `PlaylistError`. |
-| `gpio_io` | Кнопка на GPIO: `GestureController` (1/2/3 клика → play/pause, next, источник; удержание → громкость; ≥30 с → выключение), общий `LED` для обратной связи, `make_state_provider` (состояние → имя для LED) и точка входа сервиса `run()` (`python -m radio.gpio_io`). |
+| `gpio_io` | Кнопка на GPIO: `GestureController` (опрос пина `_watch_pin`, 1/2/3/4 клика → next, play/pause, громкость ±5; удержание 2/20/30 с → источник, предупреждение, выключение), общий `LED` для обратной связи, `make_state_provider` (состояние → имя для LED) и точка входа сервиса `run()` (`python -m radio.gpio_io`). |
 | `led` | Индикация: `PATTERNS`/`pattern_for` (состояние → шаблон) и `LedIndicator` — фоновый поток, переутверждающий состояние каждый тик. |
 
 Дополнительно: `library` (история/`known.json`), `wave_store`, `netutil` —
