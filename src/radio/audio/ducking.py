@@ -196,13 +196,33 @@ class SharedDuck:
             return
         current = self._read_volume(sink)
         if current is None:
-            if self._sink_gone():
+            # Поток MPD пересоздан (пауза/смена трека/рестарт): индекс мёртв.
+            # Восстанавливаем в НОВЫЙ поток — иначе он унаследует 0% из
+            # module-stream-restore и музыка будет играть в тишину.
+            fresh = self._find_sink()
+            if fresh is None:
                 log.info(
-                    "Ducking: sink-input #%s исчез — восстанавливать нечего",
+                    "Ducking: sink-input #%s исчез - восстанавливать нечего",
                     sink,
                 )
                 return
-        elif int(current) != self._level and int(current) != int(original):
+            if fresh != sink:
+                log.info(
+                    "Ducking: sink-input #%s пересоздан как #%s - "
+                    "восстанавливаю громкость в новый",
+                    sink,
+                    fresh,
+                )
+            sink = fresh
+            current = self._read_volume(sink)
+            if current is None:
+                log.warning(
+                    "Ducking: не удалось прочитать громкость нового "
+                    "sink-input #%s",
+                    sink,
+                )
+                return
+        if int(current) != self._level and int(current) != int(original):
             log.info(
                 "Ducking: громкость уже изменена во время объявления (%s) — "
                 "восстановление пропущено",
@@ -235,12 +255,20 @@ class SharedDuck:
             return False
 
     def _sink_gone(self) -> bool:
-        """Исчез ли sink-input. Неудачный поиск не считаем исчезновением."""
+        """Исчез ли sink-input. Ошибка проверки не считается исчезновением."""
         try:
             return self._mixer.find_sink_input() is None
         except Exception as exc:  # noqa: BLE001 - проверка не критична
             log.debug("Ducking: не удалось перепроверить sink-input: %s", exc)
             return False
+
+    def _find_sink(self) -> Optional[int]:
+        """Текущий sink-input MPD (``None`` — нет или ошибка PulseAudio)."""
+        try:
+            return self._mixer.find_sink_input()
+        except Exception as exc:  # noqa: BLE001 - проверка не критична
+            log.debug("Ducking: не удалось найти sink-input: %s", exc)
+            return None
 
     def _verify_restore(self, sink: int, expected: int) -> None:
         """Проверяет, что громкость реально вернулась, и повторяет попытку.

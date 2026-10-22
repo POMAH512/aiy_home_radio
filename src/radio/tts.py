@@ -892,6 +892,37 @@ class TTS:
         """Устанавливает громкость sink-input в процентах (0..150)."""
         self._mixer_port.set_volume(index, percent)
 
+    def ensure_music_volume(self, desired: int = 100) -> bool:
+        """Возвращает громкость потока MPD, если она «залипла» на 0%.
+
+        PulseAudio (``module-stream-restore``) запоминает громкость sink-input.
+        Ducking на время объявления ставит 0; если поток MPD в этот момент
+        пересоздан (пауза/смена трека/рестарт), восстановление уходит в мёртвый
+        индекс, а новый поток наследует 0% — музыка «играет» в тишину
+        (``mpc volume`` при этом показывает своё). Вызывается после старта
+        воспроизведения: один ``pactl list``, дёшево.
+
+        :returns: ``True``, если громкость была исправлена.
+        """
+        try:
+            sink = self._mixer_port.find_sink_input()
+            if sink is None:
+                return False
+            current = self._mixer_port.get_volume(sink)
+            if current is None or int(current) > 0:
+                return False
+            log.warning(
+                "TTS: громкость потока MPD была 0%% (sink-input #%s) — "
+                "вернул %d%%",
+                sink,
+                desired,
+            )
+            self._mixer_port.set_volume(sink, int(desired))
+            return True
+        except Exception as exc:  # noqa: BLE001 - проверка не должна ломать звук
+            log.debug("TTS: не удалось проверить громкость потока MPD: %s", exc)
+            return False
+
     def ducked(self):
         """Публичный контекст общего приглушения (писк поверх эфира)."""
         return self._ducked()

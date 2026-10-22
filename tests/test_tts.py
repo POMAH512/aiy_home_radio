@@ -1359,3 +1359,51 @@ def test_synthesize_attempt_passes_explicit_socket_timeout(tmp_path, monkeypatch
     timeout = float(AudioConfig().speech_timeout)
     assert seen["timeout"] == (timeout, timeout)
     assert target.read_bytes() == b"audio"
+
+
+def test_ensure_music_volume_restores_stuck_stream(tmp_path) -> None:
+    """Поток MPD на 0% (наследие ducking) — возвращаем 100%."""
+    engine = TTS(AudioConfig(), tmp_path, NetConfig())
+
+    class _Mixer:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def find_sink_input(self):
+            return 9
+
+        def get_volume(self, index):
+            return 0
+
+        def set_volume(self, index, percent):
+            self.calls.append((index, percent))
+            return True
+
+    mixer = _Mixer()
+    engine._mixer_port = mixer
+    assert engine.ensure_music_volume() is True
+    assert mixer.calls == [(9, 100)]
+
+
+def test_ensure_music_volume_keeps_working_stream(tmp_path) -> None:
+    """Поток уже на 100% — ничего не трогаем (лишних pactl нет)."""
+    engine = TTS(AudioConfig(), tmp_path, NetConfig())
+
+    class _Mixer:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def find_sink_input(self):
+            return 9
+
+        def get_volume(self, index):
+            return 100
+
+        def set_volume(self, index, percent):
+            self.calls.append((index, percent))
+            return True
+
+    mixer = _Mixer()
+    engine._mixer_port = mixer
+    assert engine.ensure_music_volume() is False
+    assert mixer.calls == []

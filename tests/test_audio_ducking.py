@@ -370,3 +370,37 @@ def test_restore_mismatch_after_retry_logs_actual(caplog) -> None:
     warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
     assert any("после повтора" in rec.message for rec in warnings)
     assert any("фактическая 0" in rec.message for rec in warnings)
+
+
+class _RecreatedMixer:
+    """Поток MPD пересоздан: старый индекс мёртв, новый унаследовал 0%."""
+
+    def __init__(self) -> None:
+        self.sink = 7
+        self.volumes = {7: 100}
+        self.set_calls: list = []
+
+    def find_sink_input(self):
+        return self.sink
+
+    def get_volume(self, index: int):
+        return self.volumes.get(index)
+
+    def set_volume(self, index: int, percent: int) -> bool:
+        self.set_calls.append((index, percent))
+        self.volumes[index] = percent
+        return True
+
+
+def test_unduck_restores_into_recreated_sink_input() -> None:
+    """Старый поток исчез — громкость возвращается в новый, а не в мёртвый."""
+    mixer = _RecreatedMixer()
+
+    with SharedDuck(mixer, 0):
+        assert mixer.set_calls == [(7, 0)]
+        # MPD пересоздал поток: индекс 8, громкость унаследована из duck (0%).
+        mixer.sink = 8
+        mixer.volumes = {8: 0}
+
+    assert mixer.set_calls == [(7, 0), (8, 100)]
+    assert mixer.volumes[8] == 100
