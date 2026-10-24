@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from radio.config import NetConfig, YoutubotConfig
-from radio.yt_fetcher import YtFetcher
+from radio.yt_fetcher import YtFetcher, normalize_title
 
 
 class FakeSFTP:
@@ -230,5 +230,67 @@ def test_request_pending_network_error_still_retries(monkeypatch) -> None:
 
     assert fetcher.request_pending() is False
     assert len(calls) == 3  # все попытки израсходованы
+
+
+# --- каноническая нормализация названий (паритет с сервером youtubot) ------
+#
+# Ключ ``normalize_title`` — общий с сервером (``youtubot/library.py``):
+# по нему сервер понимает ``known.txt``. Любое расхождение = «сервер не узнаёт
+# трек и качает его повторно». Кейсы ниже — реальные имена из библиотеки
+# (замер 24.10.2026: 21 трек из 341 сервер не узнавал).
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        # Шумные скобки удаляются целиком (поведение не изменилось).
+        ("Kino - Gruppa Krovi (Official Video)", "kino gruppa krovi"),
+        ("Песня [Live 2019]", "песня"),
+        # Значимая скобка СОХРАНЯЕТСЯ — иначе дедуп разъезжается с сервером.
+        ("Песня (Remix)", "песня remix"),
+        (
+            "Tiësto - In My Memory (DJ Vegas Remix) ｜ Mohib Beats",
+            "tiësto in my memory dj vegas remix mohib beats",
+        ),
+        (
+            "SEVILLE (ARTIK & ASTI) - БРИЛЛИАНТ (Official Visualizer 2026)",
+            "seville artik asti бриллиант visualizer",
+        ),
+        (
+            "Armin Van Buuren - Fine Without You (Amelie Tens Remix) - "
+            "Armin Van Buuren Meets Amelie Tens",
+            "armin van buuren fine without you amelie tens remix "
+            "armin van buuren meets amelie tens",
+        ),
+        # Скобка в середине: обе части названия остаются.
+        ("A (B) C", "a b c"),
+        # Подчёркивание — разделитель слов (сервер делает так же).
+        ("Clean_Name", "clean name"),
+        # Хвост после •/@ обрезается.
+        ("Artik & Asti - Грустный дэнс • Official", "artik asti грустный дэнс"),
+        # Числа и длительности в скобках — шум.
+        ("Song (3:45)", "song"),
+        # Год вне скобок — шум.
+        ("HammAli & Navai - Ноты (2018)", "hammali navai ноты"),
+        # Непустой результат даже из чистого шума: пустой ключ ломает дедуп.
+        ("Official Video", "official video"),
+        ("", ""),
+    ],
+)
+def test_normalize_title_matches_server_canon(title: str, expected: str) -> None:
+    """Канон совпадает с сервером посимвольно (иначе сервер не узнаёт трек)."""
+    assert normalize_title(title) == expected
+
+
+def test_normalize_title_never_empty_for_non_empty_input() -> None:
+    """Вход с буквами/цифрами не должен давать пустой ключ (``"" in n`` истинно)."""
+    for title in ("HD", "4K", "Official Video (Premiere 2025)"):
+        assert normalize_title(title) != ""
+
+
+def test_normalize_title_emoji_only_is_empty_like_server() -> None:
+    """Только эмодзи → пустой ключ (так же на сервере); клиент такие не пишет."""
+    assert normalize_title("🔥") == ""
+
 
 

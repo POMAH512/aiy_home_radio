@@ -47,8 +47,10 @@ MIN_AUDIO_SIZE = 10 * 1024
 _ERROR_MARKERS = ("🚫", "не найдено", "not found")
 
 _YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+_NUMBER_RE = re.compile(r"\d+")
+_DURATION_RE = re.compile(r"\d+:\d+")
 _BRACKET_RE = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
-_NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
+_NON_WORD_RE = re.compile(r"[^\w\s]", re.UNICODE)
 _SPACES_RE = re.compile(r"\s+")
 
 #: Шумовые основы из названий YouTube (совпадение по префиксу).
@@ -82,26 +84,83 @@ _NOISE_EXACT = frozenset({"hd", "hq", "4k", "ft", "re", "rec", "mv"})
 _YEAR_WORDS = frozenset({"год", "года", "году", "годов", "годы", "г", "гг", "лет"})
 
 
-def normalize_title(title: str) -> str:
-    """Нормализует название трека (нижний регистр, без шума и скобок)."""
-    text = (title or "").lower()
-    text = _BRACKET_RE.sub(" ", text)
-    for separator in ("•", "@"):
-        if separator in text:
-            text = text.split(separator, 1)[0]
-    text = _NON_WORD_RE.sub(" ", text)
+def _matches_noise_word(token: str) -> bool:
+    """Токен — шумовое слово из существующих списков (точное/основа/слово-год)."""
+    return (
+        token in _NOISE_EXACT
+        or token in _YEAR_WORDS
+        or any(token.startswith(stem) for stem in _NOISE_STEMS)
+    )
 
-    tokens = []
+
+def _is_noise_token(token: str) -> bool:
+    """Шумен ли токен внутри скобочной группы: слово-шум / год / число / длительность."""
+    return (
+        _YEAR_RE.fullmatch(token) is not None
+        or _NUMBER_RE.fullmatch(token) is not None
+        or _DURATION_RE.fullmatch(token) is not None
+        or _matches_noise_word(token)
+    )
+
+
+def _is_noise_only_group(content: str) -> bool:
+    """True, только если КАЖДЫЙ токен группы шумный (тогда группу дропаем целиком)."""
+    tokens = content.split()
+    return all(_is_noise_token(tok) for tok in tokens)
+
+
+def _strip_noise_tokens(text: str) -> str:
+    out = []
     for token in text.split():
         if _YEAR_RE.fullmatch(token):
             continue
-        if token in _NOISE_EXACT or token in _YEAR_WORDS:
+        if _matches_noise_word(token):
             continue
-        if any(token.startswith(stem) for stem in _NOISE_STEMS):
-            continue
-        tokens.append(token)
+        out.append(token)
+    return " ".join(out)
 
-    return _SPACES_RE.sub(" ", " ".join(tokens)).strip()
+
+def _letters_digits_spaces(text: str) -> str:
+    """Оставляет только буквы, цифры и пробелы (эмодзи/символы/пунктуация — вон)."""
+    text = _NON_WORD_RE.sub(" ", text)
+    text = text.replace("_", " ")
+    return _SPACES_RE.sub(" ", text)
+
+
+def normalize_title(title: str) -> str:
+    """Консервативная нормализация названия — КАНОН сервера youtubot.
+
+    Должна совпадать с ``youtubot/src/youtubot/library.py:normalize_title``
+    **посимвольно**: по этому ключу сервер понимает ``known.txt`` (что у нас уже
+    есть) и матчит названия манифеста. Расхождение хотя бы в одном правиле
+    разъезжает дедуп (см. ``docs/CONTRACT.md`` в репо youtubot).
+
+    Порядок: lower-case → скобочные группы ``(…)``/``[…]``/``{…}`` удаляются
+    ЦЕЛИКОМ, только если состоят из шума (шумовые слова/годы/числа/длительности),
+    иначе их внутренний текст сохраняется без скобок → обрезка хвоста после
+    ``•``/``@`` → только буквы+цифры+пробелы → выкидывание шумовых токенов.
+
+    Для непустого входа результат не пустой: если после чистки ничего не
+    осталось, берём «буквы+цифры+пробелы» исходной строки — защита от пустой
+    нормализованной формы, которая ломает дедуп (``"" in n`` истинно всегда).
+    """
+    original = (title or "").lower()
+    if not original:
+        return ""
+
+    def _replace_bracket(match: re.Match) -> str:
+        inner = match.group(0)[1:-1]
+        return " " if _is_noise_only_group(inner) else inner
+
+    text = _BRACKET_RE.sub(_replace_bracket, original)
+    for sep in ("•", "@"):
+        if sep in text:
+            text = text.split(sep, 1)[0]
+    text = _letters_digits_spaces(text)
+    result = _SPACES_RE.sub(" ", _strip_noise_tokens(text)).strip()
+    if result:
+        return result
+    return _letters_digits_spaces(original).strip()
 
 
 class YtFetcher:
