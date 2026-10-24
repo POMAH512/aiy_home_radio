@@ -19,16 +19,73 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable, Optional
 
 from ..text_split import split_sentences
 from .sequence import DEFAULT_GAP_MS, run_sequence
+from .stream import PcmStreamError
 
 log = logging.getLogger(__name__)
 
 #: Сколько ждать освобождения замка объявления, сек. Дольше любого разумного
 #: объявления (погода ~30 с), но гарантированно не «навсегда».
 DEFAULT_ANNOUNCE_LOCK_TIMEOUT = 30.0
+
+#: Сколько раз переоткрывать PCM-поток на одну фразу после зависшей записи.
+#: Один раз: повтор чинит редкое залипание sink'а, но не превращает сломанный
+#: вывод в бесконечную серию 10-секундных ожиданий.
+STREAM_RESTART_TRIES = 1
+
+#: Пауза перед переоткрытием потока, сек: даём PulseAudio разобрать убитый
+#: ``pacat`` и вернуть sink в рабочее состояние.
+STREAM_RESTART_PAUSE = 0.2
+
+
+class _RestartableStream:
+    """Единый PCM-поток объявления, переоткрываемый после зависшей записи.
+
+    На железе (voiceHAT) ALSA-sink иногда залипает: ``pacat`` перестаёт читать
+    stdin (``alsa-sink.c: woken up with POLLOUT ... snd_pcm_avail() returned 0``)
+    и запись встаёт. После убийства зависшего процесса следующий поток звучит
+    нормально, поэтому фразу не теряем, а повторяем в НОВОМ потоке.
+
+    ``dead`` выставляется вызывающим, когда повтор тоже не удался: дальше поток
+    не поднимаем — иначе каждая фраза стоила бы ещё одного ожидания.
+    """
+
+    def __init__(self, opener: Callable[[], Any]) -> None:
+        self._opener = opener
+        self._writer: Any = None
+        self.dead = False
+
+    def writer(self) -> Any:
+        """Текущий поток (открывает при первом обращении)."""
+        if self.dead:
+            raise PcmStreamError("PCM-поток объявления сломан")
+        if self._writer is None:
+            self._writer = self._opener()
+        return self._writer
+
+    def drop(self) -> None:
+        """Закрывает мёртвый поток (повторная запись в него запрещена)."""
+        writer, self._writer = self._writer, None
+        if writer is None:
+            return
+        try:
+            writer.close()
+        except Exception as exc:  # noqa: BLE001 - закрытие не критично
+            log.debug("Объявление: закрытие оборванного PCM-потока: %s", exc)
+
+    def restart(self) -> None:
+        """Закрывает мёртвый поток и даёт PulseAudio прийти в себя."""
+        self.drop()
+        if STREAM_RESTART_PAUSE > 0:
+            time.sleep(STREAM_RESTART_PAUSE)
+
+    def close(self) -> None:
+        """Закрывает текущий поток (идемпотентно)."""
+        self.drop()
 
 
 class _NoDuck:
@@ -258,19 +315,20 @@ class AudioSession:
         ``first_path`` передаётся в :func:`run_sequence` явно: первая фраза не
         участвует в гонке «кто первый позвал synth».
         """
-        writer = None
+        stream: Optional[_RestartableStream] = None
         if self._can_stream():
+            stream = _RestartableStream(self._player.open_writer)
             try:
-                writer = self._player.open_writer()
+                stream.writer()
             except Exception as exc:  # noqa: BLE001 - фолбэк важнее причины
                 log.warning(
                     "Объявление: PCM-поток не открылся (%s) — "
                     "пофразовый фолбэк",
                     exc,
                 )
-                writer = None
+                stream = None
 
-        if writer is None:
+        if stream is None:
             run_sequence(
                 phrases,
                 synth,
@@ -292,23 +350,46 @@ class AudioSession:
             )
             return
 
+        def play_phrase(path: Any) -> None:
+            """Пишет фразу в поток; зависшую запись чинит переоткрытием."""
+            for attempt in range(STREAM_RESTART_TRIES + 1):
+                try:
+                    self._player.stream_file(path, stream.writer(), volume)
+                    return
+                except PcmStreamError as exc:
+                    if attempt >= STREAM_RESTART_TRIES:
+                        stream.dead = True
+                        raise
+                    log.warning(
+                        "Объявление: PCM-поток оборван на фразе %r (%s) — "
+                        "переоткрываю и повторяю",
+                        path,
+                        exc,
+                    )
+                    stream.restart()
+
+        def gap() -> None:
+            """Тишина между фразами в том же потоке."""
+            if stream.dead:
+                # Поток не восстановился: писать некуда, объявление идёт
+                # дальше «в пустоту» — вызывающий получил warning по фразам.
+                return
+            stream.writer().write_silence(gap_ms)
+
         try:
             run_sequence(
                 phrases,
                 synth,
-                lambda path: self._player.stream_file(path, writer, volume),
+                play_phrase,
                 gap_ms=gap_ms,
                 first_path=first_path,
                 discard=discard,
                 # Пауза между фразами — тишина в том же потоке: без sleep и
                 # без перезапуска pacat (латентность вывода не добавляется).
-                separator=lambda: writer.write_silence(gap_ms),
+                separator=gap,
             )
         finally:
-            try:
-                writer.close()
-            except Exception as exc:  # noqa: BLE001 - закрытие не критично
-                log.debug("Объявление: закрытие PCM-потока: %s", exc)
+            stream.close()
 
     def _play_error_sound(self, path: Any, volume: Optional[int]) -> None:
         """Короткий сигнал отказа (под своим duck'ом; ошибки не пробрасывает)."""

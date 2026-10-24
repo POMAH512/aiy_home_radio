@@ -16,6 +16,7 @@ from radio.audio.beep import BeepService
 from radio.audio.ducking import AnnouncingFlag, MusicPauser
 from radio.audio.errors import TTSError
 from radio.audio.session import AudioSession
+from radio.audio.stream import PcmStreamError
 
 
 class _Transport:
@@ -951,3 +952,77 @@ def test_speak_text_falls_back_when_stream_cannot_open(caplog) -> None:
 
     assert len(player.played) == 2
     assert any("PCM-поток не открылся" in r.getMessage() for r in caplog.records)
+
+
+class _FlakyStreamPlayer(_StreamPlayer):
+    """Плеер, у которого запись рвётся (зависший ``pacat``) заданное число раз.
+
+    :param failures: сколько попыток записи рвётся;
+    :param skip: сколько первых вызовов пропустить (фраза, которая сыграла).
+    """
+
+    def __init__(self, failures: int = 1, skip: int = 0) -> None:
+        super().__init__()
+        self.failures = failures
+        self.skip = skip
+        self.attempts = []
+
+    def stream_file(self, path, writer, volume=None) -> None:
+        self.attempts.append((str(path), id(writer)))
+        if self.failures > 0 and len(self.attempts) > self.skip:
+            self.failures -= 1
+            # Часть фразы успела уйти в поток до зависания.
+            writer.write(b"partial")
+            raise PcmStreamError("запись в pacat зависла (>10 с)")
+        super().stream_file(path, writer, volume)
+
+
+def test_speak_text_reopens_stream_and_repeats_phrase(monkeypatch, caplog) -> None:
+    """Зависшая запись: поток переоткрывается, фраза повторяется в новом.
+
+    Железный случай (24.10.2026): ALSA-sink залипает, ``pacat`` перестаёт
+    читать stdin. После его убийства следующий поток звучит нормально, поэтому
+    хвост объявления не теряем, а повторяем фразу.
+    """
+    monkeypatch.setattr("radio.audio.session.STREAM_RESTART_PAUSE", 0.0)
+    player = _FlakyStreamPlayer(failures=1, skip=1)
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+
+    with caplog.at_level(logging.WARNING):
+        session.speak_text(lambda phrase: f"path:{phrase}", _TEXT_TWO, 60, gap_ms=20)
+
+    # Первый поток умер, второй довёл объявление.
+    assert len(player.writers) == 2
+    assert player.writers[0].closed
+    assert player.writers[1].closed
+    assert player.writers[0].chunks == [b"pcm", b"partial"]
+    assert player.writers[1].chunks == [b"pcm"]
+    # Вторая фраза прозвучала дважды: оборванная попытка и повтор.
+    first, second = _TEXT_TWO.split("\n")
+    assert [item[0] for item in player.attempts] == [
+        f"path:{first}",
+        f"path:{second}",
+        f"path:{second}",
+    ]
+    assert [item[0] for item in player.streamed] == [
+        f"path:{first}",
+        f"path:{second}",
+    ]
+    assert any("переоткрываю" in r.getMessage() for r in caplog.records)
+
+
+def test_speak_text_stops_reopening_when_stream_keeps_failing(
+    monkeypatch, caplog
+) -> None:
+    """Повтор тоже не удался: поток больше не поднимаем, объявление не висит."""
+    monkeypatch.setattr("radio.audio.session.STREAM_RESTART_PAUSE", 0.0)
+    player = _FlakyStreamPlayer(failures=99)
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+
+    with caplog.at_level(logging.WARNING):
+        session.speak_text(lambda phrase: f"path:{phrase}", _TEXT_TWO, 60, gap_ms=0)
+
+    # Первая фраза: попытка + повтор, дальше поток мёртв — новых не открываем.
+    assert len(player.writers) == 2
+    assert len(player.attempts) == 2
+    assert player.played == []
