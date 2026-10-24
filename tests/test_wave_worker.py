@@ -820,3 +820,135 @@ def test_start_failure_keeps_worker_restartable(monkeypatch, caplog) -> None:
 
     worker.stop()
     worker.join(timeout=5)
+
+
+# --- сетевой такт: в простое не ходим на сервер ----------------------------
+
+
+class _Queue:
+    """Заглушка очереди: только ``queue_files`` (как у RadioController)."""
+
+    def __init__(self, count: int) -> None:
+        self._names = [f"t{i}.ogg" for i in range(count)]
+
+    def queue_files(self):
+        return list(self._names)
+
+
+class _Autoplay:
+    """Заглушка автоплея: считает такты."""
+
+    def __init__(self) -> None:
+        self.ticks = 0
+
+    def tick(self) -> None:
+        self.ticks += 1
+
+
+def _cfg_paths(tmp_path, **kwargs) -> SimpleNamespace:
+    """Конфиг с ``paths.data_dir`` (его читает проверка отложенных заказов)."""
+    cfg = _cfg(**kwargs)
+    cfg.paths = SimpleNamespace(data_dir=tmp_path)
+    return cfg
+
+
+def _spy_worker(queue, wave=None, *, cfg=None, autoplay=None):
+    """Воркер с фейковым фетчером и счётчиками такта."""
+    calls = {"factory": 0, "tick": 0}
+
+    def factory():
+        calls["factory"] += 1
+        return RecordingFetcher()
+
+    def tick_fn(cfg, wave, fetcher, queue, list_target):
+        calls["tick"] += 1
+        return {"added": []}
+
+    worker = WaveSyncWorker(
+        cfg or _cfg(list_target=3),
+        wave or FakeWave(),
+        queue,
+        fetcher_factory=factory,
+        tick_fn=tick_fn,
+        autoplay=autoplay,
+    )
+    return worker, calls
+
+
+def test_idle_tick_does_not_touch_server(monkeypatch, tmp_path) -> None:
+    """Очередь полна, волна не грузится — ни одного SSH-подключения.
+
+    Раньше каждый такт (10 с на устройстве) открывал SFTP-сессию круглосуточно:
+    300+ входов в час впустую. Autoplay при этом продолжает работать локально
+    (resume/fallback).
+    """
+    monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
+    autoplay = _Autoplay()
+    worker, calls = _spy_worker(
+        _Queue(3), cfg=_cfg_paths(tmp_path), autoplay=autoplay
+    )
+    worker._first_network_tick = False  # это не первый такт после старта
+
+    worker._network_once()
+
+    assert calls == {"factory": 0, "tick": 0}
+    assert autoplay.ticks == 1
+
+
+def test_tick_runs_when_queue_below_target(monkeypatch, tmp_path) -> None:
+    """Очередь опустела — такт идёт в сеть за добором."""
+    monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
+    worker, calls = _spy_worker(_Queue(1), cfg=_cfg_paths(tmp_path))
+    worker._first_network_tick = False
+
+    worker._network_once()
+
+    assert calls == {"factory": 1, "tick": 1}
+
+
+def test_tick_runs_while_wave_pending(monkeypatch, tmp_path) -> None:
+    """Волна заказана и грузится — опрашиваем сервер, даже если очередь полна."""
+    monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
+    worker, calls = _spy_worker(
+        _Queue(3), wave=FakeWave(True), cfg=_cfg_paths(tmp_path)
+    )
+    worker._first_network_tick = False
+
+    worker._network_once()
+
+    assert calls == {"factory": 1, "tick": 1}
+
+
+def test_tick_runs_with_deferred_order(monkeypatch, tmp_path) -> None:
+    """Есть отложенный заказ — его надо отправить, значит сеть нужна."""
+    monkeypatch.setattr(
+        ww, "load_pending_orders", lambda *a, **k: [{"query": "X", "ts": 0.0}]
+    )
+    worker, calls = _spy_worker(_Queue(3), cfg=_cfg_paths(tmp_path))
+    worker._first_network_tick = False
+
+    worker._network_once()
+
+    assert calls == {"factory": 1, "tick": 1}
+
+
+def test_first_tick_always_hits_server(monkeypatch, tmp_path) -> None:
+    """Первый такт после старта — всегда с сетью (known.txt + остатки)."""
+    monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
+    worker, calls = _spy_worker(_Queue(3), cfg=_cfg_paths(tmp_path))
+
+    worker._network_once()  # первый: сеть нужна
+    assert calls["tick"] == 1
+
+    worker._network_once()  # второй: очередь полна, запросов нет — пропуск
+    assert calls["tick"] == 1
+
+
+def test_network_interval_slow_when_idle() -> None:
+    """Опрос: частый только пока волна в пути, иначе спокойный ритм."""
+    idle = WaveSyncWorker(
+        _cfg(poll_interval=10.0), FakeWave(False), _Queue(0)
+    )
+    assert idle.network_interval == ww.IDLE_POLL_INTERVAL
+    busy = WaveSyncWorker(_cfg(poll_interval=10.0), FakeWave(True), _Queue(0))
+    assert busy.network_interval == 10.0

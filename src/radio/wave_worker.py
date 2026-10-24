@@ -42,7 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import amp
 from .control import SOURCE_PLAYLIST
 from .holidays import get_holiday_text
-from .order import flush_pending_orders, top_up_tick
+from .order import flush_pending_orders, load_pending_orders, top_up_tick
 from .scheduler import (
     DEFAULT_CATCH_UP_MINUTES,
     MAX_CATCH_UP_MINUTES,
@@ -65,6 +65,15 @@ DEFAULT_POLL_INTERVAL = 30.0
 DEFAULT_SCHEDULE_INTERVAL = 10.0
 DEFAULT_AMP_INTERVAL = 30.0
 DEFAULT_CONSUME_INTERVAL = 30.0
+
+#: Период сетевого такта, когда ничего не ждём от сервера, сек.
+#:
+#: ``autoplay.poll_interval`` (на устройстве 10 с) — это ритм ОЖИДАНИЯ волны.
+#: В остальное время сервер не нужен: очередь полна, заказов нет. Раньше такт
+#: всё равно открывал SSH каждые 10 с — 300+ входов в час круглосуточно, что и
+#: шумно, и заметно снаружи. Теперь спокойный ритм 60 с, а если очередь полна —
+#: такт вообще не ходит в сеть (см. :meth:`WaveSyncWorker._needs_network`).
+IDLE_POLL_INTERVAL = 60.0
 
 #: Сколько ждать остановки собственных потоков при вызове ``stop``.
 DEFAULT_STOP_TIMEOUT = 5.0
@@ -148,6 +157,9 @@ class WaveSyncWorker:
         self._running = False
         self._added: List[str] = []
         self._error: Optional[str] = None
+        #: Первый сетевой такт всегда ходит на сервер: выложить ``known.txt`` и
+        #: забрать оставшиеся там файлы после старта/перезагрузки.
+        self._first_network_tick = True
 
     # --- свойства конфигурации -------------------------------------------
 
@@ -179,6 +191,23 @@ class WaveSyncWorker:
     @property
     def poll_interval(self) -> float:
         return self._interval("poll_interval", DEFAULT_POLL_INTERVAL)
+
+    @property
+    def network_interval(self) -> float:
+        """Период сетевого цикла: частый — только пока волна в пути.
+
+        Пока ``pending`` (мы заказали волну и ждём манифест), сервер отвечает
+        за секунды-десятки секунд, поэтому опрашиваем его каждые
+        ``poll_interval``. В остальное время спешить некуда: спокойный ритм
+        :data:`IDLE_POLL_INTERVAL`.
+        """
+        try:
+            pending = bool(self._wave.is_pending())
+        except Exception:  # noqa: BLE001 - заглушки/файл состояния
+            pending = True
+        if pending:
+            return self.poll_interval
+        return max(self.poll_interval, IDLE_POLL_INTERVAL)
 
     @property
     def schedule_interval(self) -> float:
@@ -324,7 +353,10 @@ class WaveSyncWorker:
     def _network_loop(self) -> None:
         """Цикл сети/autoplay: добор очереди, отложенные заказы, продление."""
         self._loop(
-            "wave-sync", lambda: self.poll_interval, self._network_once, wake=self._wake
+            "wave-sync",
+            lambda: self.network_interval,
+            self._network_once,
+            wake=self._wake,
         )
 
     def _schedule_loop(self) -> None:
@@ -343,6 +375,34 @@ class WaveSyncWorker:
             "wave-maintenance", lambda: self.consume_interval, self._maintenance_once
         )
 
+    def _needs_network(self) -> bool:
+        """Нужен ли внешний сервер в этом такте.
+
+        ``False`` — очередь полна, волна не грузится, отложенных заказов нет:
+        такт не открывает SSH вообще (в простое ноль подключений). Сомнительные
+        случаи (MPD недоступен, состояние не прочитать) трактуются как «нужен»:
+        лучше лишний такт, чем молча недокачанная очередь.
+        """
+        if self._first_network_tick:
+            return True
+        try:
+            if self._wave.is_pending():
+                return True
+        except Exception:  # noqa: BLE001 - состояние волны недоступно
+            return True
+        try:
+            queued = len(self._queue.queue_files())
+        except Exception:  # noqa: BLE001 - MPD/заглушка без очереди
+            return True
+        if queued < self.list_target:
+            return True
+        try:
+            if load_pending_orders(self._cfg.paths.data_dir):
+                return True
+        except Exception:  # noqa: BLE001 - файл заказов не прочитать
+            return True
+        return False
+
     def _network_once(self) -> None:
         """Сетевой такт: собрать статус, выполнить добор, опубликовать результат."""
         with self._lock:
@@ -354,6 +414,15 @@ class WaveSyncWorker:
         error: Optional[str] = None
         fetcher = None
         try:
+            if not self._needs_network():
+                # Сеть не нужна: autoplay всё равно работает по локальному
+                # состоянию (resume/fallback), а добор, known.txt и файлы
+                # подождут следующего такта — сервер за это время не менялся.
+                log.debug("Сетевой такт пропущен: очередь полна, запросов нет")
+                if self._autoplay_engine is not None:
+                    self._autoplay_engine.tick()
+                return
+            self._first_network_tick = False
             fetcher = self._fetcher_factory()
             result = self._tick(
                 self._cfg, self._wave, fetcher, self._queue, self.list_target
