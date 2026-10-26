@@ -321,24 +321,108 @@ def test_get_weather_text_without_coords() -> None:
     assert "Не удалось" in weather.get_weather_text(cfg)
 
 
+def _met_data(**overrides: object) -> dict:
+    """Минимальный ответ MET Norway (Locationforecast 2.0 compact)."""
+    details: dict[str, object] = {
+        "air_temperature": 8.0,
+        "wind_speed": 3.0,
+        "relative_humidity": 75.0,
+    }
+    details.update(overrides)
+    return {
+        "properties": {
+            "timeseries": [
+                {
+                    "data": {
+                        "instant": {"details": details},
+                        "next_1_hours": {
+                            "summary": {"symbol_code": "partlycloudy_day"}
+                        },
+                    }
+                }
+            ]
+        }
+    }
+
+
 class _FakeResponse:
-    """Ответ wttr.in для проверки подстановки координат в URL."""
+    """Ответ HTTP-клиента с заданным телом."""
 
     status_code = 200
 
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
     def json(self) -> dict:
-        return _wttr_data()
+        return self._payload
 
 
 class _FakeSession:
-    """Сессия requests-совместимая: запоминает URL и отдаёт фикстуру."""
+    """Сессия requests-совместимая: MET отдаёт свой ответ, остальное — wttr."""
 
-    def __init__(self) -> None:
-        self.urls: list[str] = []
+    def __init__(self, met: dict | None = None, wttr: dict | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self._met = _met_data() if met is None else met
+        self._wttr = _wttr_data() if wttr is None else wttr
+
+    @property
+    def urls(self) -> list[str]:
+        return [url for url, _params in self.calls]
 
     def get(self, url, params=None, headers=None, timeout=None):
-        self.urls.append(url)
-        return _FakeResponse()
+        self.calls.append((url, dict(params or {})))
+        if url.startswith(weather.MET_URL):
+            return _FakeResponse(self._met)
+        return _FakeResponse(self._wttr)
+
+
+def test_normalize_met_sample() -> None:
+    """Ответ MET нормализуется в форму Open-Meteo."""
+    data = weather._normalize_met(_met_data())
+    assert data is not None
+    current = data["current"]
+    assert current["temperature_2m"] == 8.0
+    assert current["weather_code"] == 2  # partlycloudy
+    assert current["relative_humidity_2m"] == 75
+    assert current["wind_speed_10m"] == 3.0
+    # wind chill при +8 °C и 3 м/с — не выше фактической
+    assert current["apparent_temperature"] <= 8.0
+
+
+def test_normalize_met_rejects_garbage() -> None:
+    """Пустой/битый ответ MET -> None (уходим на запасной источник)."""
+    assert weather._normalize_met({}) is None
+    assert weather._normalize_met({"properties": {"timeseries": []}}) is None
+
+
+def test_met_symbol_to_wmo() -> None:
+    """Коды MET (с суффиксом времени суток) переводятся в WMO."""
+    cases = {
+        "clearsky_day": 0,
+        "clearsky_night": 0,
+        "fair_polartwilight": 1,
+        "partlycloudy_night": 2,
+        "cloudy": 3,
+        "fog": 45,
+        "lightrain": 61,
+        "rain": 63,
+        "heavyrain": 65,
+        "lightrainshowers_day": 80,
+        "lightsnow": 71,
+        "snow": 73,
+        "heavysnow": 75,
+        "sleet": 66,
+        "rainandthunder": 95,
+    }
+    for symbol, expected in cases.items():
+        assert weather._symbol_to_wmo(symbol) == expected, symbol
+
+
+def test_apparent_temperature_wind_chill() -> None:
+    """На морозе с ветром ощущается холоднее; в тепле — как есть."""
+    assert weather._apparent_temperature(20.0, 5.0) == 20.0
+    assert weather._apparent_temperature(5.0, 0.5) == 5.0
+    assert weather._apparent_temperature(-10.0, 5.0) < -10.0
 
 
 def _weather_config(lat: float, lon: float):
@@ -352,10 +436,11 @@ def _weather_config(lat: float, lon: float):
 
 
 def test_get_weather_text_uses_config_coordinates() -> None:
-    """Без geo.json координаты берутся из конфига."""
+    """Без geo.json координаты уходят в MET из конфига."""
     session = _FakeSession()
     text = weather.get_weather_text(_weather_config(55.75, 37.62), session=session)
-    assert session.urls == ["https://wttr.in/55.75,37.62"]
+    assert session.calls[0][0] == weather.MET_URL
+    assert session.calls[0][1] == {"lat": 55.75, "lon": 37.62}
     assert "Сейчас на улице" in text
 
 
@@ -373,7 +458,15 @@ def test_get_weather_text_uses_geo_coordinates(tmp_path) -> None:
     cfg.geo.out_file = geo_file
     session = _FakeSession()
     weather.get_weather_text(cfg, session=session)
-    assert session.urls == ["https://wttr.in/53.2,45.0"]
+    assert session.calls[0] == (weather.MET_URL, {"lat": 53.2, "lon": 45.0})
+
+
+def test_weather_falls_back_to_wttr_when_met_broken() -> None:
+    """MET отдал мусор — берём wttr.in."""
+    session = _FakeSession(met={})
+    text = weather.get_weather_text(_weather_config(55.75, 37.62), session=session)
+    assert any(url.startswith(weather.WTTR_URL) for url in session.urls)
+    assert "Сейчас на улице" in text
 
 
 def test_plural_forms() -> None:

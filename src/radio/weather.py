@@ -1,27 +1,69 @@
-"""Погода через wttr.in (без API-ключа) и rule-based подсказка по одежде.
+"""Погода без API-ключа и rule-based подсказка по одежде.
 
-Провайдер Open-Meteo недоступен напрямую из целевой сети, поэтому используется
-wttr.in (JSON ``?format=j1``). Ответ нормализуется к форме Open-Meteo
-(``{"current": {...}}``), чтобы остальной код не зависел от источника данных.
+Источники (в порядке попытки):
+
+1. **MET Norway** (``api.met.no``, Locationforecast 2.0) — основной: отвечает
+   за ~1 с и доступен из сетей, где Open-Meteo и wttr.in не работают;
+2. **wttr.in** (JSON ``?format=j1``) — запасной, если MET недоступен.
+
+Оба ответа нормализуются к форме Open-Meteo (``{"current": {...}}``), чтобы
+остальной код не зависел от источника данных. MET требует осмысленный
+``User-Agent`` с контактом — см. :data:`USER_AGENT`.
 
 Сетевой запрос выполняется лениво; ``requests`` импортируется внутри функции,
 поэтому модуль можно импортировать и тестировать без установленного requests.
-Координаты задаются только в ``config.yaml`` (не в git).
+Координаты берутся из ``geo.json``, затем из ``config.yaml`` (не в git).
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .config import Config, WeatherConfig
 from .geo import resolve_coordinates
 
 log = logging.getLogger(__name__)
 
+MET_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
 WTTR_URL = "https://wttr.in"
-USER_AGENT = "aiy_home_radio/1.0"
+#: MET просит указывать контакт в User-Agent (условия использования API).
+USER_AGENT = "aiy_home_radio/1.0 (github.com/POMAH512/aiy-radio)"
+
+#: Предел одной попытки MET, сек (сервис быстрый; не ждём по 15 с).
+_MET_TIMEOUT = 8.0
+#: Предел попытки wttr.in, сек (с части сетей он отвечает десятками секунд).
+_WTTR_TIMEOUT = 8.0
+#: Сколько попыток делать к MET, прежде чем уйти на запасной источник.
+_MET_ATTEMPTS = 2
+
+#: ``symbol_code`` MET (без суффикса времени суток) → ближайший WMO-код.
+_MET_SYMBOL_TO_WMO = {
+    "clearsky": 0,
+    "fair": 1,
+    "partlycloudy": 2,
+    "cloudy": 3,
+    "fog": 45,
+    "lightfog": 45,
+    "lightrain": 61,
+    "rain": 63,
+    "heavyrain": 65,
+    "lightrainshowers": 80,
+    "rainshowers": 81,
+    "heavyrainshowers": 82,
+    "lightsleet": 66,
+    "sleet": 66,
+    "heavysleet": 67,
+    "lightsnow": 71,
+    "snow": 73,
+    "heavysnow": 75,
+    "lightsnowshowers": 85,
+    "snowshowers": 86,
+    "rainandthunder": 95,
+    "snowandthunder": 95,
+    "sleetandthunder": 95,
+}
 
 #: Расшифровка WMO weather codes на русском.
 WEATHER_CODES = {
@@ -262,9 +304,9 @@ def fetch_weather(
     session: Any = None,
     coordinates: tuple[float, float] | None = None,
 ) -> dict[str, Any] | None:
-    """Запрашивает текущую погоду у wttr.in с повторами.
+    """Запрашивает текущую погоду: MET Norway, затем wttr.in.
 
-    Ответ нормализуется к форме Open-Meteo (``{"current": {...}}``).
+    Оба ответа нормализуются к форме Open-Meteo (``{"current": {...}}``).
 
     :param coordinates: явные координаты ``(широта, долгота)``; ``None`` —
         взять из ``config.latitude/longitude``.
@@ -280,26 +322,165 @@ def fetch_weather(
 
     import requests
 
+    http = session or requests
+    budget = max(3.0, float(config.timeout))
+    started = time.monotonic()
+
+    data = _fetch_met(http, lat, lon, timeout=min(_MET_TIMEOUT, budget))
+    if data is not None:
+        return data
+
+    remaining = budget - (time.monotonic() - started)
+    return _fetch_wttr(
+        http, config, lat, lon, timeout=max(3.0, min(_WTTR_TIMEOUT, remaining))
+    )
+
+
+def _fetch_met(http: Any, lat: float, lon: float, timeout: float) -> Optional[dict]:
+    """Запрос к MET Norway (Locationforecast 2.0 compact)."""
+    params = {"lat": round(float(lat), 4), "lon": round(float(lon), 4)}
+    headers = {"User-Agent": USER_AGENT}
+    for attempt in range(1, _MET_ATTEMPTS + 1):
+        try:
+            response = http.get(
+                MET_URL, params=params, headers=headers, timeout=timeout
+            )
+            if response.status_code == 200:
+                data = _normalize_met(response.json())
+                if data is not None:
+                    return data
+                log.warning("MET: ответ без ожидаемых полей")
+            else:
+                log.warning("MET вернул HTTP %s", response.status_code)
+        except Exception as exc:  # noqa: BLE001 - сеть бывает любой
+            log.warning("Ошибка запроса MET (попытка %d): %s", attempt, exc)
+    return None
+
+
+def _fetch_wttr(
+    http: Any,
+    config: WeatherConfig,
+    lat: float,
+    lon: float,
+    timeout: float,
+) -> Optional[dict]:
+    """Запасной источник: wttr.in (JSON ``?format=j1``)."""
     url = f"{WTTR_URL}/{lat},{lon}"
     params = {"format": "j1"}
     headers = {"User-Agent": USER_AGENT}
-    http = session or requests
-
-    for attempt in range(1, config.retries + 1):
+    for attempt in range(1, max(1, config.retries) + 1):
         try:
             response = http.get(
-                url, params=params, headers=headers, timeout=config.timeout
+                url, params=params, headers=headers, timeout=timeout
             )
             if response.status_code == 200:
                 return _normalize_wttr(response.json())
             log.warning("wttr.in вернул HTTP %s", response.status_code)
         except Exception as exc:  # noqa: BLE001 - сеть бывает любой
-            log.warning("Ошибка запроса погоды (попытка %d): %s", attempt, exc)
+            log.warning("Ошибка запроса wttr.in (попытка %d): %s", attempt, exc)
         if attempt < config.retries:
             time.sleep(2)
 
-    log.error("Не удалось получить погоду после %d попыток", config.retries)
+    log.error("Не удалось получить погоду ни у MET, ни у wttr.in")
     return None
+
+
+def _num(value: Any) -> Optional[float]:
+    """Число из JSON или ``None`` (bool не считаем числом)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _met_symbol(entry: Dict[str, Any]) -> str:
+    """Код погоды MET: ближайший период (1 ч → 6 ч → 12 ч)."""
+    data = entry.get("data") or {}
+    for key in ("next_1_hours", "next_6_hours", "next_12_hours"):
+        block = data.get(key) or {}
+        summary = block.get("summary") or {}
+        symbol = summary.get("symbol_code")
+        if symbol:
+            return str(symbol)
+    return ""
+
+
+def _symbol_to_wmo(symbol: str) -> int:
+    """``symbol_code`` MET → ближайший WMO-код (описание и одежда)."""
+    base = (symbol or "").lower()
+    for suffix in ("_day", "_night", "_polartwilight"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    mapped = _MET_SYMBOL_TO_WMO.get(base)
+    if mapped is not None:
+        return mapped
+    if "thunder" in base:
+        return 95
+    if "sleet" in base:
+        return 66
+    if "snow" in base:
+        return 71 if "light" in base else 75 if "heavy" in base else 73
+    if "rain" in base:
+        return 61 if "light" in base else 65 if "heavy" in base else 63
+    if "drizzle" in base:
+        return 51
+    if "fog" in base:
+        return 45
+    if "partlycloudy" in base:
+        return 2
+    if "cloudy" in base:
+        return 3
+    if "fair" in base:
+        return 1
+    return 0
+
+
+def _apparent_temperature(temp: float, wind_ms: float) -> float:
+    """Ощущаемая температура: wind chill на холоде, иначе фактическая.
+
+    MET не отдаёт «ощущается как», поэтому на морозе считаем по формуле
+    Environment Canada (справедлива при T ≤ 10 °C и ветре > 1.3 м/с).
+    """
+    if temp > 10.0 or wind_ms <= 1.3:
+        return temp
+    speed = wind_ms * 3.6
+    chill = (
+        13.12
+        + 0.6215 * temp
+        - 11.37 * (speed ** 0.16)
+        + 0.3965 * temp * (speed ** 0.16)
+    )
+    return round(min(temp, chill), 1)
+
+
+def _normalize_met(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Приводит ответ MET Norway к форме Open-Meteo."""
+    try:
+        entry = data["properties"]["timeseries"][0]
+        details = entry["data"]["instant"]["details"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    temp = _num(details.get("air_temperature"))
+    if temp is None:
+        return None
+    wind = _num(details.get("wind_speed")) or 0.0
+    humidity = _num(details.get("relative_humidity"))
+    if humidity is not None:
+        humidity = max(0, min(100, int(round(humidity))))
+
+    return {
+        "current": {
+            "temperature_2m": round(temp, 1),
+            "apparent_temperature": _apparent_temperature(temp, wind),
+            "wind_speed_10m": round(wind, 1),
+            "weather_code": _symbol_to_wmo(_met_symbol(entry)),
+            "relative_humidity_2m": humidity,
+        },
+        "source": "met",
+    }
 
 
 def _normalize_wttr(data: dict[str, Any]) -> dict[str, Any] | None:
