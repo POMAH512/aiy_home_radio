@@ -1,8 +1,10 @@
-"""Тесты долгоживущего топ-ап воркера (без сети и без зависаний)."""
+﻿"""Тесты долгоживущего топ-ап воркера (без сети и без зависаний)."""
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -183,7 +185,7 @@ def test_worker_runs_autoplay_after_topup(monkeypatch) -> None:
     order = []
 
     class FakeAutoplay:
-        def tick(self):
+        def tick(self, fetcher=None):
             order.append("autoplay")
 
     def tick_fn(cfg, wave, fetcher, queue, target):
@@ -399,7 +401,7 @@ def test_work_groups_are_independent(monkeypatch, tmp_path) -> None:
     order = []
 
     class FakeAutoplay:
-        def tick(self):
+        def tick(self, fetcher=None):
             order.append("autoplay")
 
     class OrderScheduler(ScriptedScheduler):
@@ -528,7 +530,7 @@ def test_raising_dispatcher_does_not_break_tick(monkeypatch, tmp_path) -> None:
     order = []
 
     class FakeAutoplay:
-        def tick(self):
+        def tick(self, fetcher=None):
             order.append("autoplay")
 
     worker = _sched_worker(
@@ -841,7 +843,7 @@ class _Autoplay:
     def __init__(self) -> None:
         self.ticks = 0
 
-    def tick(self) -> None:
+    def tick(self, fetcher=None) -> None:
         self.ticks += 1
 
 
@@ -952,3 +954,90 @@ def test_network_interval_slow_when_idle() -> None:
     assert idle.network_interval == ww.IDLE_POLL_INTERVAL
     busy = WaveSyncWorker(_cfg(poll_interval=10.0), FakeWave(True), _Queue(0))
     assert busy.network_interval == 10.0
+
+
+def test_network_interval_backs_off_while_pending() -> None:
+    """В ожидании волны период растёт по времени: 10, 15, 20, 30, 45, 60."""
+    busy = WaveSyncWorker(_cfg(poll_interval=10.0), FakeWave(True), _Queue(0))
+    waits = []
+    for age in (0.0, 16.0, 31.0, 51.0, 81.0, 121.0):
+        busy._pending_since = time.monotonic() - age
+        waits.append(busy.network_interval)
+    assert waits == [10.0, 15.0, 20.0, 30.0, 45.0, 60.0]
+
+
+def test_network_interval_resets_after_wave() -> None:
+    """Волна пришла (или ожидания нет) — спокойный период."""
+    wave = FakeWave(True)
+    busy = WaveSyncWorker(_cfg(poll_interval=10.0), wave, _Queue(0))
+    busy._pending_since = time.monotonic() - 90.0
+    assert busy.network_interval == 45.0
+    wave._pending = False
+    assert busy.network_interval == ww.IDLE_POLL_INTERVAL
+
+
+class _WaveStub:
+    """Волна с подписью/пунктами — для проверки лога прихода манифеста."""
+
+    def __init__(self, sig="s1", titles=(), available=(), pending=False) -> None:
+        self.sig = sig
+        self.titles = list(titles)
+        self.available_names = list(available)
+        self._pending = pending
+
+    def is_pending(self) -> bool:
+        return self._pending
+
+    def read(self):
+        return (self.sig, list(self.titles), 0, None)
+
+    def available(self):
+        return list(self.available_names)
+
+
+def test_network_once_logs_wave_arrival(tmp_path, caplog, monkeypatch) -> None:
+    """Новая волна логируется: размер, сколько с диска и с сервера."""
+    monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "На диске.ogg").write_bytes(b"x")
+    cfg = _cfg_paths(tmp_path)
+    cfg.paths.music_dir = music
+    cfg.autoplay.poll_interval = 10.0
+    wave = _WaveStub(
+        sig="new",
+        titles=["На диске", "Серверный трек"],
+        available=["Серверный трек.ogg"],
+    )
+    worker, _calls = _spy_worker(_Queue(0), wave=wave, cfg=cfg)
+    with caplog.at_level(logging.INFO, logger="radio.wave_worker"):
+        worker._log_wave_arrival("old")
+    assert "волна: пунктов 2, с диска 1, с сервера 1" in caplog.text
+
+
+def test_network_once_warns_empty_wave(tmp_path, caplog) -> None:
+    """Пустой манифест (сервер ничего не нашёл) виден в логе как warning."""
+    cfg = _cfg_paths(tmp_path)
+    cfg.paths.music_dir = tmp_path
+    wave = _WaveStub(sig="err", titles=[])
+    worker, _calls = _spy_worker(_Queue(0), wave=wave, cfg=cfg)
+    with caplog.at_level(logging.WARNING, logger="radio.wave_worker"):
+        worker._log_wave_arrival("old")
+    assert "волна пустая" in caplog.text
+
+
+def test_network_once_tracks_wave_wait(tmp_path, monkeypatch) -> None:
+    """Такт запоминает начало ожидания и сбрасывает его при новой волне."""
+    monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
+    cfg = _cfg_paths(tmp_path)
+    cfg.paths.music_dir = tmp_path
+    wave = _WaveStub(sig="same", pending=True)
+    worker, _calls = _spy_worker(_Queue(3), wave=wave, cfg=cfg)
+
+    worker._network_once()
+    assert worker._pending_since is not None
+
+    wave.sig = "new"
+    wave._pending = False
+    worker._network_once()
+    assert worker._pending_since is None

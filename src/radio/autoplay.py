@@ -132,13 +132,18 @@ class Autoplay:
 
     # --- одна проверка ----------------------------------------------------
 
-    def tick(self) -> None:
-        """Один такт автопродления (resume → fallback → новый запрос)."""
+    def tick(self, fetcher: Any = None) -> None:
+        """Один такт автопродления (resume → fallback → новый запрос).
+
+        ``fetcher`` — уже открытая сессия такта (её даёт ``WaveSyncWorker``).
+        Тогда второй SSH не открывается и чужая сессия не закрывается: замер
+        26.10.2026 показал две сессии на каждый такт в ожидании волны.
+        """
         if not self._cfg.autoplay.enabled:
             return
         self._maybe_resume()
         self._maybe_fallback()
-        self._maybe_request()
+        self._maybe_request(fetcher=fetcher)
 
     # --- не оставляем тишину при непустой очереди -------------------------
 
@@ -261,7 +266,7 @@ class Autoplay:
         limit = float(getattr(self._cfg.autoplay, "request_stale_seconds", 1800.0))
         return now - self._last_progress_at >= limit
 
-    def _maybe_request(self) -> None:
+    def _maybe_request(self, fetcher: Any = None) -> None:
         """Отправляет ``request.txt`` с сидом, когда волна/сервер исчерпаны."""
         cfg = self._cfg
         now = self._clock()
@@ -306,9 +311,10 @@ class Autoplay:
             )
             return
 
-        fetcher = None
+        own_fetcher = fetcher is None
         try:
-            fetcher = self._fetcher_factory()
+            if own_fetcher:
+                fetcher = self._fetcher_factory()
             files = fetcher.list_remote_media() or []
             untaken = sum(
                 1 for n in files if Path(n).suffix.lower() in _SERVER_AUDIO_EXTS
@@ -343,7 +349,7 @@ class Autoplay:
             log.debug("autoplay: запрос пропущен: %s", exc)
             return
         finally:
-            if fetcher is not None:
+            if own_fetcher and fetcher is not None:
                 try:
                     fetcher.close()
                 except Exception:  # noqa: BLE001

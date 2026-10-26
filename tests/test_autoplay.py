@@ -769,3 +769,24 @@ def test_tick_disabled_noop(tmp_path) -> None:
     _auto(cfg, FakeWave(), ctrl, StubFetcher()).tick()
 
     assert ctrl.played_stations == [] and ctrl.played_playlist == 0
+
+
+def test_tick_reuses_passed_fetcher(tmp_path) -> None:
+    """Готовый фетчер такта: второго SSH нет, чужую сессию не закрываем."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=[])
+    ctrl = FakeController()
+    _playing(ctrl)
+    fetcher = StubFetcher(files=[], request_present=False)
+    created = []
+
+    def factory():
+        created.append(1)
+        raise AssertionError("второй фетчер не нужен")
+
+    auto = Autoplay(cfg, wave, ctrl, fetcher_factory=factory, clock=lambda: 1000.0)
+    auto.tick(fetcher)
+
+    assert created == []
+    assert fetcher.requests == ["Viktor Kino"]
+    assert fetcher.closed == 0

@@ -42,7 +42,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import amp
 from .control import SOURCE_PLAYLIST
 from .holidays import get_holiday_text
-from .order import flush_pending_orders, load_pending_orders, top_up_tick
+from .order import (
+    flush_pending_orders,
+    load_pending_orders,
+    local_audio_names,
+    resolve_title,
+    top_up_tick,
+)
 from .scheduler import (
     DEFAULT_CATCH_UP_MINUTES,
     MAX_CATCH_UP_MINUTES,
@@ -74,6 +80,16 @@ DEFAULT_CONSUME_INTERVAL = 30.0
 #: шумно, и заметно снаружи. Теперь спокойный ритм 60 с, а если очередь полна —
 #: такт вообще не ходит в сеть (см. :meth:`WaveSyncWorker._needs_network`).
 IDLE_POLL_INTERVAL = 60.0
+
+#: Пороги (сек) ожидания волны и соответствующие периоды опроса.
+#:
+#: Первый опрос — сразу по ``poll_interval`` (на устройстве 10 с): волна может
+#: прийти и быстро. Дальше период растёт: 10 → 15 → 20 → 30 → 45 → 60 с.
+#: Считаем по ВРЕМЕНИ ожидания, а не по числу тактов: флаг ``pending`` в
+#: ``wave_state.json`` гаснет, как только сервер съел ``request.txt``, и счётчик
+#: тактов на этом сбрасывался (замер 26.10.2026: 7 подключений за 117 с).
+PENDING_BACKOFF_AFTER = (15.0, 30.0, 50.0, 80.0, 120.0)
+PENDING_BACKOFF_STEPS = (1.0, 1.5, 2.0, 3.0, 4.5, 6.0)
 
 #: Сколько ждать остановки собственных потоков при вызове ``stop``.
 DEFAULT_STOP_TIMEOUT = 5.0
@@ -160,6 +176,9 @@ class WaveSyncWorker:
         #: Первый сетевой такт всегда ходит на сервер: выложить ``known.txt`` и
         #: забрать оставшиеся там файлы после старта/перезагрузки.
         self._first_network_tick = True
+        #: Момент, когда впервые увидели ``pending`` (monotonic): от него
+        #: считается backoff опроса сервера, пока волна в пути.
+        self._pending_since: Optional[float] = None
 
     # --- свойства конфигурации -------------------------------------------
 
@@ -192,22 +211,36 @@ class WaveSyncWorker:
     def poll_interval(self) -> float:
         return self._interval("poll_interval", DEFAULT_POLL_INTERVAL)
 
+    def _wave_pending(self) -> bool:
+        """``pending`` волны; ошибка чтения состояния считается «ждём»."""
+        try:
+            return bool(self._wave.is_pending())
+        except Exception:  # noqa: BLE001 - заглушки/файл состояния
+            return True
+
     @property
     def network_interval(self) -> float:
-        """Период сетевого цикла: частый — только пока волна в пути.
+        """Период сетевого цикла: частый только в начале ожидания волны.
 
-        Пока ``pending`` (мы заказали волну и ждём манифест), сервер отвечает
-        за секунды-десятки секунд, поэтому опрашиваем его каждые
-        ``poll_interval``. В остальное время спешить некуда: спокойный ритм
+        Пока ``pending`` (мы заказали волну и ждём манифест), первый опрос идёт
+        через ``poll_interval``, затем период растёт с временем ожидания
+        (:data:`PENDING_BACKOFF_AFTER` → :data:`PENDING_BACKOFF_STEPS`) до
         :data:`IDLE_POLL_INTERVAL`.
+
+        Время ждём от :attr:`_pending_since`, а не число тактов: флаг
+        ``pending`` гаснет, как только воркер youtubot съел ``request.txt``,
+        хотя волны ещё нет. Момент ожидания сбрасывается только при приходе
+        нового манифеста (:meth:`_log_wave_arrival`).
         """
-        try:
-            pending = bool(self._wave.is_pending())
-        except Exception:  # noqa: BLE001 - заглушки/файл состояния
-            pending = True
-        if pending:
-            return self.poll_interval
-        return max(self.poll_interval, IDLE_POLL_INTERVAL)
+        if not self._wave_pending():
+            return max(self.poll_interval, IDLE_POLL_INTERVAL)
+        base = self.poll_interval
+        waited = 0.0
+        if self._pending_since is not None:
+            waited = max(0.0, time.monotonic() - self._pending_since)
+        index = sum(1 for edge in PENDING_BACKOFF_AFTER if waited >= edge)
+        grown = base * PENDING_BACKOFF_STEPS[index]
+        return min(grown, max(base, IDLE_POLL_INTERVAL))
 
     @property
     def schedule_interval(self) -> float:
@@ -405,6 +438,11 @@ class WaveSyncWorker:
 
     def _network_once(self) -> None:
         """Сетевой такт: собрать статус, выполнить добор, опубликовать результат."""
+        if self._wave_pending():
+            if self._pending_since is None:
+                self._pending_since = time.monotonic()
+        sig_before = self._wave_sig()
+
         with self._lock:
             self._running = True
             self._added = []
@@ -419,8 +457,10 @@ class WaveSyncWorker:
                 # состоянию (resume/fallback), а добор, known.txt и файлы
                 # подождут следующего такта — сервер за это время не менялся.
                 log.debug("Сетевой такт пропущен: очередь полна, запросов нет")
+                # Волна не в пути: ожидание (если было) закончилось.
+                self._pending_since = None
                 if self._autoplay_engine is not None:
-                    self._autoplay_engine.tick()
+                    self._autoplay_engine.tick(fetcher)
                 return
             self._first_network_tick = False
             fetcher = self._fetcher_factory()
@@ -437,7 +477,8 @@ class WaveSyncWorker:
             except Exception as exc:  # noqa: BLE001 - такт не падает
                 log.warning("Отложенный заказ: отправка не удалась: %s", exc)
             if self._autoplay_engine is not None:
-                self._autoplay_engine.tick()
+                self._autoplay_engine.tick(fetcher)
+            self._log_wave_arrival(sig_before)
         except Exception as exc:  # noqa: BLE001 - воркер не должен падать наружу
             error = str(exc)
             log.warning("Фоновый такт волны завершился ошибкой: %s", exc)
@@ -452,6 +493,67 @@ class WaveSyncWorker:
                 self._error = error
                 self._running = False
                 self._cond.notify_all()
+
+    def _wave_sig(self) -> Optional[str]:
+        """Подпись текущего манифеста (или ``None``, если прочитать не вышло)."""
+        try:
+            return self._wave.read()[0]
+        except Exception:  # noqa: BLE001 - состояние может быть заглушкой
+            return None
+
+    def _log_wave_arrival(self, sig_before: Optional[str]) -> None:
+        """INFO о новой волне: сколько пунктов и чем они разложатся.
+
+        Без этой строки не видно ни размера манифеста, ни времени ожидания —
+        а именно они нужны, когда заказы идут чаще обычного.
+        """
+        try:
+            sig_after = self._wave_sig()
+            if sig_after is None or sig_after == sig_before:
+                return
+            waited: Optional[float] = None
+            if self._pending_since is not None:
+                waited = max(0.0, time.monotonic() - self._pending_since)
+            self._pending_since = None
+            _sig, titles, _cursor, _stall = self._wave.read()
+            titles = list(titles)
+            wait_note = (" за %.0f с" % waited) if waited is not None else ""
+            if not titles:
+                log.warning(
+                    "autoplay: волна пустая%s — манифест без пунктов", wait_note
+                )
+                return
+            disk, server = self._split_titles(titles)
+            log.info(
+                "autoplay: волна%s: пунктов %d, с диска %d, с сервера %d",
+                wait_note,
+                len(titles),
+                disk,
+                server,
+            )
+        except Exception as exc:  # noqa: BLE001 - метрика не ломает такт
+            log.debug("Не удалось описать новую волну: %s", exc)
+
+    def _split_titles(self, titles: List[str]) -> Tuple[int, int]:
+        """Сколько пунктов уже на диске и сколько придётся брать с сервера."""
+        try:
+            local_names = local_audio_names(self._cfg.paths.music_dir)
+            server_audio = self._wave.available()
+        except Exception:  # noqa: BLE001 - метрика не критична
+            return (0, 0)
+        disk = server = 0
+        for title in titles:
+            try:
+                resolved = resolve_title(title, server_audio, local_names)
+            except Exception:  # noqa: BLE001
+                resolved = None
+            if resolved is None:
+                continue
+            if resolved[0] == "disk":
+                disk += 1
+            else:
+                server += 1
+        return (disk, server)
 
     def _schedule_once(self) -> None:
         """Такт расписания: пометка смены трека, затем назревшие объявления.
