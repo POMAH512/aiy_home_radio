@@ -450,22 +450,31 @@ def test_abort_discards_prefetched_transient_files(tmp_path, monkeypatch) -> Non
     """Прерванное объявление удаляет синтезированные, но не сыгранные файлы."""
     engine = TTS(AudioConfig(), tmp_path)
     paths = {}
-    for phrase in ("one", "two", "three"):
-        path = tmp_path / f"{phrase}.mp3"
+    started_three = threading.Event()
+    release_three = threading.Event()
+
+    def synth(text: str) -> Path:
+        # Файл появляется именно в момент синтеза (как в жизни). Если создавать
+        # его заранее, тест начнёт «убирать» файл задачи, которая вообще не
+        # стартовала, — и будет зависеть от скорости запуска потоков.
+        if text == "three":
+            started_three.set()
+            release_three.wait(timeout=5.0)
+        if text == "two":
+            # «Два» падает, когда «три» уже в работе: prefetch не отменяем.
+            assert started_three.wait(timeout=5.0)
+            raise RuntimeError("429")
+        path = tmp_path / f"{text}.mp3"
         path.write_bytes(b"mp3")
-        paths[phrase] = path
-    engine._transient.update(paths.values())
+        engine._transient.add(path)
+        paths[text] = path
+        return path
 
     monkeypatch.setattr(
         session_module,
         "split_sentences",
         lambda text, limit=200: ["one", "two", "three"],
     )
-
-    def synth(text: str) -> Path:
-        if text == "two":
-            raise RuntimeError("429")
-        return paths[text]
 
     monkeypatch.setattr(engine, "synthesize", synth)
 
@@ -480,17 +489,25 @@ def test_abort_discards_prefetched_transient_files(tmp_path, monkeypatch) -> Non
             pass
 
     session = AudioSession(_PhrasePlayer(), _Counter(), AnnouncingFlag())
+    discarded = threading.Event()
+
+    def discard(path) -> None:
+        engine.discard_transient(path)
+        if Path(path).name == "three.mp3":
+            discarded.set()
 
     with pytest.raises(RuntimeError, match="429"):
         session.speak_text(
             engine.synthesize,
             "Длинный текст.",
             duck=False,
-            discard=engine.discard_transient,
+            discard=discard,
         )
 
-    deadline = time.monotonic() + 1.0
-    while paths["three"].exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
+    # Отпускаем синтез «три» уже после аборта: колбэк уборки обязан сработать.
+    release_three.set()
+    assert discarded.wait(2.0), "файл несыгранной фразы остался на диске"
+    assert "three" in paths, "«три» не синтезировалась — уборку проверить нечем"
     assert not paths["three"].exists()
     assert paths["three"] not in engine._transient
+

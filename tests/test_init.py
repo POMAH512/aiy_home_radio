@@ -405,7 +405,14 @@ def test_verify_played_flat_is_fail(monkeypatch) -> None:
 
 def test_verify_played_ambiguous_is_done(monkeypatch) -> None:
     """Нет данных (hw_ptr недоступен, sink-input всё же был) → ambiguous."""
-    runner = init.InitRunner(Config(), run=FakeRun(), boot_id="b", card_indexer=lambda: None)
+    runner = init.InitRunner(
+        Config(),
+        run=FakeRun(),
+        boot_id="b",
+        # Плеер задаём явно: тест не должен зависеть от ffmpeg в окружении.
+        player_resolver=lambda path: "ffmpeg",
+        card_indexer=lambda: None,
+    )
     outcome = runner.verify_played(
         Path("/tmp/_probe.wav"),
         play=lambda: None,

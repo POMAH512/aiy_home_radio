@@ -122,6 +122,12 @@ def run_sequence(
                 continue
             if future.done():
                 _discard_later(future)
+            elif future.cancel():
+                # Задача ещё не стартовала — файла нет, убирать нечего.
+                # Отменяем явно здесь, а не в ``shutdown(cancel_futures=True)``:
+                # иначе отмена могла произойти уже ПОСЛЕ подписки на колбэк, и
+                # ``_discard_later`` молча выходил бы на ``cancelled()``.
+                continue
             else:
                 future.add_done_callback(_discard_later)
 
