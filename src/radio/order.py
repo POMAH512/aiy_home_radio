@@ -226,6 +226,39 @@ def disk_first_titles(titles: List[str], local_names: List[str]) -> List[str]:
     return on_disk + rest
 
 
+#: Свёртка для «мягкого» сравнения названий (э/ё → е). Только для матчинга:
+#: канон ``normalize_title`` (общий с сервером) не меняем.
+_FOLD_MAP = str.maketrans({"э": "е", "ё": "е"})
+
+
+def _fold(text: str) -> str:
+    """Свёртка э/ё → е в нормализованной строке (нижний регистр)."""
+    return str(text or "").lower().translate(_FOLD_MAP)
+
+
+def _query_tokens(norm: str) -> List[str]:
+    """Токены запроса с разрезом «буквы|цифры» и свёрткой э/ё.
+
+    ``"ак47 александр"`` → ``["ак", "47", "александр"]``: слитно набранный
+    запрос сопоставляется с нормой «ак 47 триагрутрика …», где цифры — отдельный
+    токен (иначе «ак47» не находил трек и заказ молча уходил в случайную волну).
+    """
+    out: List[str] = []
+    for tok in _fold(norm).split():
+        cur = ""
+        prev_digit: Optional[bool] = None
+        for ch in tok:
+            digit = ch.isdigit()
+            if cur and digit is not prev_digit:
+                out.append(cur)
+                cur = ""
+            cur += ch
+            prev_digit = digit
+        if cur:
+            out.append(cur)
+    return out
+
+
 def match_library(query: str, names: List[str], limit: int = 0) -> List[str]:
     """Подбирает имена локальных аудиофайлов под текст заказа.
 
@@ -242,7 +275,7 @@ def match_library(query: str, names: List[str], limit: int = 0) -> List[str]:
     if not q:
         return []
 
-    q_tokens = q.split()
+    q_tokens = _query_tokens(q)
     exact: List[str] = []
     substring: List[str] = []
     tokens: List[str] = []
@@ -256,7 +289,7 @@ def match_library(query: str, names: List[str], limit: int = 0) -> List[str]:
             exact.append(name)
         elif q in norm:
             substring.append(name)
-        elif q_tokens and all(token in norm for token in q_tokens):
+        elif q_tokens and all(token in _fold(norm) for token in q_tokens):
             tokens.append(name)
 
     result: List[str] = []

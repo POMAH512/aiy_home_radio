@@ -18,6 +18,7 @@ from radio.order import (
     is_error_manifest,
     local_audio_names,
     manifest_from_text,
+    match_library,
     playable_tail,
     submit_order,
     sync_tick,
@@ -530,3 +531,32 @@ def test_server_request_pending_size_aware() -> None:
     assert server_request_pending(WithPending(), "request.txt") is True
     assert server_request_pending(Empty(), "request.txt") is False
     assert server_request_pending(Legacy(), "request.txt") is True
+
+
+# --- match_library: слитный запрос «ак47» должен находить трек ---------------
+
+def test_match_library_slitted_digits_matches() -> None:
+    """Регресс 01.11.2026: «ак47 александр» не находил трек -> заказ уходил
+    в случайную серверную волну. Разрез «буквы|цифры» чинит это."""
+    names = [
+        "АК-47 & Триагрутрика - Александр (2022).ogg",
+        "АК-47 & Триагрутрика - Картель (2022).ogg",
+    ]
+    assert match_library("ак47 александр", names) == [names[0]]
+
+
+def test_match_library_spaced_query_still_works() -> None:
+    names = ["АК-47 & Триагрутрика - Александр (2022).ogg"]
+    assert match_library("ак 47 александр", names) == names
+    assert match_library("АК-47 Александр", names) == names
+
+
+def test_match_library_respects_limit_and_non_audio() -> None:
+    names = [
+        "АК-47 - Альбом.ogg",
+        "АК-47 - Альбом.jpg",
+        "АК-47 - Другой.mp3",
+    ]
+    assert match_library("ак47", names) == [names[0], names[2]]
+    assert match_library("ак47", names, limit=1) == [names[0]]
+    assert match_library("ак47", ["заметка.txt"]) == []
