@@ -15,8 +15,11 @@ from radio.control import RadioController
 from radio.order import (
     _later_file_exists,
     _wave_incoming,
+    known_snapshot_lines,
+    load_known_ids,
     local_audio_names,
     local_refill_names,
+    manifest_entries,
     top_up_tick,
     wave_payload,
 )
@@ -326,6 +329,100 @@ def test_topup_keep_protects_queue_file_from_eviction(tmp_path) -> None:
 
     assert (music / "Playing.ogg").exists()  # играющий защищён
     assert not (music / "Second.ogg").exists()  # вытеснен следующий по давности
+
+
+def test_known_snapshot_lines_v2_marker_and_ids(tmp_path) -> None:
+    """known.txt v2: маркер + ``id|norm`` для известных, ``norm`` для остальных."""
+    cfg = make_config(tmp_path, repeat_guard_minutes=0)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    data = Path(cfg.paths.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    (music / "With Id.ogg").write_bytes(b"x")
+    (music / "Plain.ogg").write_bytes(b"x")
+    (data / "known_ids.json").write_text(
+        json.dumps({"with id": "VID123"}), encoding="utf-8"
+    )
+
+    lines = known_snapshot_lines(cfg)
+
+    assert lines[0] == "#v2"
+    assert "VID123|with id" in lines
+    assert "plain" in lines
+
+
+def test_manifest_entries_parses_v2_columns(tmp_path) -> None:
+    """Манифест v2: ``название<TAB>id<TAB>длительность`` → title и id-карта."""
+    text = "First Song\tVID1\t3:45\nSecond Song\tVID2\t4:10\n"
+
+    _sig, titles, ids = manifest_entries(text)
+
+    assert titles == ["First Song", "Second Song"]
+    assert ids == {"first song": "VID1", "second song": "VID2"}
+
+
+def test_topup_records_video_id_after_download(tmp_path) -> None:
+    """После скачивания id из манифеста сохраняется в known_ids.json."""
+    cfg = make_config(tmp_path, list_target=1, repeat_guard_minutes=0)
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Fresh\tVID123\t3:45",
+        server_files=["Fresh.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+
+    assert fetcher.downloaded == ["Fresh.ogg"]
+    assert load_known_ids(Path(cfg.paths.data_dir)) == {"fresh": "VID123"}
+
+
+def test_topup_records_id_for_existing_file_without_download(tmp_path) -> None:
+    """Файл уже на диске: id запоминается, повторного скачивания нет."""
+    cfg = make_config(tmp_path, list_target=1, repeat_guard_minutes=0)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Fresh.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Fresh\tVID123\t3:45",
+        server_files=["Fresh.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+
+    assert fetcher.downloaded == []
+    assert load_known_ids(Path(cfg.paths.data_dir)) == {"fresh": "VID123"}
+
+
+def test_topup_records_id_for_repeat_skipped_by_guard(tmp_path) -> None:
+    """Повтор пропущен, но id запоминается — сервер отсечёт его по id дальше."""
+    cfg = make_config(tmp_path, list_target=1, repeat_guard_minutes=240)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    data = Path(cfg.paths.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    (music / "Repeat.ogg").write_bytes(b"x")
+    (data / "play_history.json").write_text(
+        json.dumps({"Repeat.ogg": time.time()}), encoding="utf-8"
+    )
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Repeat\tVID9\t4:00",
+        server_files=["Repeat.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == []  # повтор не поставлен
+    assert queue.files == []
+    assert fetcher.downloaded == []
+    assert load_known_ids(data) == {"repeat": "VID9"}
 
 
 def test_topup_stall_then_skips_remainder(tmp_path) -> None:
@@ -663,15 +760,15 @@ def test_topup_remembers_known_after_download(tmp_path) -> None:
 
     top_up_tick(cfg, wave, fetcher, queue)
 
-    # Выложен именно нормализованный снимок диска (файл скачан локально).
-    assert fetcher.known and fetcher.known[-1] == ["solo"]
+    # Выложен именно нормализованный снимок диска (файл скачан локально), v2.
+    assert fetcher.known and fetcher.known[-1] == ["#v2", "solo"]
     # Персистентный known.json из order.py больше НЕ ведётся.
     assert library.load_known(library.known_path(cfg.paths.data_dir)) == []
 
     # Файл удаляем (проигран) и делаем такт — имя уходит из следующего снимка.
     (Path(cfg.paths.music_dir) / "Solo.ogg").unlink()
     top_up_tick(cfg, wave, fetcher, queue)
-    assert fetcher.known[-1] == []
+    assert fetcher.known[-1] == ["#v2"]
 
 
 def test_topup_pushes_empty_known_when_disk_empty(tmp_path) -> None:
@@ -683,7 +780,7 @@ def test_topup_pushes_empty_known_when_disk_empty(tmp_path) -> None:
 
     top_up_tick(cfg, wave, fetcher, queue)
 
-    assert fetcher.known == [[]]
+    assert fetcher.known == [["#v2"]]
 
 
 def test_topup_pushes_known_only_on_change(tmp_path) -> None:
@@ -697,14 +794,14 @@ def test_topup_pushes_known_only_on_change(tmp_path) -> None:
     queue = FakeQueue()
 
     top_up_tick(cfg, wave, fetcher, queue)
-    assert fetcher.known == [["alpha"]]
+    assert fetcher.known == [["#v2", "alpha"]]
 
     top_up_tick(cfg, wave, fetcher, queue)  # снимок не изменился — не пишем
-    assert fetcher.known == [["alpha"]]
+    assert fetcher.known == [["#v2", "alpha"]]
 
     (music / "Beta.ogg").write_bytes(b"x")  # диск изменился — выкладываем заново
     top_up_tick(cfg, wave, fetcher, queue)
-    assert fetcher.known == [["alpha"], ["alpha", "beta"]]
+    assert fetcher.known == [["#v2", "alpha"], ["#v2", "alpha", "beta"]]
 
 
 # --- диск-первый порядок новой волны (матч known в начале хвоста) ---------

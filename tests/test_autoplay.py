@@ -270,7 +270,7 @@ def test_request_pushes_disk_known(tmp_path) -> None:
     _auto(cfg, wave, ctrl, fetcher)._maybe_request()
 
     assert fetcher.requests == ["Viktor Kino"]
-    assert fetcher.known == [["kino gruppa krovi"]]
+    assert fetcher.known == [["#v2", "kino gruppa krovi"]]
 
 
 def test_request_forced_when_untaken_stale(tmp_path) -> None:

@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, Optional
 
 from . import stations as station_catalog
 from .config import Config
-from .order import disk_known_titles, local_audio_names, playable_tail
+from .order import known_snapshot_lines, local_audio_names, playable_tail
 from .yt_fetcher import YtFetcher, server_request_pending
 
 log = logging.getLogger(__name__)
@@ -343,7 +343,7 @@ class Autoplay:
                     return
                 log.warning("autoplay: request.txt протух — повторяю запрос")
             # Режим A: вместе с запросом обновляем снимок диска (known.txt).
-            fetcher.write_known(disk_known_titles(cfg.paths.music_dir))
+            fetcher.write_known(known_snapshot_lines(cfg))
             fetcher.write_request(seed)
         except Exception as exc:  # noqa: BLE001 - сервер внешний
             log.debug("autoplay: запрос пропущен: %s", exc)

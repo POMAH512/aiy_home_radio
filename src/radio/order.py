@@ -73,10 +73,39 @@ def manifest_from_text(text: str, wave_size: int = 0) -> Tuple[str, List[str]]:
     sig = hashlib.sha256((text or "").encode("utf-8")).hexdigest()
     if not text or is_error_manifest(text):
         return sig, []
-    titles = [line.strip() for line in text.splitlines() if line.strip()]
+    titles = []
+    for line in text.splitlines():
+        title = line.split("\t", 1)[0].strip()  # v2: «название<TAB>id<TAB>длительность"
+        if title:
+            titles.append(title)
     if wave_size and wave_size > 0:
         titles = titles[: int(wave_size)]
     return sig, titles
+
+
+def manifest_entries(
+    text: str, wave_size: int = 0
+) -> Tuple[str, List[str], Dict[str, str]]:
+    """Разбирает манифест в ``(sig, titles, ids)``.
+
+    Понимает обе формы строки: legacy ``название`` и v2
+    ``название<TAB>video_id<TAB>длительность``. ``ids`` — ``{норма: video_id}``;
+    нужен, чтобы после скачивания запомнить стабильный идентификатор трека.
+    """
+    sig, titles = manifest_from_text(text, wave_size)
+    ids: Dict[str, str] = {}
+    for line in (text or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        title = parts[0].strip()
+        video_id = parts[1].strip()
+        if not title or not video_id:
+            continue
+        norm = normalize_title(title)
+        if norm:
+            ids[norm] = video_id
+    return sig, titles, ids
 
 
 # --- локальный буфер ------------------------------------------------------
@@ -156,6 +185,87 @@ def disk_known_titles(music_dir: Path) -> List[str]:
         if title:
             names.append(title)
     return names
+
+
+#: Файл клиентского индекса «норма названия → video_id» (контракт v2).
+KNOWN_IDS_FILENAME = "known_ids.json"
+
+#: Маркер версии контракта в первой строке ``known.txt``.
+KNOWN_V2_MARKER = "#v2"
+
+
+def known_ids_path(data_dir: Path) -> Path:
+    """Путь к клиентскому индексу идентификаторов треков."""
+    return Path(data_dir) / KNOWN_IDS_FILENAME
+
+
+def load_known_ids(data_dir: Path) -> Dict[str, str]:
+    """Индекс ``{норма названия: video_id}``; при ошибке/отсутствии — пусто."""
+    try:
+        data = json.loads(known_ids_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(key): str(value)
+        for key, value in data.items()
+        if str(key).strip() and str(value).strip()
+    }
+
+
+def save_known_ids(data_dir: Path, ids: Dict[str, str]) -> None:
+    """Атомарно сохраняет индекс (tmp + ``os.replace``)."""
+    path = known_ids_path(data_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(path) + ".tmp")
+        tmp.write_text(
+            json.dumps(ids, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    except OSError:
+        log.debug("known_ids: не удалось сохранить индекс", exc_info=True)
+
+
+def record_known_id(config, file_name: str, video_id: str) -> None:
+    """Связывает локальный файл с ``video_id`` (дедуп по id на сервере).
+
+    Названия в миксе YouTube приходят локализованными (``Grigory Leps -
+    Waterfall``), а файл yt-dlp сохраняет с оригинальным титулом
+    (``Григорий Лепс - Водопадом``). Строкой их не свести, поэтому как только
+    сервер прислал ``id``, запоминаем связку — дальше трек отсекается по id.
+    """
+    video_id = str(video_id or "").strip()
+    name = Path(str(file_name)).name
+    if not video_id or not name:
+        return
+    norm = normalize_title(Path(name).stem)
+    if not norm:
+        return
+    ids = load_known_ids(config.paths.data_dir)
+    if ids.get(norm) == video_id:
+        return
+    ids[norm] = video_id
+    save_known_ids(config.paths.data_dir, ids)
+
+
+def known_snapshot_lines(config) -> List[str]:
+    """Строки ``known.txt`` v2: маркер ``#v2`` + ``id|norm`` (или просто ``norm``).
+
+    Маркер шлём ВСЕГДА — он говорит серверу, что клиент понимает манифест с
+    ``id``/``длительностью``; до первого такого клиента сервер отвечает старым
+    форматом. Пока индекс пуст, строки идут как раньше (только норма).
+    """
+    ids = load_known_ids(config.paths.data_dir)
+    lines = [KNOWN_V2_MARKER]
+    for name in local_audio_names(config.paths.music_dir):
+        norm = normalize_title(Path(name).stem)
+        if not norm:
+            continue
+        video_id = ids.get(norm)
+        lines.append(f"{video_id}|{norm}" if video_id else norm)
+    return lines
 
 
 def recent_play_norms(config, now: Optional[float] = None) -> set:
@@ -754,7 +864,7 @@ def _push_known(config, fetcher) -> None:
     if writer is None:
         return
     try:
-        names = disk_known_titles(config.paths.music_dir)
+        names = known_snapshot_lines(config)
         key = str(Path(config.paths.data_dir))
         if _KNOWN_PUSHED.get(key) == names:
             return
@@ -771,6 +881,7 @@ def _download_to_library(
     name: str,
     local_names: List[str],
     delete_remote: bool,
+    video_id: Optional[str] = None,
 ) -> Optional[str]:
     """Скачивает файл в библиотеку (и удаляет на сервере); ``None`` при сбое.
 
@@ -778,6 +889,9 @@ def _download_to_library(
     (сервер иногда присылает пункт, который у нас уже есть: он не знал о
     скачивании на момент формирования манифеста). Иначе текущий трек
     перезаписывался бы прямо во время проигрывания.
+
+    ``video_id`` (контракт v2) запоминается в клиентском индексе, чтобы
+    сервер дальше отсекал трек по id, а не по локализованному названию.
     """
     existing = Path(music_dir) / Path(str(name)).name
     if existing.is_file():
@@ -785,6 +899,7 @@ def _download_to_library(
         if base not in local_names:
             local_names.append(base)
         log.info("Пункт уже на диске — скачивание не нужно: %s", base)
+        record_known_id(config, base, video_id or "")
         if delete_remote:
             try:
                 fetcher.delete_remote(name)
@@ -802,7 +917,18 @@ def _download_to_library(
             log.debug("Не удалось удалить %r на сервере", name, exc_info=True)
     if path.name not in local_names:
         local_names.append(path.name)
+    record_known_id(config, path.name, video_id or "")
     return path.name
+
+
+def _local_name_by_norm(local_names: List[str], norm: str) -> Optional[str]:
+    """Локальный файл с такой же нормализованной формой названия (или ``None``)."""
+    if not norm:
+        return None
+    for name in local_names:
+        if normalize_title(Path(str(name)).stem) == norm:
+            return Path(str(name)).name
+    return None
 
 
 def _trim_library(
@@ -942,7 +1068,7 @@ def top_up_tick(
     # строит волну вокруг сида, присылал ту же песню вторым кругом.
     recent_norms = recent_play_norms(config)
     text = fetcher.read_playlist_raw() or ""
-    sig, titles = manifest_from_text(text, int(config.youtubot.wave_size))
+    sig, titles, ids_by_norm = manifest_entries(text, int(config.youtubot.wave_size))
     # НОВАЯ волна: диск-совпадения (матч манифеста с локальной библиотекой) — в
     # начало хвоста, чтобы забрать их первыми. При смене ``sig`` курсор и так
     # сбрасывается. При НЕизменном ``sig`` порядок НЕ трогаем (иначе поедет курсор).
@@ -1056,7 +1182,14 @@ def top_up_tick(
         want = normalize_title(title)
         if want and want in recent_norms:
             # Уже звучало в окне антиповтора (текущий трек/недавний пункт) —
-            # повтор не нужен ни с диска, ни с сервера.
+            # повтор не нужен ни с диска, ни с сервера. Если сервер прислал id,
+            # запоминаем его для локального файла: тогда в следующий раз сервер
+            # отсечёт трек по id, даже если название в миксе было другим.
+            video_id = ids_by_norm.get(want, "")
+            if video_id:
+                local = _local_name_by_norm(local_names, want)
+                if local:
+                    record_known_id(config, local, video_id)
             log.info("Пункт волны уже играл недавно — пропускаю: %r", title)
             if _floor_blocked():
                 _hold()
@@ -1120,11 +1253,15 @@ def top_up_tick(
         local_name = Path(name).name
         if local_name in present or name in present:
             # Уже стоит в очереди — добавлять нечего. Пункт забран: пол не мешает.
+            if ids_by_norm.get(want):
+                record_known_id(config, local_name, ids_by_norm[want])
             _advance()
             continue
 
         if kind == "disk":
             ok = bool(queue.add_local(local_name))
+            if ok:
+                record_known_id(config, local_name, ids_by_norm.get(want, ""))
         else:
             _trim_library(
                 config,
@@ -1133,7 +1270,13 @@ def top_up_tick(
                 reserve=1,
             )
             saved = _download_to_library(
-                config, fetcher, music_dir, name, local_names, delete_remote
+                config,
+                fetcher,
+                music_dir,
+                name,
+                local_names,
+                delete_remote,
+                video_id=ids_by_norm.get(want, ""),
             )
             if saved is None:
                 ok = False
@@ -1165,6 +1308,11 @@ def top_up_tick(
         for name in sorted(server_audio):
             if need <= 0:
                 break
+            leftover_norm = normalize_title(Path(str(name)).stem)
+            if leftover_norm and leftover_norm in recent_norms:
+                # Файл сервера — повтор из окна антиповтора: в очередь не берём.
+                log.info("Файл сервера уже играл недавно — пропускаю: %r", name)
+                continue
             _trim_library(
                 config,
                 music_dir,
@@ -1172,7 +1320,15 @@ def top_up_tick(
                 reserve=1,
             )
             saved = _download_to_library(
-                config, fetcher, music_dir, name, local_names, delete_remote
+                config,
+                fetcher,
+                music_dir,
+                name,
+                local_names,
+                delete_remote,
+                video_id=ids_by_norm.get(
+                    normalize_title(Path(str(name)).stem), ""
+                ),
             )
             if saved is None:
                 continue
