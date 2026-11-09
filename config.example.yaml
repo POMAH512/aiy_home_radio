@@ -172,5 +172,6 @@ autoplay:
   seed_cooldown_seconds: 1800.0  # не повторять один сид чаще, чем раз в N сек
   pending_seconds: 300.0    # пауза после запроса, пока сервер готовит пачку, сек
   wave_stall_seconds: 120.0 # ждать недоступный пункт волны, сек, затем пропуск
+  repeat_guard_minutes: 240 # окно антиповтора, мин: игравшее недавно не ставим снова (0 = выкл)
   fallback_enabled: true    # играть станцию, когда очередь пуста (без тишины)
   fallback_station: europa-plus  # id станции из stations.py для фолбэка

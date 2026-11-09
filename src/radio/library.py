@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from .playlist import AUDIO_EXTENSIONS
 
@@ -138,11 +138,16 @@ def _audio_files(directory: Path) -> List[Path]:
 
 
 def evict_to_fit(
-    directory: Path, buffer_size: int, history: Dict[str, float]
+    directory: Path,
+    buffer_size: int,
+    history: Dict[str, float],
+    keep: Optional[Iterable[str]] = None,
 ) -> List[str]:
     """Вытесняет самые давно использованные треки, пока файлов > ``buffer_size``.
 
     Ключ вытеснения: ``history.get(name)``, иначе время изменения файла (mtime).
+    ``keep`` — имена, которые удалять НЕЛЬЗЯ (текущий трек и очередь MPD):
+    они не считаются вытесняемыми, но входят в общий размер.
     Возвращает список имён удалённых файлов.
     """
     tracks = _audio_files(directory)
@@ -150,6 +155,8 @@ def evict_to_fit(
     overflow = len(tracks) - limit
     if overflow <= 0:
         return []
+
+    keep_names = {Path(str(name)).name for name in (keep or ())}
 
     def recency(path: Path) -> float:
         recorded = history.get(path.name)
@@ -162,7 +169,11 @@ def evict_to_fit(
 
     tracks.sort(key=recency)
     removed: List[str] = []
-    for path in tracks[:overflow]:
+    for path in tracks:
+        if len(tracks) - len(removed) <= limit:
+            break
+        if path.name in keep_names:
+            continue  # играет/стоит в очереди — не трогаем
         try:
             path.unlink()
             removed.append(path.name)

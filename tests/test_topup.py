@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import time
 from pathlib import Path
@@ -32,6 +33,8 @@ def make_config(
     request_margin=1,
     delete=True,
     local_refill=True,
+    repeat_guard_minutes=240,
+    local_first=False,
 ):
     """Минимальный конфиг (duck-typed) для order.top_up_tick."""
     return SimpleNamespace(
@@ -58,6 +61,8 @@ def make_config(
             request_margin=request_margin,
             server_refill_at=1,
             local_refill=local_refill,
+            repeat_guard_minutes=repeat_guard_minutes,
+            local_first=local_first,
         ),
     )
 
@@ -206,6 +211,121 @@ def test_topup_skips_item_when_later_server_file_exists(tmp_path) -> None:
     assert result["added"] == ["Later.ogg"]
     assert queue.files == ["Later.ogg"]
     assert wave.read()[2] == 2  # оба пункта пройдены
+
+
+def test_topup_skips_recently_played_item(tmp_path) -> None:
+    """Пункт, игравший в окне антиповтора, не ставится второй раз (и не качается)."""
+    cfg = make_config(tmp_path, list_target=3, repeat_guard_minutes=240)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    data = Path(cfg.paths.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    (music / "Repeat.ogg").write_bytes(b"x")
+    (data / "play_history.json").write_text(
+        json.dumps({"Repeat.ogg": time.time()}), encoding="utf-8"
+    )
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Repeat\nFresh", server_files=["Fresh.ogg"], request_present=False
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Fresh.ogg"]
+    assert queue.files == ["Fresh.ogg"]  # повтора нет
+    assert wave.read()[2] == 2  # пропущенный пункт пройден курсором
+
+
+def test_topup_does_not_redownload_existing_file(tmp_path) -> None:
+    """Файл уже на диске: пункт манифеста ставится из библиотеки, без скачивания."""
+    cfg = make_config(tmp_path, list_target=3, repeat_guard_minutes=0)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Old.ogg").write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Old", server_files=["Old.ogg"], request_present=False
+    )
+    queue = FakeQueue()
+
+    top_up_tick(cfg, wave, fetcher, queue)
+
+    assert fetcher.downloaded == []  # не перекачиваем
+    assert queue.files == ["Old.ogg"]
+
+
+def test_topup_local_first_fills_from_disk_without_downloads(tmp_path) -> None:
+    """``autoplay.local_first``: очередь набирается с диска, сервер не трогаем."""
+    cfg = make_config(tmp_path, list_target=3, local_first=True)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    for name in ("Lib A.ogg", "Lib B.ogg", "Lib C.ogg"):
+        (music / name).write_bytes(b"x")
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Srv One\nSrv Two",
+        server_files=["Srv One.ogg", "Srv Two.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Lib A.ogg", "Lib B.ogg", "Lib C.ogg"]
+    assert fetcher.downloaded == []  # ни одного скачивания
+    assert wave.read()[2] == 0  # курсор манифеста не двигали
+
+
+def test_topup_evicts_oldest_when_buffer_exceeded(tmp_path) -> None:
+    """Потолок библиотеки: перед скачиванием вытесняется самый давний (LRU)."""
+    cfg = make_config(tmp_path, list_target=2, buffer_size=2, repeat_guard_minutes=0)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    data = Path(cfg.paths.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    (music / "Old.ogg").write_bytes(b"x")
+    (music / "Keep.ogg").write_bytes(b"x")
+    (data / "play_history.json").write_text(
+        json.dumps({"Old.ogg": 1000.0, "Keep.ogg": time.time()}), encoding="utf-8"
+    )
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Srv", server_files=["Srv.ogg"], request_present=False
+    )
+    queue = FakeQueue(["Keep.ogg"])
+
+    top_up_tick(cfg, wave, fetcher, queue)
+
+    assert not (music / "Old.ogg").exists()  # самый давний вытеснен
+    assert (music / "Keep.ogg").exists()  # в очереди — защищён
+    assert (music / "Srv.ogg").exists()
+    assert queue.files == ["Keep.ogg", "Srv.ogg"]
+
+
+def test_topup_keep_protects_queue_file_from_eviction(tmp_path) -> None:
+    """Файл из очереди (в т.ч. играющий) не вытесняется даже как самый давний."""
+    cfg = make_config(tmp_path, list_target=2, buffer_size=1, repeat_guard_minutes=0)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    data = Path(cfg.paths.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    (music / "Playing.ogg").write_bytes(b"x")
+    (music / "Second.ogg").write_bytes(b"x")
+    (data / "play_history.json").write_text(
+        json.dumps({"Playing.ogg": 1000.0, "Second.ogg": time.time()}),
+        encoding="utf-8",
+    )
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Srv", server_files=["Srv.ogg"], request_present=False
+    )
+    queue = FakeQueue(["Playing.ogg"])
+
+    top_up_tick(cfg, wave, fetcher, queue)
+
+    assert (music / "Playing.ogg").exists()  # играющий защищён
+    assert not (music / "Second.ogg").exists()  # вытеснен следующий по давности
 
 
 def test_topup_stall_then_skips_remainder(tmp_path) -> None:

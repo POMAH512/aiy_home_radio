@@ -310,6 +310,14 @@ class AutoplayConfig:
     #: Добирать буфер из локальной библиотеки, когда манифест и сервер ничего
     #: не дают.
     local_refill: bool = True
+    #: Окно антиповтора, мин: пункт волны, который играл в этом окне (и текущий
+    #: трек), повторно в очередь не ставится и повторно не скачивается.
+    #: ``0`` — выключено (старое поведение: манифест берётся как есть).
+    repeat_guard_minutes: int = 240
+    #: Сначала набирать очередь из ЛОКАЛЬНОЙ библиотеки (самые «забытые» первыми),
+    #: и только когда в ней не осталось непрослушанных треков — брать волну с
+    #: сервера. ``false`` — старое поведение (источник — манифест сервера).
+    local_first: bool = True
     #: Если локальная очередь пуста — играть станцию, чтобы не было тишины.
     fallback_enabled: bool = True
     #: id станции из ``stations.py`` для фолбэка.
@@ -577,6 +585,10 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         wave_stall_seconds=float(autoplay_data.get("wave_stall_seconds", 120.0)),
         request_stale_seconds=float(autoplay_data.get("request_stale_seconds", 1800.0)),
         local_refill=_as_bool(autoplay_data.get("local_refill"), True),
+        repeat_guard_minutes=max(
+            0, min(1440, int(autoplay_data.get("repeat_guard_minutes", 240)))
+        ),
+        local_first=_as_bool(autoplay_data.get("local_first"), True),
         fallback_enabled=_as_bool(autoplay_data.get("fallback_enabled"), True),
         fallback_station=str(autoplay_data.get("fallback_station", "europa-plus")),
     )
@@ -846,6 +858,18 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     if get("RADIO_AUTOPLAY_LOCAL_REFILL"):
         cfg.autoplay.local_refill = _as_bool(
             get("RADIO_AUTOPLAY_LOCAL_REFILL"), cfg.autoplay.local_refill
+        )
+    if get("RADIO_AUTOPLAY_REPEAT_GUARD_MINUTES"):
+        cfg.autoplay.repeat_guard_minutes = max(
+            0,
+            min(
+                1440,
+                int(get("RADIO_AUTOPLAY_REPEAT_GUARD_MINUTES")),
+            ),
+        )
+    if get("RADIO_AUTOPLAY_LOCAL_FIRST"):
+        cfg.autoplay.local_first = _as_bool(
+            get("RADIO_AUTOPLAY_LOCAL_FIRST"), cfg.autoplay.local_first
         )
     if get("RADIO_AUTOPLAY_FALLBACK_ENABLED"):
         cfg.autoplay.fallback_enabled = _as_bool(

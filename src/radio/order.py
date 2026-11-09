@@ -98,19 +98,24 @@ def local_refill_names(
     queued: Iterable[str],
     history: Dict[str, float],
     limit: int,
+    exclude_norms: Optional[set] = None,
 ) -> List[str]:
     """Файлы библиотеки для добора в буфер: сначала самые «забытые» (LRU).
 
     ``queued`` — имена, которые уже стоят в очереди MPD (их не предлагаем),
     ``history`` — {имя: ts} из play_history.json; при отсутствии метки берём mtime.
+    ``exclude_norms`` — нормализованные названия, которые не предлагаем вовсе
+    (антиповтор: недавно игравшие треки).
     """
     if limit <= 0:
         return []
     queued_names = {Path(str(name)).name for name in queued}
+    skip = exclude_norms or set()
     names = [
         name
         for name in local_audio_names(music_dir)
         if Path(str(name)).name not in queued_names
+        and (not skip or normalize_title(Path(str(name)).stem) not in skip)
     ]
 
     def sort_key(name: str) -> Tuple[float, str]:
@@ -151,6 +156,46 @@ def disk_known_titles(music_dir: Path) -> List[str]:
         if title:
             names.append(title)
     return names
+
+
+def recent_play_norms(config, now: Optional[float] = None) -> set:
+    """Нормализованные названия треков, игравших в окне антиповтора.
+
+    Сервер строит волну вокруг текущего трека (сида) и не всегда исключает то,
+    что уже лежит у клиента: в манифест попадают и текущая песня, и только что
+    скачанные пункты. Здесь собираем «уже звучало недавно», чтобы не ставить это
+    в очередь второй раз.
+
+    Окно — ``autoplay.repeat_guard_minutes`` (``0`` — выключено). История —
+    ``data/play_history.json``, её пишет :mod:`radio.tracklog`.
+    """
+    try:
+        minutes = int(
+            getattr(getattr(config, "autoplay", None), "repeat_guard_minutes", 240) or 0
+        )
+    except (TypeError, ValueError):
+        minutes = 240
+    if minutes <= 0:
+        return set()
+    try:
+        history = library.load_play_history(
+            library.history_path(config.paths.data_dir)
+        )
+    except Exception as exc:  # noqa: BLE001 - история не критична для такта
+        log.debug("Не удалось прочитать историю для антиповтора: %s", exc)
+        return set()
+    moment = float(now) if now is not None else time.time()
+    cutoff = moment - minutes * 60
+    recent = set()
+    for name, ts in history.items():
+        if not isinstance(ts, (int, float)):
+            continue
+        if float(ts) < cutoff:
+            continue
+        title = normalize_title(Path(str(name)).stem)
+        if title:
+            recent.add(title)
+    return recent
 
 
 # --- сопоставление названий волны ----------------------------------------
@@ -727,7 +772,26 @@ def _download_to_library(
     local_names: List[str],
     delete_remote: bool,
 ) -> Optional[str]:
-    """Скачивает файл в библиотеку (и удаляет на сервере); ``None`` при сбое."""
+    """Скачивает файл в библиотеку (и удаляет на сервере); ``None`` при сбое.
+
+    Если файл с таким именем уже лежит в библиотеке — НЕ качаем его заново
+    (сервер иногда присылает пункт, который у нас уже есть: он не знал о
+    скачивании на момент формирования манифеста). Иначе текущий трек
+    перезаписывался бы прямо во время проигрывания.
+    """
+    existing = Path(music_dir) / Path(str(name)).name
+    if existing.is_file():
+        base = existing.name
+        if base not in local_names:
+            local_names.append(base)
+        log.info("Пункт уже на диске — скачивание не нужно: %s", base)
+        if delete_remote:
+            try:
+                fetcher.delete_remote(name)
+            except Exception:  # noqa: BLE001
+                log.debug("Не удалось удалить %r на сервере", name, exc_info=True)
+        return base
+
     path = fetcher.download(name, music_dir)
     if path is None:
         return None
@@ -739,6 +803,50 @@ def _download_to_library(
     if path.name not in local_names:
         local_names.append(path.name)
     return path.name
+
+
+def _trim_library(
+    config,
+    music_dir: Path,
+    keep: Any = None,
+    reserve: int = 0,
+) -> List[str]:
+    """Держит библиотеку в пределах ``youtubot.buffer_size`` (LRU, с защитой ``keep``).
+
+    Живой путь (``top_up_tick``) раньше не проверял размер вовсе: файлы копились
+    безгранично (на 09.11.2026 — 804 при дефолтном лимите 500). Здесь вызываем
+    вытеснение там, где реально происходит скачивание.
+
+    :param keep: имена, которые удалять нельзя (текущий трек и очередь MPD).
+    :param reserve: сколько свободных слотов оставить (перед скачиванием — 1).
+    """
+    try:
+        limit = max(
+            0,
+            int(getattr(getattr(config, "youtubot", None), "buffer_size", 0) or 0),
+        )
+    except (TypeError, ValueError):
+        return []
+    if limit <= 0:
+        return []
+    goal = max(0, limit - max(0, int(reserve)))
+    try:
+        total = len(local_audio_names(music_dir))
+    except OSError as exc:
+        log.debug("Потолок библиотеки: не удалось посчитать файлы: %s", exc)
+        return []
+    if total <= goal:
+        return []
+    history = library.load_play_history(library.history_path(config.paths.data_dir))
+    removed = library.evict_to_fit(music_dir, goal, history, keep=keep)
+    if removed:
+        log.info(
+            "Вытеснено из библиотеки: %d (потолок %d, было файлов %d)",
+            len(removed),
+            limit,
+            total,
+        )
+    return removed
 
 
 def _finish_pending(wave: WaveState, fetcher, config, added: List[str], new_wave: bool) -> None:
@@ -829,6 +937,10 @@ def top_up_tick(
     wave.set_available(server_audio)
 
     local_names = local_audio_names(music_dir)
+    # Антиповтор: пункты волны, звучавшие недавно (включая текущий трек — он же
+    # сид запроса), повторно не ставим и не качаем. Без этого сервер, который
+    # строит волну вокруг сида, присылал ту же песню вторым кругом.
+    recent_norms = recent_play_norms(config)
     text = fetcher.read_playlist_raw() or ""
     sig, titles = manifest_from_text(text, int(config.youtubot.wave_size))
     # НОВАЯ волна: диск-совпадения (матч манифеста с локальной библиотекой) — в
@@ -871,6 +983,7 @@ def top_up_tick(
         drained = _drain_when_full(
             config, wave, fetcher, music_dir, server_audio, local_names
         )
+        _trim_library(config, music_dir, keep=set(present) | set(drained))
         _finish_pending(wave, fetcher, config, added, new_wave)
         return {
             "added": added,
@@ -880,6 +993,35 @@ def top_up_tick(
         }
 
     incoming_cache: Optional[bool] = None
+
+    # Локальная библиотека — ПЕРВЫЙ источник. Пока в ней есть треки, которые
+    # давно не играли, волну не трогаем: скачиваний нет вообще, играем с диска.
+    # К серверу обращаемся, только когда кандидатов в библиотеке не осталось
+    # (всё проиграно в окне антиповтора).
+    if getattr(getattr(config, "autoplay", None), "local_first", True):
+        history = library.load_play_history(
+            library.history_path(config.paths.data_dir)
+        )
+        picks = local_refill_names(
+            music_dir, set(present), history, need, exclude_norms=recent_norms
+        )
+        for name in picks:
+            try:
+                queue.add_local(name)
+            except Exception as exc:  # noqa: BLE001 - один сбойный файл не рвёт такт
+                log.warning("С диска: не удалось поставить %r: %s", name, exc)
+                break
+            present.add(name)
+            added.append(name)
+            need -= 1
+            log.info("С диска: %s", name)
+        if need <= 0:
+            return {
+                "added": added,
+                "new_wave": new_wave,
+                "pending": wave.is_pending(),
+                "drained": drained,
+            }
 
     def _incoming() -> bool:
         """Дешёвая проверка «волна едет» с кэшем на такт (SFTP не дёргаем зря)."""
@@ -911,6 +1053,16 @@ def top_up_tick(
 
     while need > 0 and cursor < len(titles_list):
         title = titles_list[cursor]
+        want = normalize_title(title)
+        if want and want in recent_norms:
+            # Уже звучало в окне антиповтора (текущий трек/недавний пункт) —
+            # повтор не нужен ни с диска, ни с сервера.
+            log.info("Пункт волны уже играл недавно — пропускаю: %r", title)
+            if _floor_blocked():
+                _hold()
+                break
+            _advance()
+            continue
         resolved = resolve_title(title, server_audio, local_names)
 
         if resolved is None:
@@ -974,6 +1126,12 @@ def top_up_tick(
         if kind == "disk":
             ok = bool(queue.add_local(local_name))
         else:
+            _trim_library(
+                config,
+                music_dir,
+                keep=set(present) | set(added),
+                reserve=1,
+            )
             saved = _download_to_library(
                 config, fetcher, music_dir, name, local_names, delete_remote
             )
@@ -1007,6 +1165,12 @@ def top_up_tick(
         for name in sorted(server_audio):
             if need <= 0:
                 break
+            _trim_library(
+                config,
+                music_dir,
+                keep=set(present) | set(added),
+                reserve=1,
+            )
             saved = _download_to_library(
                 config, fetcher, music_dir, name, local_names, delete_remote
             )
@@ -1027,7 +1191,11 @@ def top_up_tick(
             library.history_path(config.paths.data_dir)
         )
         picks = local_refill_names(
-            music_dir, set(present) | set(added), history, need
+            music_dir,
+            set(present) | set(added),
+            history,
+            need,
+            exclude_norms=recent_norms,
         )
         for name in picks:
             try:
@@ -1041,6 +1209,10 @@ def top_up_tick(
             added.append(name)
             need -= 1
             log.info("Добор из библиотеки: %s", name)
+
+    # Страховка по размеру: библиотека не должна превышать buffer_size.
+    # keep — всё, что стоит в очереди (включая текущий трек), не удаляем.
+    _trim_library(config, music_dir, keep=set(present) | set(added))
 
     _finish_pending(wave, fetcher, config, added, new_wave)
     return {

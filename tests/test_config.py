@@ -161,6 +161,8 @@ def test_autoplay_defaults(tmp_path) -> None:
     assert cfg.autoplay.wave_stall_seconds == 120.0
     assert cfg.autoplay.fallback_enabled is True
     assert cfg.autoplay.fallback_station == "europa-plus"
+    assert cfg.autoplay.repeat_guard_minutes == 240
+    assert cfg.autoplay.local_first is True
 
 
 def test_autoplay_env_override(tmp_path, monkeypatch) -> None:
@@ -174,6 +176,13 @@ def test_autoplay_env_override(tmp_path, monkeypatch) -> None:
     assert cfg.autoplay.server_refill_at == 2
     assert cfg.autoplay.fallback_enabled is False
     assert cfg.autoplay.fallback_station == "retro-fm"
+
+
+def test_autoplay_repeat_guard_env_override(tmp_path, monkeypatch) -> None:
+    """``RADIO_AUTOPLAY_REPEAT_GUARD_MINUTES`` задаёт окно антиповтора."""
+    monkeypatch.setenv("RADIO_AUTOPLAY_REPEAT_GUARD_MINUTES", "90")
+    cfg = load_config(tmp_path / "нет.yaml")
+    assert cfg.autoplay.repeat_guard_minutes == 90
 
 
 def test_audio_playback_defaults(tmp_path) -> None:
