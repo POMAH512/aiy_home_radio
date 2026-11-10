@@ -19,6 +19,7 @@ from radio.order import (
     local_audio_names,
     manifest_from_text,
     match_library,
+    place_order_now,
     playable_tail,
     submit_order,
     sync_tick,
@@ -56,10 +57,14 @@ class StubFetcher:
         self.downloaded = []
         self.deleted = []
         self.requested = None
+        self.known = []
 
     def request(self, query, known_titles=None):
         self.requested = (query, list(known_titles or []))
         self._request = True
+
+    def write_known(self, names):
+        self.known.append(list(names))
 
     def list_remote_media(self):
         return list(self._server)
@@ -91,6 +96,27 @@ class StubPlaylist:
 
     def list_tracks(self):
         return [Path(n) for n in self._names]
+
+
+class StubController:
+    """Мини-контроллер для ``place_order_now`` (без MPD)."""
+
+    def __init__(self, names=None):
+        self.playlist = StubPlaylist(list(names or []))
+        self._files = []
+        self.added = []
+
+    def clear_pending(self):
+        pass
+
+    def queue_files(self):
+        return list(self._files)
+
+    def add_local(self, name):
+        base = Path(name).name
+        self._files.append(base)
+        self.added.append(base)
+        return True
 
 
 class _TopQueue:
@@ -411,19 +437,29 @@ def test_disk_known_titles_matches_local_files(tmp_path) -> None:
     assert sorted(disk_known_titles(music)) == ["dolphin vesna", "kino gruppa krovi"]
 
 
-def test_known_titles_cover_whole_library(tmp_path) -> None:
-    """known.txt содержит нормализованные имена ВСЕХ локальных треков."""
+def test_place_order_pushes_v2_known_before_request(tmp_path) -> None:
+    """Перед ``request.txt`` сервер получает снимок диска v2 (маркер ``#v2``).
+
+    Регресс 10.11.2026: заказ выкладывал ``known.txt`` БЕЗ маркера (список
+    очереди), сервер отвечал манифестом v1 — дедуп по ``video_id`` при заказах
+    не работал.
+    """
     cfg = make_config(tmp_path)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Kino - Gruppa Krovi (Official Video).ogg").write_bytes(b"x")
     wave = WaveState(tmp_path / "ws.json")
-    playlist = StubPlaylist(
-        ["Kino - Gruppa Krovi (Official Video).ogg", "Dolphin - Vesna.ogg"]
-    )
     fetcher = StubFetcher()
+    controller = StubController(["Kino - Gruppa Krovi (Official Video).ogg"])
 
-    submit_order(wave, fetcher, playlist, "query", cfg.youtubot.pending_seconds)
+    queued = place_order_now(cfg, controller, wave, fetcher, "Kino")
 
+    assert queued == ["Kino - Gruppa Krovi (Official Video).ogg"]  # локальное совпадение
+    assert fetcher.known and fetcher.known[-1][0] == "#v2"
+    assert "kino gruppa krovi" in fetcher.known[-1]
     assert fetcher.requested is not None
-    assert sorted(fetcher.requested[1]) == ["dolphin vesna", "kino gruppa krovi"]
+    assert fetcher.requested[0] == "Kino"
+    assert wave.is_pending() is True
 
 
 # --- pending --------------------------------------------------------------
@@ -433,14 +469,13 @@ def test_submit_order_sets_pending(tmp_path) -> None:
     cfg = make_config(tmp_path)
     wave = WaveState(tmp_path / "ws.json")
     fetcher = StubFetcher()
-    playlist = StubPlaylist(["Kino - Gruppa Krovi (Official Video).ogg"])
 
-    submit_order(wave, fetcher, playlist, "  Дельфин  ", cfg.youtubot.pending_seconds)
+    submit_order(wave, fetcher, "  Дельфин  ", cfg.youtubot.pending_seconds)
 
     assert wave.is_pending() is True
     assert fetcher.requested is not None
     assert fetcher.requested[0] == "Дельфин"
-    assert fetcher.requested[1] == ["kino gruppa krovi"]
+    assert fetcher.requested[1] == []  # known.txt пишет place_order_now, не submit_order
 
 
 def test_submit_order_empty_raises(tmp_path) -> None:
@@ -449,7 +484,7 @@ def test_submit_order_empty_raises(tmp_path) -> None:
     wave = WaveState(tmp_path / "ws.json")
     fetcher = StubFetcher()
     with pytest.raises(ValueError):
-        submit_order(wave, fetcher, StubPlaylist([]), "   ", cfg.youtubot.pending_seconds)
+        submit_order(wave, fetcher, "   ", cfg.youtubot.pending_seconds)
     assert wave.is_pending() is False
     assert fetcher.requested is None
 

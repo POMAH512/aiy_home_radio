@@ -162,7 +162,6 @@ def test_autoplay_defaults(tmp_path) -> None:
     assert cfg.autoplay.fallback_enabled is True
     assert cfg.autoplay.fallback_station == "europa-plus"
     assert cfg.autoplay.repeat_guard_minutes == 240
-    assert cfg.autoplay.local_first is True
 
 
 def test_autoplay_env_override(tmp_path, monkeypatch) -> None:

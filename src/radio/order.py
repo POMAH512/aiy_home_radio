@@ -475,8 +475,13 @@ def match_library(query: str, names: List[str], limit: int = 0) -> List[str]:
 
 # --- заказ и такт ---------------------------------------------------------
 
-def submit_order(wave: WaveState, fetcher, playlist, query: str, pending_seconds: float) -> None:
+def submit_order(wave: WaveState, fetcher, query: str, pending_seconds: float) -> None:
     """Отправляет запрос на сервер и поднимает флаг «грузится волна» (TTL).
+
+    ``known.txt`` выкладывает вызывающая сторона (``place_order_now`` через
+    ``_push_known``): это должен быть СНИМОК диска в формате v2 с маркером
+    ``#v2``, иначе сервер отвечает старым манифестом и дедуп по ``video_id``
+    не работает (так было 10.11.2026: заказы уходили с ``v2=False``).
 
     :raises ValueError: пустой запрос;
     :raises Exception: сетевые сбои пробрасываются (веб-слой → 502).
@@ -484,7 +489,7 @@ def submit_order(wave: WaveState, fetcher, playlist, query: str, pending_seconds
     query = str(query).strip()
     if not query:
         raise ValueError("Пустой запрос")
-    fetcher.request(query, known_titles=known_titles(playlist))
+    fetcher.request(query)
     wave.set_pending(True, ttl=pending_seconds)
 
 
@@ -519,8 +524,10 @@ def place_order_now(cfg, controller, wave, fetcher, query: str) -> List[str]:
     except Exception as exc:  # noqa: BLE001 - MPD может быть недоступен
         log.warning("Заказ: не удалось поставить локальные совпадения: %s", exc)
 
-    # 2) Отправляем запрос на внешний сервер (новая волна).
-    submit_order(wave, fetcher, controller.playlist, query, cfg.youtubot.pending_seconds)
+    # 2) Снимок диска (v2, с маркером #v2) — ДО request.txt: сервер решает по
+    #    нему, что качать, и пишет манифест в формате с video_id.
+    _push_known(cfg, fetcher)
+    submit_order(wave, fetcher, query, cfg.youtubot.pending_seconds)
     return queued
 
 
@@ -1048,17 +1055,21 @@ def top_up_tick(
 ) -> Dict[str, object]:
     """Один такт топ-апа ЖИВОЙ очереди до ``list_target`` по манифесту волны.
 
-    Порт rpi ``WaveFetcher._replenish``: держим очередь MPD в размере
-    ``list_target`` строго в порядке манифеста. Для пункта волны:
+    Волна (манифест ``playlist.txt``) — ПЕРВЫЙ и главный источник. Идём по
+    курсору и для каждого пункта:
 
-    - есть на сервере → качаем в библиотеку (``mpd.update``), ставим в очередь;
-    - есть на диске → подставляем оттуда;
-    - нет нигде → ждём волну, но не дольше ``wave_stall_seconds``; если сервер
-      уже перешагнул пункт (есть файл следующего) — пропускаем сразу.
+    - есть на диске → ставим оттуда (не качаем), курсор дальше;
+    - готов на сервере → забираем уже скачанный файл (SFTP) и ставим в очередь;
+    - уже звучал в окне антиповтора → пропускаем пункт;
+    - нет ни на диске, ни на сервере → пропускаем: сервер пишет манифест ПОСЛЕ
+      загрузки файлов, ждать нечего. Хвост пустеет — автопродление заказывает
+      новую волну по последнему треку.
 
-    Когда очередь полна — ``_drain_when_full`` сохраняет готовые файлы сервера в
-    библиотеку, чтобы новый заказ их не стёр. На сервер выкладывается СНИМОК
-    диска (``known.txt``, режим A) — сервер не качает то, что у нас уже есть.
+    Локальная библиотека — ТРЕТИЙ приоритет (страховка): добираем из неё, только
+    когда манифест исчерпан или его нет, чтобы эфир не вставал. Когда очередь
+    полна — ``_drain_when_full`` сохраняет готовые файлы сервера в библиотеку,
+    чтобы новый заказ их не стёр. На сервер выкладывается СНИМОК диска
+    (``known.txt`` v2, режим A) — сервер не качает то, что у нас уже есть.
 
     ``queue`` — адаптер с методами ``queue_files()`` (имена непотоковых треков
     очереди), ``add_local(name)`` (дописать в конец) и ``after_download()``
@@ -1094,24 +1105,11 @@ def top_up_tick(
     if target_raw is None:
         target_raw = getattr(getattr(config, "autoplay", None), "list_target", 3)
     target = max(0, int(target_raw))
-    stall_limit = max(
-        1.0, float(getattr(getattr(config, "autoplay", None), "wave_stall_seconds", 120.0))
-    )
-    stale_limit = max(
-        stall_limit,
-        float(
-            getattr(
-                getattr(config, "autoplay", None),
-                "request_stale_seconds",
-                1800.0,
-            )
-        ),
-    )
 
     # Режим A: серверу выкладываем снимок диска (пишем только при отличии).
     # Так до сервера доходят УДАЛЕНИЯ из tracklog.unlink_local/flush_pending_deletes.
     _push_known(config, fetcher)
-    _sig, titles_list, cursor, stall_since = wave.read()
+    _sig, titles_list, cursor, _stall = wave.read()
     queue_names = [Path(n).name for n in queue.queue_files()]
     present = set(queue_names)
     need = target - len(queue_names)
@@ -1132,68 +1130,11 @@ def top_up_tick(
             "drained": drained,
         }
 
-    incoming_cache: Optional[bool] = None
-
-    # Локальная библиотека — ПЕРВЫЙ источник. Пока в ней есть треки, которые
-    # давно не играли, волну не трогаем: скачиваний нет вообще, играем с диска.
-    # К серверу обращаемся, только когда кандидатов в библиотеке не осталось
-    # (всё проиграно в окне антиповтора).
-    if getattr(getattr(config, "autoplay", None), "local_first", True):
-        history = library.load_play_history(
-            library.history_path(config.paths.data_dir)
-        )
-        picks = local_refill_names(
-            music_dir, set(present), history, need, exclude_norms=recent_norms
-        )
-        for name in picks:
-            try:
-                placed = bool(queue.add_local(name))
-            except Exception as exc:  # noqa: BLE001 - один сбойный файл не рвёт такт
-                log.warning("С диска: не удалось поставить %r: %s", name, exc)
-                break
-            if not placed:
-                # MPD отказал (битый/нулевой файл) — не считаем пункт забранным.
-                log.warning("С диска: MPD не принял %r — пропускаю", name)
-                continue
-            present.add(name)
-            added.append(name)
-            need -= 1
-            log.info("С диска: %s", name)
-        if need <= 0:
-            return {
-                "added": added,
-                "new_wave": new_wave,
-                "pending": wave.is_pending(),
-                "drained": drained,
-            }
-
-    def _incoming() -> bool:
-        """Дешёвая проверка «волна едет» с кэшем на такт (SFTP не дёргаем зря)."""
-        nonlocal incoming_cache
-        if incoming_cache is None:
-            incoming_cache = _wave_incoming(wave, fetcher, config)
-        return incoming_cache
-
-    def _floor_blocked(n: int = 1) -> bool:
-        """«Пол»: сдвиг опустошил бы хвост, а волна не едет (нет request/pending).
-
-        Последний пункт манифеста держим в хвосте — это «приглашение»
-        автопродлению заказать новую волну. Входящая волна пол снимает.
-        """
-        return cursor + n >= len(titles_list) and not _incoming()
-
-    def _hold() -> None:
-        """Отмечает момент «упёрлись в пол» (если ещё не отмечен)."""
-        if stall_since is None:
-            wave.set_stall(now)
-
-    def _advance(n: int = 1, reset_stall: bool = True) -> None:
-        """Безусловно двигает курсор на ``n`` (вызывать, только если пол не мешает)."""
-        nonlocal cursor, stall_since
+    def _advance(n: int = 1) -> None:
+        """Двигает курсор манифеста на ``n`` пунктов (пункт забран или пропущен)."""
+        nonlocal cursor
         cursor += n
         wave.advance(n)
-        if reset_stall:
-            stall_since = None
 
     while need > 0 and cursor < len(titles_list):
         title = titles_list[cursor]
@@ -1209,62 +1150,19 @@ def top_up_tick(
                 if local:
                     record_known_id(config, local, video_id)
             log.info("Пункт волны уже играл недавно — пропускаю: %r", title)
-            if _floor_blocked():
-                _hold()
-                break
             _advance()
             continue
         resolved = resolve_title(title, server_audio, local_names)
 
         if resolved is None:
-            if _later_file_exists(titles_list, cursor, server_audio, local_names):
-                # Файл следующего пункта уже есть (сервер/диск) — текущий пропущен.
-                log.info("Пункт волны пропущен (файла текущего нет): %r", title)
-                if _floor_blocked():
-                    _hold()
-                    break
-                _advance()
-                continue
-            if _incoming():
-                # Волна «едет» (pending или висит request.txt) — ждём, но не
-                # бесконечно: сервер, молчащий дольше stale_limit (например
-                # «ничего не скачал; keeping request for retry»), считаем
-                # протухшим и обрабатываем пункт как «нет нигде» ниже.
-                if stall_since is None:
-                    wave.set_stall(now)
-                    break
-                if now - stall_since < stale_limit:
-                    break
-                log.warning(
-                    "Волна молчит > %.0f c — считаю request протухшим", stale_limit
-                )
-                # fall through (без continue): ниже сработает ветка stall/пропуска,
-                # где stall_since уже стар и окно истекло немедленно.
-            if not server_audio:
-                # Файлов сервера нет: ждём окно, затем пропускаем ПО ОДНОМУ
-                # пункту (весь остаток разом не вычищаем — волна не опустеет).
-                if stall_since is None:
-                    wave.set_stall(now)
-                    break
-                if now - stall_since < stall_limit:
-                    break
-                if _floor_blocked():
-                    _hold()
-                    break
-                # stall_since НЕ сбрасываем: если волна едет — за такт дойдём до
-                # конца манифеста; если нет — пол удержит последний пункт.
-                _advance(reset_stall=False)
-                continue
-            if stall_since is None:
-                wave.set_stall(now)
-                break
-            if now - stall_since < stall_limit:
-                break
-            log.info("Пункт волны пропущен (нет нигде): %r", title)
-            if _floor_blocked():
-                _hold()
-                break
-            _advance(reset_stall=False)
+            # Файла нет ни на диске, ни на сервере. Волну НЕ ждём: сервер пишет
+            # манифест ПОСЛЕ загрузки файлов, поэтому недоставляемый пункт (стёрт
+            # новым заказом или не скачался) не должен держать хвост — иначе
+            # автопродление никогда не закажет новую волну. Идём дальше.
+            log.info(
+                "Пункт волны пропущен (нет ни на диске, ни на сервере): %r", title
+            )
+            _advance()
             continue
 
         kind, name = resolved
