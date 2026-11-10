@@ -425,6 +425,43 @@ def test_topup_records_id_for_repeat_skipped_by_guard(tmp_path) -> None:
     assert load_known_ids(data) == {"repeat": "VID9"}
 
 
+def test_local_refill_skips_empty_files(tmp_path) -> None:
+    """Нулевые файлы не предлагаем: MPD их не принимает (No such directory)."""
+    music = Path(tmp_path) / "music"
+    music.mkdir()
+    (music / "Bad.ogg").write_bytes(b"")
+    (music / "Good.ogg").write_bytes(b"x")
+
+    names = local_refill_names(music, set(), {}, 5)
+
+    assert names == ["Good.ogg"]
+
+
+def test_topup_local_first_skips_file_mpd_rejected(tmp_path) -> None:
+    """Если MPD не принял файл, пункт не считается забранным — берём следующий."""
+    cfg = make_config(tmp_path, list_target=2, local_first=True, repeat_guard_minutes=0)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "Old.ogg").write_bytes(b"x")
+    (music / "Fresh.ogg").write_bytes(b"x")
+    os.utime(music / "Old.ogg", (1000.0, 1000.0))  # самый давний — его и берём первым
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(manifest="", server_files=[], request_present=False)
+
+    class RejectingQueue(FakeQueue):
+        def add_local(self, name):
+            if Path(str(name)).name == "Old.ogg":
+                return False  # MPD отказал (битый файл)
+            return super().add_local(name)
+
+    queue = RejectingQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Fresh.ogg"]
+    assert queue.files == ["Fresh.ogg"]
+
+
 def test_topup_stall_then_skips_remainder(tmp_path) -> None:
     """Нет файлов сервера: ждём окно, затем пропускаем, но хвост не вычищаем."""
     cfg = make_config(tmp_path, list_target=3, stall=120.0)

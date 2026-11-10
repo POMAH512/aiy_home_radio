@@ -122,6 +122,14 @@ def local_audio_names(music_dir: Path) -> List[str]:
     )
 
 
+def _has_audio_data(path: Path) -> bool:
+    """Есть ли в файле данные: MPD не принимает нулевые файлы (No such directory)."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def local_refill_names(
     music_dir: Path,
     queued: Iterable[str],
@@ -140,12 +148,18 @@ def local_refill_names(
         return []
     queued_names = {Path(str(name)).name for name in queued}
     skip = exclude_norms or set()
-    names = [
-        name
-        for name in local_audio_names(music_dir)
-        if Path(str(name)).name not in queued_names
-        and (not skip or normalize_title(Path(str(name)).stem) not in skip)
-    ]
+    names = []
+    for name in local_audio_names(music_dir):
+        base = Path(str(name)).name
+        if base in queued_names:
+            continue
+        if skip and normalize_title(Path(str(name)).stem) in skip:
+            continue
+        if not _has_audio_data(Path(music_dir) / base):
+            # Нулевой/битый файл: MPD его не примет (No such directory), и мы бы
+            # бесконечно пытались ставить его каждый такт (423 попытки за ночь 10.11).
+            continue
+        names.append(name)
 
     def sort_key(name: str) -> Tuple[float, str]:
         base = Path(str(name)).name
@@ -1133,10 +1147,14 @@ def top_up_tick(
         )
         for name in picks:
             try:
-                queue.add_local(name)
+                placed = bool(queue.add_local(name))
             except Exception as exc:  # noqa: BLE001 - один сбойный файл не рвёт такт
                 log.warning("С диска: не удалось поставить %r: %s", name, exc)
                 break
+            if not placed:
+                # MPD отказал (битый/нулевой файл) — не считаем пункт забранным.
+                log.warning("С диска: MPD не принял %r — пропускаю", name)
+                continue
             present.add(name)
             added.append(name)
             need -= 1
@@ -1355,12 +1373,15 @@ def top_up_tick(
         )
         for name in picks:
             try:
-                queue.add_local(name)
+                placed = bool(queue.add_local(name))
             except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "Добор из библиотеки: не удалось добавить %r: %s", name, exc
                 )
                 break
+            if not placed:
+                log.warning("Добор из библиотеки: MPD не принял %r — пропускаю", name)
+                continue
             present.add(name)
             added.append(name)
             need -= 1
