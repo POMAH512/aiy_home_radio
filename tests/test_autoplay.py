@@ -155,6 +155,19 @@ def test_seed_when_server_empty_and_wave_exhausted(tmp_path) -> None:
     assert wave.pending == [True]  # поднят флаг «грузится волна»
 
 
+def test_seed_is_last_playlist_item(tmp_path) -> None:
+    """Новая волна строится от ПОСЛЕДНЕГО пункта плейлиста, а не от текущего трека."""
+    cfg = make_cfg(tmp_path)
+    wave = FakeWave(remaining=["First", "Last"], cursor=2)  # курсор в конце
+    ctrl = FakeController()
+    _playing(ctrl)  # сейчас играет другой трек («Viktor Kino»)
+    fetcher = StubFetcher(files=[], request_present=False)
+
+    _auto(cfg, wave, ctrl, fetcher)._maybe_request()
+
+    assert fetcher.requests == ["Last"]
+
+
 def test_no_seed_when_server_has_untaken(tmp_path) -> None:
     """Пока на сервере есть незабранные аудио — новую волну не заказываем."""
     cfg = make_cfg(tmp_path)

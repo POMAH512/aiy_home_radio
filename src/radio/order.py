@@ -85,15 +85,21 @@ def manifest_from_text(text: str, wave_size: int = 0) -> Tuple[str, List[str]]:
 
 def manifest_entries(
     text: str, wave_size: int = 0
-) -> Tuple[str, List[str], Dict[str, str]]:
-    """Разбирает манифест в ``(sig, titles, ids)``.
+) -> Tuple[str, List[str], Dict[str, str], Dict[str, str]]:
+    """Разбирает манифест в ``(sig, titles, ids, hints)``.
 
     Понимает обе формы строки: legacy ``название`` и v2
-    ``название<TAB>video_id<TAB>длительность``. ``ids`` — ``{норма: video_id}``;
-    нужен, чтобы после скачивания запомнить стабильный идентификатор трека.
+    ``название<TAB>video_id<TAB>длительность[<TAB>норма_клиента]``.
+
+    ``ids`` — ``{норма: video_id}``; нужен, чтобы после скачивания запомнить
+    стабильный идентификатор трека. ``hints`` — ``{норма: норма_клиента}``:
+    сервер для пунктов, которые УЖЕ есть в библиотеке, присылает нормализованное
+    имя локального файла (взято из ``known.txt``), чтобы клиент сыграл его с
+    диска даже когда название на YouTube локализовано иначе.
     """
     sig, titles = manifest_from_text(text, wave_size)
     ids: Dict[str, str] = {}
+    hints: Dict[str, str] = {}
     for line in (text or "").splitlines():
         parts = line.split("\t")
         if len(parts) < 2:
@@ -103,9 +109,17 @@ def manifest_entries(
         if not title or not video_id:
             continue
         norm = normalize_title(title)
-        if norm:
-            ids[norm] = video_id
-    return sig, titles, ids
+        if not norm:
+            continue
+        ids[norm] = video_id
+        if len(parts) >= 4:
+            hint = parts[3].strip()
+            if hint:
+                hints[norm] = hint
+                # id по норме-подсказке: после подстановки локального имени
+                # цикл ищет пункт уже по норме файла.
+                ids.setdefault(hint, video_id)
+    return sig, titles, ids, hints
 
 
 # --- локальный буфер ------------------------------------------------------
@@ -377,22 +391,25 @@ def playable_tail(wave, server_files: List[str], local_names: List[str]) -> List
     ]
 
 
-def disk_first_titles(titles: List[str], local_names: List[str]) -> List[str]:
-    """Переставить пункты НОВОЙ волны: сначала резолвимые из локальной библиотеки.
+def titles_with_local_names(
+    titles: List[str], hints: Dict[str, str], local_names: List[str]
+) -> List[str]:
+    """Подставляет реальные имена локальных файлов для пунктов с подсказкой.
 
-    Порядок внутри групп «диск» и «остальные» сохраняется. Применять только при
-    новом ``sig`` (курсор при этом всё равно сбрасывается): при неизменном
-    ``sig`` перестановка сдвинула бы курсор. Так диск-совпадения (матч манифеста
-    с локальной библиотекой) стоят в начале хвоста и забираются первыми.
+    Сервер для треков, которые УЖЕ есть в библиотеке, присылает четвёртым полем
+    норму локального файла (взята из ``known.txt``). Если такой файл на диске
+    есть — в хвосте UI и в сиде следующей волны будет настоящее имя, а не
+    YouTube-название (оно бывает английским при русском файле). Порядок пунктов
+    НЕ меняется: манифест — это плейлист, его играем с начала до конца.
     """
-    on_disk: List[str] = []
-    rest: List[str] = []
+    if not hints:
+        return list(titles)
+    out: List[str] = []
     for title in titles:
-        if _library_match(title, local_names) is not None:
-            on_disk.append(title)
-        else:
-            rest.append(title)
-    return on_disk + rest
+        hint = hints.get(normalize_title(title))
+        local = _local_name_by_norm(local_names, hint) if hint else None
+        out.append(Path(local).stem if local else title)
+    return out
 
 
 #: Свёртка для «мягкого» сравнения названий (э/ё → е). Только для матчинга:
@@ -1093,12 +1110,13 @@ def top_up_tick(
     # строит волну вокруг сида, присылал ту же песню вторым кругом.
     recent_norms = recent_play_norms(config)
     text = fetcher.read_playlist_raw() or ""
-    sig, titles, ids_by_norm = manifest_entries(text, int(config.youtubot.wave_size))
-    # НОВАЯ волна: диск-совпадения (матч манифеста с локальной библиотекой) — в
-    # начало хвоста, чтобы забрать их первыми. При смене ``sig`` курсор и так
-    # сбрасывается. При НЕизменном ``sig`` порядок НЕ трогаем (иначе поедет курсор).
-    if sig != wave.read()[0]:
-        titles = disk_first_titles(titles, local_names)
+    sig, titles, ids_by_norm, hints_by_norm = manifest_entries(
+        text, int(config.youtubot.wave_size)
+    )
+    # Пункты, которые уже есть в библиотеке, приходят с подсказкой-нормой
+    # локального файла: подставляем настоящее имя и играем с диска. Порядок
+    # манифеста (плейлиста) сохраняем — никаких перестановок.
+    titles = titles_with_local_names(titles, hints_by_norm, local_names)
     new_wave = wave.set_wave(sig, titles)
 
     target_raw = list_target

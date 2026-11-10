@@ -13,7 +13,6 @@ import pytest
 from radio import order as order_module
 from radio import wave_store
 from radio.order import (
-    disk_first_titles,
     disk_known_titles,
     is_error_manifest,
     local_audio_names,
@@ -23,6 +22,7 @@ from radio.order import (
     playable_tail,
     submit_order,
     sync_tick,
+    titles_with_local_names,
     top_up_tick,
     wave_payload,
 )
@@ -385,18 +385,29 @@ def test_wave_payload_disk_first_and_dedup(tmp_path) -> None:
     ]
 
 
-def test_disk_first_titles_reorders_locals_first(tmp_path) -> None:
-    """``disk_first_titles``: диск-совпадения впереди, порядок внутри групп сохранён."""
-    titles = ["Srv A", "On Disk", "Srv B", "Also Disk"]
-    local = ["On Disk.ogg", "Also Disk.ogg"]
+def test_titles_with_local_names_uses_hint(tmp_path) -> None:
+    """Подсказка-норма → в плейлисте настоящее имя файла, порядок не меняется."""
+    titles = ["Grigory Leps - Waterfall", "Fresh Song", "Kino - Gruppa Krovi"]
+    hints = {
+        "grigory leps waterfall": "григорий лепс водопадом",
+        "kino gruppa krovi": "кино группа крови",
+    }
+    local = ["Григорий Лепс - Водопадом.ogg", "Кино - Группа крови.ogg"]
 
-    assert disk_first_titles(titles, local) == [
-        "On Disk",
-        "Also Disk",
-        "Srv A",
-        "Srv B",
+    assert titles_with_local_names(titles, hints, local) == [
+        "Григорий Лепс - Водопадом",
+        "Fresh Song",
+        "Кино - Группа крови",
     ]
-    assert disk_first_titles(titles, []) == titles  # без совпадений порядок цел
+
+
+def test_titles_with_local_names_missing_file_keeps_title(tmp_path) -> None:
+    """Файла по подсказке нет — оставляем имя из манифеста (пункт пропустится)."""
+    titles = ["Grigory Leps - Waterfall"]
+
+    assert titles_with_local_names(
+        titles, {"grigory leps waterfall": "нет такого"}, []
+    ) == titles
 
 
 def test_playable_tail_counts_only_resolvable(tmp_path) -> None:

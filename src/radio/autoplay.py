@@ -297,7 +297,7 @@ class Autoplay:
         if now - self._last_request_at < cfg.autoplay.cooldown_seconds:
             return
 
-        seed = self._pick_seed()
+        seed = self._tail_seed() or self._pick_seed()
         if seed is None or not self._seed_allowed(seed, now):
             return
 
@@ -399,6 +399,24 @@ class Autoplay:
         artist = _tag(song, "Artist")
         seed = f"{artist} {title}".strip()
         return seed or None
+
+    def _tail_seed(self) -> Optional[str]:
+        """Сид новой волны — ПОСЛЕДНИЙ пункт текущего плейлиста (манифеста).
+
+        Так продолжение строится от конца плейлиста, как и задумано: доиграли
+        до последнего трека — новый подбор вокруг него. Раньше сидом был трек,
+        случайно игравший в момент, когда хвост опустел (за 1-2 трека до конца).
+        """
+        try:
+            _sig, titles, _cursor, _stall = self._wave.read()
+        except Exception as exc:  # noqa: BLE001 - состояние может быть заглушкой
+            log.debug("autoplay: не удалось прочитать хвост для сида: %s", exc)
+            return None
+        for title in reversed(list(titles)):
+            text = str(title or "").strip()
+            if text:
+                return text
+        return None
 
     def _seed_allowed(self, seed: str, now: float) -> bool:
         last = self._seeds.get(seed)

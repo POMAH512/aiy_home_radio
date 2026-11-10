@@ -355,10 +355,32 @@ def test_manifest_entries_parses_v2_columns(tmp_path) -> None:
     """Манифест v2: ``название<TAB>id<TAB>длительность`` → title и id-карта."""
     text = "First Song\tVID1\t3:45\nSecond Song\tVID2\t4:10\n"
 
-    _sig, titles, ids = manifest_entries(text)
+    _sig, titles, ids, hints = manifest_entries(text)
 
     assert titles == ["First Song", "Second Song"]
     assert ids == {"first song": "VID1", "second song": "VID2"}
+    assert hints == {}
+
+
+def test_manifest_entries_parses_client_norm_hint(tmp_path) -> None:
+    """4-е поле — норма локального файла (сервер прислал для знакомого пункта)."""
+    text = "Grigory Leps - Waterfall\tVID9\t4:00\tгригорий лепс водопадом\n"
+
+    _sig, titles, ids, hints = manifest_entries(text)
+
+    assert titles == ["Grigory Leps - Waterfall"]
+    assert hints == {"grigory leps waterfall": "григорий лепс водопадом"}
+    # id доступен и по норме-подсказке — после подстановки имени файла.
+    assert ids["григорий лепс водопадом"] == "VID9"
+
+
+def test_manifest_entries_ignores_blank_hint(tmp_path) -> None:
+    """Пустое 4-е поле (новый трек) подсказкой не считается."""
+    text = "Fresh\tVID1\t3:45\t\n"
+
+    _sig, _titles, _ids, hints = manifest_entries(text)
+
+    assert hints == {}
 
 
 def test_topup_records_video_id_after_download(tmp_path) -> None:
@@ -766,8 +788,8 @@ def test_topup_pushes_known_only_on_change(tmp_path) -> None:
 
 # --- диск-первый порядок новой волны (матч known в начале хвоста) ---------
 
-def test_topup_new_wave_puts_disk_titles_first(tmp_path) -> None:
-    """Новая волна: пункт с диска встаёт в начало хвоста и берётся первым."""
+def test_topup_new_wave_keeps_manifest_order(tmp_path) -> None:
+    """Порядок манифеста — это порядок плейлиста: диск-совпадения НЕ переставляем."""
     cfg = make_config(tmp_path, list_target=3)
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True, exist_ok=True)
@@ -782,11 +804,10 @@ def test_topup_new_wave_puts_disk_titles_first(tmp_path) -> None:
 
     result = top_up_tick(cfg, wave, fetcher, queue)
 
-    # Порядок titles переставлен: диск-совпадение — впереди.
-    assert wave.read()[1] == ["On Disk", "Server Only"]
-    # И забрано первым (диск), серверный — следом.
-    assert result["added"] == ["On Disk.ogg", "Server Only.ogg"]
-    assert queue.files == ["On Disk.ogg", "Server Only.ogg"]
+    # Порядок как в плейлисте: сначала серверный пункт, потом диск-совпадение.
+    assert wave.read()[1] == ["Server Only", "On Disk"]
+    assert result["added"] == ["Server Only.ogg", "On Disk.ogg"]
+    assert queue.files == ["Server Only.ogg", "On Disk.ogg"]
 
 
 def test_topup_no_local_match_keeps_manifest_order(tmp_path) -> None:
@@ -820,8 +841,8 @@ def test_topup_same_sig_keeps_order_and_cursor(tmp_path) -> None:
 
     top_up_tick(cfg, wave, fetcher, queue)
     _sig, titles1, cursor1, _stall = wave.read()
-    assert titles1 == ["On Disk", "Server Only"]
-    assert cursor1 == 2  # «On Disk» забран, «Server Only» без файла — пропущен
+    assert titles1 == ["Server Only", "On Disk"]
+    assert cursor1 == 2  # «Server Only» без файла пропущен, «On Disk» забран
 
     top_up_tick(cfg, wave, fetcher, queue)  # тот же sig
     _sig, titles2, cursor2, _stall = wave.read()
