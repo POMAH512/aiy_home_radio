@@ -204,6 +204,7 @@ class AudioSession:
         duck: bool = True,
         error_sound: Any = None,
         discard: Optional[Callable[[Any], None]] = None,
+        use_stream: bool = True,
     ) -> None:
         """Озвучивает текст пофразово, удерживая ducking на всё объявление.
 
@@ -226,6 +227,11 @@ class AudioSession:
         :param error_sound: файл-сигнал при отказе синтеза (``None`` — молча).
         :param discard: уборка синтезированного, но не проигранного файла при
             аборте (обычно ``TTS.discard_transient``).
+        :param use_stream: играть фразы ОДНИМ потоком ``pacat`` (быстро, без
+            лишней латентности). ``False`` — пофразово пайплайном
+            ``ffmpeg|pacat``. Нужно для приветствия: на «холодном» старте
+            звука длинный поток залипает после паузы между фразами, и
+            приветствие повторялось бы целиком (проверено на Pi 3).
 
         Отказ синтеза на ЛЮБОЙ фразе прерывает объявление и играет сигнал:
         для первой фразы музыка ещё не тронута (сигнал идёт под коротким
@@ -247,6 +253,7 @@ class AudioSession:
                 duck=duck,
                 error_sound=error_sound,
                 discard=discard,
+                use_stream=use_stream,
             )
         finally:
             self._lock.release()
@@ -261,6 +268,7 @@ class AudioSession:
         duck: bool,
         error_sound: Any,
         discard: Optional[Callable[[Any], None]],
+        use_stream: bool = True,
     ) -> None:
         """Тело :meth:`speak_text` под уже взятым замком объявления."""
         with self._announcer:
@@ -283,6 +291,7 @@ class AudioSession:
                             volume,
                             gap_ms,
                             discard,
+                            use_stream=use_stream,
                         )
                     except Exception as exc:
                         log.warning("Объявление прервано: %s", exc)
@@ -303,6 +312,7 @@ class AudioSession:
         volume: Optional[int],
         gap_ms: float,
         discard: Optional[Callable[[Any], None]],
+        use_stream: bool = True,
     ) -> None:
         """Играет фразы: единым потоком, если плеер это умеет, иначе пофразово.
 
@@ -310,13 +320,14 @@ class AudioSession:
         Закрывается в ``finally`` — ДО того, как вызывающий сыграет сигнал
         отказа: иначе сигнал встал бы в очередь за оборванным потоком.
         Если поток не открылся, объявление не теряем — прежний пофразовый
-        путь с ``pad_ms=0``/``wait_pad=False``.
+        путь с ``pad_ms=0``/``wait_pad=False``. ``use_stream=False`` принудительно
+        идёт пофразово (приветствие на холодном старте).
 
         ``first_path`` передаётся в :func:`run_sequence` явно: первая фраза не
         участвует в гонке «кто первый позвал synth».
         """
         stream: Optional[_RestartableStream] = None
-        if self._can_stream():
+        if use_stream and self._can_stream():
             stream = _RestartableStream(self._player.open_writer)
             try:
                 stream.writer()

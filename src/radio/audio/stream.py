@@ -216,13 +216,16 @@ class PcmWriter:
         except Exception:  # noqa: BLE001 - процесс мог уже умереть
             pass
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, timeout: Optional[float] = None) -> None:
         """Пишет блок PCM в поток (блокирующе, с верхним пределом ожидания).
 
         Сама запись идёт в отдельной daemon-нити, чтобы основной поток мог
         выйти из ``write`` по таймауту. При таймауте поток считается
         оборванным: ``pacat`` убивается, а повторная запись запрещена — иначе
         два писателя перемешали бы PCM.
+
+        ``timeout`` — разовый предел ожидания вместо ``write_timeout`` потока
+        (нужен «прогреву»: там зависание надо замечать быстро).
         """
         if self._closed:
             raise PcmStreamError("PCM-поток уже закрыт")
@@ -249,15 +252,16 @@ class PcmWriter:
 
         thread = threading.Thread(target=worker, name="pacat-write", daemon=True)
         thread.start()
-        if not done.wait(self._write_timeout):
+        limit = self._write_timeout if timeout is None else max(0.1, float(timeout))
+        if not done.wait(limit):
             self._broken = True
             log.warning(
                 "PCM-поток: запись в pacat зависла (>%.0f с) — поток убит",
-                self._write_timeout,
+                limit,
             )
             self._kill_process()
             raise PcmStreamError(
-                f"запись в pacat зависла (>{self._write_timeout:.0f} с)"
+                f"запись в pacat зависла (>{limit:.0f} с)"
             )
         if "exc" in error:
             self._broken = True
@@ -271,11 +275,13 @@ class PcmWriter:
         rate: Optional[int] = None,
         channels: Optional[int] = None,
         sample_width: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> None:
         """Пишет ``ms`` миллисекунд тишины (нули) в поток.
 
         Параметры по умолчанию — параметры самого потока: писать «чужую»
-        тишину нельзя, иначе сдвиг каналов/частоты.
+        тишину нельзя, иначе сдвиг каналов/частоты. ``timeout`` — разовый
+        предел ожидания записи (см. :meth:`write`).
         """
         try:
             duration = max(0.0, float(ms))
@@ -289,7 +295,7 @@ class PcmWriter:
         frames = int(round(rate * duration / 1000.0))
         size = frames * channels * width
         if size > 0:
-            self.write(bytes(size))
+            self.write(bytes(size), timeout=timeout)
 
     def _call_bounded(
         self, action: Callable[[], Any], timeout: float

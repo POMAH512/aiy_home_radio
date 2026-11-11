@@ -43,6 +43,7 @@ from .audio.pacat import (
     _playback_limit,
     build_play_command,
     build_sample_pipeline,
+    ensure_sink_active,
     process_stderr,
     run_pipeline,
 )
@@ -82,6 +83,15 @@ STREAM_MIN_TIMEOUT = 2.0
 
 #: Как долго ждать завершения ffmpeg после EOF/убийства, сек.
 STREAM_EXIT_TIMEOUT = 2.0
+
+#: «Прогрев» звука перед первым объявлением после загрузки: сколько писать
+#: тишины, сколько ждать отклика на одну запись и сколько попыток делать.
+#: Нужен из-за «холодного» старта звука: первый поток ``pacat`` может встать
+#: сразу после инициализации карты, и тогда приветствие повторялось бы целиком.
+PREWARM_PROBE_MS = 600.0
+PREWARM_TIMEOUT = 2.0
+PREWARM_TRIES = 6
+PREWARM_PAUSE = 0.7
 
 #: Устаревшее имя порога: раньше кешировались только короткие фразы.
 SHORT_PHRASE_MAX_LEN = 40
@@ -529,11 +539,55 @@ class TTS:
         Параметры потока — прежние: sink из ``audio.sink``, латентность
         ``audio.sample_latency_ms`` (менять её во время звука нельзя: у ALSA
         один аппаратный буфер). Второй поток параллельно не открывается.
+
+        Перед открытием sink «будится» (``pactl suspend-sink 0``): после
+        suspend-on-idle первый ``pacat`` на voiceHAT залипает на записи, и
+        объявление повторяло бы фразу (см. :func:`ensure_sink_active`).
         """
+        ensure_sink_active(getattr(self.audio, "sink", None), mixer=self._mixer())
         return PcmWriter(
             device=getattr(self.audio, "sink", None),
             latency_ms=getattr(self.audio, "sample_latency_ms", None),
         )
+
+    def prewarm(
+        self,
+        tries: int = PREWARM_TRIES,
+        probe_ms: float = PREWARM_PROBE_MS,
+        timeout: float = PREWARM_TIMEOUT,
+        pause: float = PREWARM_PAUSE,
+    ) -> bool:
+        """Прогревает звуковой тракт тишиной перед первым объявлением.
+
+        На «холодном» старте (первый звук после pulseaudio и инициализации
+        карты) поток ``pacat`` может встать сразу: запись не проходит до
+        таймаута, объявление убивает поток и повторяет фразу — приветствие
+        слышно дважды. Прогрев пишет тишину: зависание видно по таймауту, а
+        повтор ничего не озвучивает. ``True`` — звук откликнулся.
+        """
+        for attempt in range(1, tries + 1):
+            writer = None
+            try:
+                writer = self.open_writer()
+                writer.write_silence(probe_ms, timeout=timeout)
+                return True
+            except Exception as exc:  # noqa: BLE001 - прогрев не критичен
+                log.info(
+                    "TTS: прогрев звука, попытка %d/%d не прошла (%s)",
+                    attempt,
+                    tries,
+                    exc,
+                )
+                if pause > 0:
+                    time.sleep(pause)
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        log.warning("TTS: прогрев звука не удался за %d попыток", tries)
+        return False
 
     def pcm_command(
         self, path: Path, volume: Optional[int] = None
@@ -833,7 +887,12 @@ class TTS:
         ``ffmpeg`` — :class:`TTSError`. Оба процесса всегда дожидаются и
         переиспользуются (без зомби), PIPE закрывается сразу после запуска
         ``pacat``.
+
+        Перед запуском sink «будится»: после suspend-on-idle первый ``pacat``
+        на voiceHAT встаёт на записи и джингл/сэмпл терялся бы по таймауту
+        (см. :func:`ensure_sink_active`).
         """
+        ensure_sink_active(getattr(self.audio, "sink", None), mixer=self._mixer())
         return run_pipeline(ffmpeg_command, pacat_command, timeout)
 
     @staticmethod

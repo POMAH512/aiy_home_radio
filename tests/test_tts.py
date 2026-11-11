@@ -89,6 +89,11 @@ def _patch_player(monkeypatch, runner, pid: int = 4242) -> None:
         return _FakePopen(command, runner, pid=pid, **kwargs)
 
     monkeypatch.setattr(tts_module.subprocess, "Popen", factory)
+    # «Разбуживание» sink'а — отдельный вызов pactl: в тестах он не нужен и не
+    # должен попадать в фейковый Popen.
+    monkeypatch.setattr(
+        tts_module, "ensure_sink_active", lambda *args, **kwargs: True
+    )
 
 
 def _commands(monkeypatch) -> list:
@@ -426,6 +431,10 @@ def test_pipeline_connects_ffmpeg_stdout_to_pacat_stdin(tmp_path, monkeypatch) -
         return process
 
     monkeypatch.setattr(tts_module.subprocess, "Popen", factory)
+    # «Разбуживание» sink'а в этом тесте не нужно и не должно попасть в fake.
+    monkeypatch.setattr(
+        tts_module, "ensure_sink_active", lambda *args, **kwargs: True
+    )
 
     engine = TTS(AudioConfig(), tmp_path)
     engine.play_file(media)

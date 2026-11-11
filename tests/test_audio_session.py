@@ -898,6 +898,32 @@ def test_speak_text_streams_all_phrases_through_one_writer() -> None:
     assert (player.duck.enters, player.duck.exits) == (1, 1)
 
 
+def test_speak_text_use_stream_false_goes_per_phrase() -> None:
+    """``use_stream=False`` — пофразовый путь даже у потокового плеера.
+
+    Так играет приветствие: на холодном старте общий поток залипает после
+    паузы между фразами, а пайплайн по фразе работает.
+    """
+    player = _StreamPlayer()
+    session = AudioSession(player, _Counter(), AnnouncingFlag())
+
+    session.speak_text(
+        lambda phrase: f"path:{phrase}",
+        _TEXT_TWO,
+        60,
+        gap_ms=20,
+        duck=False,
+        use_stream=False,
+    )
+
+    assert player.writers == []  # поток не открывался
+    assert player.streamed == []
+    assert [item[0] for item in player.played] == [
+        "path:Первая длинная фраза объявления для проверки.",
+        "path:Вторая длинная фраза объявления для проверки.",
+    ]
+
+
 def test_speak_text_closes_stream_before_error_sound() -> None:
     """Сбой синтеза: поток закрыт ДО сигнала отказа (иначе сигнал в очередь)."""
     player = _StreamPlayer()

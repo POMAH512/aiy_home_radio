@@ -1065,6 +1065,14 @@ class InitRunner:
         tts = self._lazy_tts()
 
         if not done.get("jingle1"):
+            # Холодный старт звука: гасим первое возможное залипание тишиной,
+            # иначе приветствие повторится целиком (см. ``Tts.prewarm``).
+            prewarm = getattr(tts, "prewarm", None)
+            if callable(prewarm):
+                try:
+                    prewarm()
+                except Exception as exc:  # noqa: BLE001 - прогрев не критичен
+                    log.debug("init: прогрев звука не удался: %s", exc)
             # Пад остаётся в потоке, но не ждём его целиком: речь начинается,
             # пока тишина пада ещё доигрывается (убирает 3-с паузу между частями).
             self._play_jingle(tts, jingle, volume, wait_pad=False)
@@ -1094,6 +1102,11 @@ class InitRunner:
                     greeting_text(address, city=city),
                     volume=volume,
                     duck=False,
+                    # Приветствие — первый звук после загрузки. На холодном
+                    # старте общий PCM-поток залипает после паузы между
+                    # фразами (см. Tts.prewarm), и приветствие повторялось бы
+                    # целиком; пофразовый пайплайн ffmpeg|pacat этим не страдает.
+                    use_stream=False,
                 )
             except TTSError as exc:
                 log.warning("init: не удалось озвучить приветствие: %s", exc)

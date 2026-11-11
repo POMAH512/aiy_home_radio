@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .errors import TTSError
+from .pulse import c_locale_env
 
 #: Имя логгера сохранено прежним (``radio.tts``), чтобы вынос кода не менял
 #: канал сообщений в логе.
@@ -233,6 +234,52 @@ def build_pacat_command(
         if value > 0:
             command += ["--latency-msec", str(value)]
     return command
+
+
+#: Сколько ждать ``pactl suspend-sink`` при «разбуживании» sink'а, сек.
+SINK_RESUME_TIMEOUT = 3.0
+
+
+def sink_resume_target(device: Optional[str] = None) -> str:
+    """Sink для ``pactl suspend-sink``: реальное имя либо ``@DEFAULT_SINK@``."""
+    return _explicit_device(device) or "@DEFAULT_SINK@"
+
+
+def ensure_sink_active(
+    device: Optional[str] = None,
+    mixer: str = "pactl",
+    timeout: float = SINK_RESUME_TIMEOUT,
+) -> bool:
+    """Снимает suspend с sink'а перед воспроизведением (best-effort).
+
+    Зачем: на voiceHAT (Pi 3) ALSA-sink после ``module-suspend-on-idle`` не
+    просыпается штатно — первый ``pacat`` встаёт на записи
+    (``alsa-sink.c: woken up with POLLOUT ... snd_pcm_avail() returned 0``),
+    запись висит до ``write_timeout``, процесс убивают, и объявление/приветствие
+    повторяет фразу целиком: пользователь слышит её дважды. Явный
+    ``pactl suspend-sink <sink> 0`` возвращает sink в IDLE, и зависания не
+    случается (проверено на устройстве 11.11.2026).
+
+    Никогда не бросает: будильник не должен ронять объявление. ``True`` —
+    ``pactl`` отработал без ошибки.
+    """
+    command = [mixer, "suspend-sink", sink_resume_target(device), "0"]
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            env=c_locale_env(),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug("sink resume: %s не отработал: %s", mixer, exc)
+        return False
+    if completed.returncode:
+        log.debug("sink resume: %s вернул код %s", mixer, completed.returncode)
+        return False
+    return True
 
 
 def build_sample_pipeline(
