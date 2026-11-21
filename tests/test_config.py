@@ -55,6 +55,32 @@ def test_env_overrides_yaml(tmp_path, monkeypatch) -> None:
     assert cfg.mpd.host == "envhost"
 
 
+def test_weather_proxy_from_yaml(tmp_path) -> None:
+    """weather.proxy читается из config.yaml и пустая строка = None."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "weather:\n  proxy: http://127.0.0.1:12334\n", encoding="utf-8"
+    )
+    assert load_config(path).weather.proxy == "http://127.0.0.1:12334"
+
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("weather:\n  proxy: ''\n", encoding="utf-8")
+    assert load_config(empty).weather.proxy is None
+
+
+def test_weather_proxy_env_override(tmp_path, monkeypatch) -> None:
+    """RADIO_WEATHER_PROXY перекрывает yaml и может отключить прокси."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "weather:\n  proxy: http://127.0.0.1:9999\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("RADIO_WEATHER_PROXY", "http://127.0.0.1:12334")
+    assert load_config(path).weather.proxy == "http://127.0.0.1:12334"
+
+    monkeypatch.setenv("RADIO_WEATHER_PROXY", "")
+    assert load_config(path).weather.proxy is None
+
+
 def test_relative_paths_resolved_to_root(tmp_path) -> None:
     """Относительные пути разрешаются от корня проекта."""
     path = tmp_path / "config.yaml"

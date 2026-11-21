@@ -111,6 +111,10 @@ class WeatherConfig:
     longitude: Optional[float] = None
     timeout: float = 15.0
     retries: int = 3
+    #: HTTP-прокси для запросов погоды (``http://127.0.0.1:12334`` — SSH-туннель
+    #: до Hiddify на Pi 5); ``None`` — напрямую. api.met.no из домашней сети
+    #: не отвечает, через прокси — ~1 с.
+    proxy: Optional[str] = None
 
     @property
     def configured(self) -> bool:
@@ -457,6 +461,9 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         longitude=_to_float_or_none(weather_data.get("longitude")),
         timeout=float(weather_data.get("timeout", 15.0)),
         retries=int(weather_data.get("retries", 3)),
+        proxy=(str(weather_data["proxy"]).strip() or None)
+        if weather_data.get("proxy")
+        else None,
     )
 
     geo_data = data.get("geo") or {}
@@ -719,6 +726,9 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
         cfg.weather.latitude = float(get("RADIO_WEATHER_LATITUDE"))
     if get("RADIO_WEATHER_LONGITUDE"):
         cfg.weather.longitude = float(get("RADIO_WEATHER_LONGITUDE"))
+    weather_proxy = os.environ.get("RADIO_WEATHER_PROXY")
+    if weather_proxy is not None:
+        cfg.weather.proxy = weather_proxy.strip() or None
 
     # Геоданные: город и координаты из geo.json
     if get("RADIO_GEO_ENABLED"):

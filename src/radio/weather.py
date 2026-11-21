@@ -13,6 +13,10 @@
 Сетевой запрос выполняется лениво; ``requests`` импортируется внутри функции,
 поэтому модуль можно импортировать и тестировать без установленного requests.
 Координаты берутся из ``geo.json``, затем из ``config.yaml`` (не в git).
+
+Если задан ``weather.proxy`` (на Pi 3 — ``http://127.0.0.1:12334``, SSH-туннель
+до Hiddify на Pi 5), оба запроса идут через этот HTTP-прокси: ``api.met.no``
+из домашней сети недоступен напрямую (TCP-таймаут), а через VPN отвечает ~1 с.
 """
 
 from __future__ import annotations
@@ -299,6 +303,18 @@ def _wwo_to_wmo(code: Any, desc: str = "") -> int:
     return 0
 
 
+def _proxies(proxy: str | None) -> dict[str, str] | None:
+    """``proxies`` для requests из строки вида ``http://host:port``.
+
+    Пустая строка/``None`` -> ``None`` (ходить напрямую). Одна и та же запись
+    отдаётся и для ``http``, и для ``https``: запросы к MET и wttr только по TLS.
+    """
+    value = (proxy or "").strip()
+    if not value:
+        return None
+    return {"http": value, "https": value}
+
+
 def fetch_weather(
     config: WeatherConfig,
     session: Any = None,
@@ -323,27 +339,46 @@ def fetch_weather(
     import requests
 
     http = session or requests
+    proxies = _proxies(config.proxy)
     budget = max(3.0, float(config.timeout))
     started = time.monotonic()
 
-    data = _fetch_met(http, lat, lon, timeout=min(_MET_TIMEOUT, budget))
+    data = _fetch_met(
+        http, lat, lon, timeout=min(_MET_TIMEOUT, budget), proxies=proxies
+    )
     if data is not None:
         return data
 
     remaining = budget - (time.monotonic() - started)
     return _fetch_wttr(
-        http, config, lat, lon, timeout=max(3.0, min(_WTTR_TIMEOUT, remaining))
+        http,
+        config,
+        lat,
+        lon,
+        timeout=max(3.0, min(_WTTR_TIMEOUT, remaining)),
+        proxies=proxies,
     )
 
 
-def _fetch_met(http: Any, lat: float, lon: float, timeout: float) -> Optional[dict]:
+def _fetch_met(
+    http: Any,
+    lat: float,
+    lon: float,
+    timeout: float,
+    proxies: dict[str, str] | None = None,
+) -> Optional[dict]:
     """Запрос к MET Norway (Locationforecast 2.0 compact)."""
     params = {"lat": round(float(lat), 4), "lon": round(float(lon), 4)}
     headers = {"User-Agent": USER_AGENT}
+    extra: dict[str, Any] = {"proxies": proxies} if proxies else {}
     for attempt in range(1, _MET_ATTEMPTS + 1):
         try:
             response = http.get(
-                MET_URL, params=params, headers=headers, timeout=timeout
+                MET_URL,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+                **extra,
             )
             if response.status_code == 200:
                 data = _normalize_met(response.json())
@@ -363,15 +398,21 @@ def _fetch_wttr(
     lat: float,
     lon: float,
     timeout: float,
+    proxies: dict[str, str] | None = None,
 ) -> Optional[dict]:
     """Запасной источник: wttr.in (JSON ``?format=j1``)."""
     url = f"{WTTR_URL}/{lat},{lon}"
     params = {"format": "j1"}
     headers = {"User-Agent": USER_AGENT}
+    extra: dict[str, Any] = {"proxies": proxies} if proxies else {}
     for attempt in range(1, max(1, config.retries) + 1):
         try:
             response = http.get(
-                url, params=params, headers=headers, timeout=timeout
+                url,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+                **extra,
             )
             if response.status_code == 200:
                 return _normalize_wttr(response.json())

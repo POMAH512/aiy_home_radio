@@ -362,6 +362,7 @@ class _FakeSession:
 
     def __init__(self, met: dict | None = None, wttr: dict | None = None) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.kwargs: list[dict] = []
         self._met = _met_data() if met is None else met
         self._wttr = _wttr_data() if wttr is None else wttr
 
@@ -369,8 +370,9 @@ class _FakeSession:
     def urls(self) -> list[str]:
         return [url for url, _params in self.calls]
 
-    def get(self, url, params=None, headers=None, timeout=None):
+    def get(self, url, params=None, headers=None, timeout=None, **kwargs):
         self.calls.append((url, dict(params or {})))
+        self.kwargs.append(dict(kwargs))
         if url.startswith(weather.MET_URL):
             return _FakeResponse(self._met)
         return _FakeResponse(self._wttr)
@@ -467,6 +469,41 @@ def test_weather_falls_back_to_wttr_when_met_broken() -> None:
     text = weather.get_weather_text(_weather_config(55.75, 37.62), session=session)
     assert any(url.startswith(weather.WTTR_URL) for url in session.urls)
     assert "Сейчас на улице" in text
+
+
+def test_weather_without_proxy_goes_direct() -> None:
+    """Без weather.proxy запросы идут напрямую (proxies не передаётся)."""
+    session = _FakeSession()
+    weather.get_weather_text(_weather_config(55.75, 37.62), session=session)
+    assert all("proxies" not in kwargs for kwargs in session.kwargs)
+
+
+def test_weather_proxy_passed_to_met_and_wttr() -> None:
+    """weather.proxy уходит в requests и для MET, и для запасного wttr.
+
+    На Pi 3 ``api.met.no`` напрямую не отвечает (TCP-таймаут), поэтому погода
+    идёт через ``http://127.0.0.1:12334`` — SSH-туннель до Hiddify на Pi 5.
+    """
+    cfg = _weather_config(55.75, 37.62)
+    cfg.weather.proxy = "http://127.0.0.1:12334"
+    session = _FakeSession(met={})
+    weather.get_weather_text(cfg, session=session)
+    expected = {
+        "http": "http://127.0.0.1:12334",
+        "https": "http://127.0.0.1:12334",
+    }
+    assert session.kwargs[0]["proxies"] == expected  # первый заход — MET
+    assert any(url.startswith(weather.WTTR_URL) for url in session.urls)
+    assert session.kwargs[-1]["proxies"] == expected  # запасной — wttr.in
+
+
+def test_weather_proxy_blank_means_direct() -> None:
+    """Пустой/пробельный proxy воспринимается как «напрямую»."""
+    cfg = _weather_config(55.75, 37.62)
+    cfg.weather.proxy = "   "
+    session = _FakeSession()
+    weather.get_weather_text(cfg, session=session)
+    assert all("proxies" not in kwargs for kwargs in session.kwargs)
 
 
 def test_plural_forms() -> None:
