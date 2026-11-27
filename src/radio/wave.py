@@ -77,6 +77,27 @@ class WaveState:
             wave_store.wave_advance(data, n)
             self._save(data)
 
+    def set_explicit_query(self, query: str) -> None:
+        """Запомнить текст ЯВНОГО заказа (веб-форма/отложенный заказ).
+
+        Нужен, чтобы первый пункт ответной волны (сама заказанная песня) не
+        отбрасывался антиповтором: явный заказ — воля пользователя. Пустая
+        строка очищает пометку.
+        """
+        with self._lock:
+            data = self._load()
+            text = str(query or "").strip()
+            if text:
+                data["explicit_query"] = text
+            else:
+                data.pop("explicit_query", None)
+            self._save(data)
+
+    def explicit_query(self) -> str:
+        """Текст последнего явного заказа (``""`` — не было/уже отработан)."""
+        with self._lock:
+            return str(self._load().get("explicit_query") or "")
+
     def remaining(self) -> List[str]:
         """Названия волны, которые ещё не забраны (хвост для UI)."""
         _sig, titles, cursor, _stall = self.read()

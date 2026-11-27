@@ -20,6 +20,7 @@ from radio.order import (
     local_audio_names,
     local_refill_names,
     manifest_entries,
+    record_known_id,
     top_up_tick,
     wave_payload,
 )
@@ -381,6 +382,119 @@ def test_manifest_entries_ignores_blank_hint(tmp_path) -> None:
     _sig, _titles, _ids, hints = manifest_entries(text)
 
     assert hints == {}
+
+
+def test_manifest_entries_ignores_short_hint(tmp_path) -> None:
+    """Короткая подсказка (``ай``) не должна подменять заказанный трек.
+
+    Регресс: «ай» — подстрока «трогай», сервер присылал её как подсказку для
+    «Не трогай осень», клиент ставил чужой `АЙ.ogg` и запоминал ложную связку id.
+    """
+    text = "БУТЫРКА - Не трогай осень\tVID9\t5:45\tай\n"
+
+    _sig, _titles, ids, hints = manifest_entries(text)
+
+    assert hints == {}
+    assert "ай" not in ids
+
+
+def test_known_snapshot_skips_short_norms(tmp_path) -> None:
+    """В known.txt не выкладываем короткие нормы: они ловят чужие названия."""
+    cfg = make_config(tmp_path)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    (music / "АЙ.ogg").write_bytes(b"x")
+    (music / "Long Name.ogg").write_bytes(b"x")
+
+    lines = known_snapshot_lines(cfg)
+
+    assert "ай" not in lines
+    assert "long name" in lines
+
+
+def test_record_known_id_ignores_short_norm(tmp_path) -> None:
+    """Короткие нормы не сохраняем в индексе id (иначе дедуп травится)."""
+    cfg = make_config(tmp_path)
+    Path(cfg.paths.data_dir).mkdir(parents=True, exist_ok=True)
+
+    record_known_id(cfg, "АЙ.ogg", "VID9")
+
+    assert load_known_ids(Path(cfg.paths.data_dir)) == {}
+
+
+def test_explicit_order_first_item_bypasses_repeat_guard(tmp_path) -> None:
+    """Явно заказанную песню антиповтор не выбрасывает (даже если играла)."""
+    cfg = make_config(tmp_path, list_target=1, repeat_guard_minutes=240)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    data = Path(cfg.paths.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    (music / "Ordered.ogg").write_bytes(b"x")
+    (data / "play_history.json").write_text(
+        json.dumps({"Ordered.ogg": time.time()}), encoding="utf-8"
+    )
+    wave = WaveState(tmp_path / "wave_state.json")
+    wave.set_explicit_query("ordered")
+    fetcher = StubFetcher(
+        manifest="Ordered\tVID1\t3:45",
+        server_files=["Ordered.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == ["Ordered.ogg"]
+    assert wave.explicit_query() == ""
+
+
+def test_pending_not_cleared_by_missing_request_with_old_manifest(tmp_path) -> None:
+    """request исчез, но старый непустой манифест — это гонка, pending не снимаем.
+
+    Сервер пишет ``playlist.txt`` и удаляет ``request.txt`` не атомарно; если
+    погасить pending в этот момент, воркер уйдёт в простой (очередь полна) и
+    новый манифест не прочитает — заказ зависнет (баг 27.11.2026).
+    """
+    cfg = make_config(tmp_path, list_target=3, repeat_guard_minutes=0)
+    wave = WaveState(tmp_path / "wave_state.json")
+    sig, titles, _ids, _hints = manifest_entries("Old One\nOld Two")
+    wave.set_wave(sig, titles)
+    wave.set_pending(True, ttl=1000.0)
+    fetcher = StubFetcher(
+        manifest="Old One\nOld Two",
+        server_files=[],
+        request_present=False,
+    )
+    queue = FakeQueue(["x.ogg", "y.ogg", "z.ogg"])
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["new_wave"] is False
+    assert result["pending"] is True
+
+
+def test_autoplay_first_item_still_respects_repeat_guard(tmp_path) -> None:
+    """Без явного заказа антиповтор работает как раньше."""
+    cfg = make_config(tmp_path, list_target=1, repeat_guard_minutes=240)
+    music = Path(cfg.paths.music_dir)
+    music.mkdir(parents=True, exist_ok=True)
+    data = Path(cfg.paths.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    (music / "Ordered.ogg").write_bytes(b"x")
+    (data / "play_history.json").write_text(
+        json.dumps({"Ordered.ogg": time.time()}), encoding="utf-8"
+    )
+    wave = WaveState(tmp_path / "wave_state.json")
+    fetcher = StubFetcher(
+        manifest="Ordered\tVID1\t3:45",
+        server_files=["Ordered.ogg"],
+        request_present=False,
+    )
+    queue = FakeQueue()
+
+    result = top_up_tick(cfg, wave, fetcher, queue)
+
+    assert result["added"] == []
 
 
 def test_topup_records_video_id_after_download(tmp_path) -> None:

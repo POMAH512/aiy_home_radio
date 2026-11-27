@@ -114,7 +114,9 @@ def manifest_entries(
         ids[norm] = video_id
         if len(parts) >= 4:
             hint = parts[3].strip()
-            if hint:
+            # Короткие подсказки («ай», «кп») слишком легко «влезают» в чужие
+            # названия — не доверяем: пункт разрешится по имени/серверу.
+            if hint and len(hint) >= _MIN_LOCAL_NORM:
                 hints[norm] = hint
                 # id по норме-подсказке: после подстановки локального имени
                 # цикл ищет пункт уже по норме файла.
@@ -218,6 +220,11 @@ def disk_known_titles(music_dir: Path) -> List[str]:
 #: Файл клиентского индекса «норма названия → video_id» (контракт v2).
 KNOWN_IDS_FILENAME = "known_ids.json"
 
+#: Минимальная длина нормы локального имени, которой доверяем в дедупе.
+#: Более короткие («ай», «кп») слишком легко «влезают» в чужие названия
+#: подстрокой (напр. «ай» ∈ «трогай») — такие не выкладываем и не запоминаем.
+_MIN_LOCAL_NORM = 4
+
 #: Маркер версии контракта в первой строке ``known.txt``.
 KNOWN_V2_MARKER = "#v2"
 
@@ -269,7 +276,7 @@ def record_known_id(config, file_name: str, video_id: str) -> None:
     if not video_id or not name:
         return
     norm = normalize_title(Path(name).stem)
-    if not norm:
+    if not norm or len(norm) < _MIN_LOCAL_NORM:
         return
     ids = load_known_ids(config.paths.data_dir)
     if ids.get(norm) == video_id:
@@ -289,7 +296,7 @@ def known_snapshot_lines(config) -> List[str]:
     lines = [KNOWN_V2_MARKER]
     for name in local_audio_names(config.paths.music_dir):
         norm = normalize_title(Path(name).stem)
-        if not norm:
+        if not norm or len(norm) < _MIN_LOCAL_NORM:
             continue
         video_id = ids.get(norm)
         lines.append(f"{video_id}|{norm}" if video_id else norm)
@@ -445,6 +452,24 @@ def _query_tokens(norm: str) -> List[str]:
     return out
 
 
+def _query_matches_title(query: str, title: str) -> bool:
+    """Похож ли пункт манифеста на текст явного заказа.
+
+    Сравниваем нормализованные строки (вхождение) и токены запроса с разрезом
+    «буквы|цифры» — как в :func:`match_library`. Нужно только для того, чтобы
+    понять, что первый пункт волны — это именно заказанная песня.
+    """
+    q = normalize_title(query)
+    t = normalize_title(title)
+    if not q or not t:
+        return False
+    if q in t or t in q:
+        return True
+    q_tokens = _query_tokens(q)
+    t_fold = _fold(t)
+    return bool(q_tokens) and all(token in t_fold for token in q_tokens)
+
+
 def match_library(query: str, names: List[str], limit: int = 0) -> List[str]:
     """Подбирает имена локальных аудиофайлов под текст заказа.
 
@@ -545,6 +570,9 @@ def place_order_now(cfg, controller, wave, fetcher, query: str) -> List[str]:
     #    нему, что качать, и пишет манифест в формате с video_id.
     _push_known(cfg, fetcher)
     submit_order(wave, fetcher, query, cfg.youtubot.pending_seconds)
+    # Явный заказ: первый пункт ответной волны — сама заказанная песня. Помечаем
+    # её, чтобы антиповтор не выбросил трек, который пользователь попросил сам.
+    wave.set_explicit_query(query)
     return queued
 
 
@@ -1014,9 +1042,18 @@ def _trim_library(
 
 
 def _finish_pending(wave: WaveState, fetcher, config, added: List[str], new_wave: bool) -> None:
-    """Снимает «Загружаю волну…», если пришла волна/добавился трек/исчез request.txt."""
+    """Снимает «Загружаю волну…», когда пришла волна, добавился трек или
+    сервер явно не оставил манифеста.
+
+    Исчезновение ``request.txt`` при НЕПУСТОМ старом манифесте — не признак
+    готовности: сервер пишет ``playlist.txt`` и удаляет ``request.txt`` не
+    атомарно, и такт может увидеть «запроса нет, манифест ещё старый». Раньше
+    это гасило pending, воркер уходил в простой (очередь полна) и новый манифест
+    больше не читался — заказ «зависал».
+    """
     request_gone = not server_request_pending(fetcher, config.youtubot.request_filename)
-    if added or new_wave or request_gone:
+    _sig, titles, _cursor, _stall = wave.read()
+    if added or new_wave or (request_gone and not titles):
         wave.set_pending(False)
 
 
@@ -1128,6 +1165,7 @@ def top_up_tick(
     # Так до сервера доходят УДАЛЕНИЯ из tracklog.unlink_local/flush_pending_deletes.
     _push_known(config, fetcher)
     _sig, titles_list, cursor, _stall = wave.read()
+    explicit_query = wave.explicit_query()
     queue_names = [Path(n).name for n in queue.queue_files()]
     present = set(queue_names)
     need = target - len(queue_names)
@@ -1157,7 +1195,16 @@ def top_up_tick(
     while need > 0 and cursor < len(titles_list):
         title = titles_list[cursor]
         want = normalize_title(title)
-        if want and want in recent_norms:
+        # Явно заказанный трек (первый пункт ответной волны) антиповтором НЕ
+        # отбрасываем: пользователь попросил его сам. Пометку снимаем сразу.
+        bypass_repeat = (
+            bool(explicit_query)
+            and cursor == 0
+            and _query_matches_title(explicit_query, title)
+        )
+        if bypass_repeat:
+            wave.set_explicit_query("")
+        if want and want in recent_norms and not bypass_repeat:
             # Уже звучало в окне антиповтора (текущий трек/недавний пункт) —
             # повтор не нужен ни с диска, ни с сервера. Если сервер прислал id,
             # запоминаем его для локального файла: тогда в следующий раз сервер
