@@ -264,6 +264,39 @@ def test_resolve_ip_returns_non_empty_string() -> None:
     assert isinstance(address, str) and address
 
 
+def test_resolve_ip_prefers_default_route(monkeypatch) -> None:
+    """Адрес для приветствия — тот, через который есть интернет (SSH/веб)."""
+    monkeypatch.setattr(init, "_route_source_ipv4", lambda: "192.168.1.109")
+    monkeypatch.setattr(init, "interface_ipv4", lambda iface: "192.168.4.1")
+    assert init.resolve_ip() == "192.168.1.109"
+
+
+def test_resolve_ip_skips_ap_address(monkeypatch) -> None:
+    """192.168.4.1 — шлюз точки доступа, из домашней сети он недоступен."""
+    monkeypatch.setattr(init, "_route_source_ipv4", lambda: None)
+
+    def fake_iface(name: str):
+        return {"wlan0": "192.168.4.1", "eth0": "192.168.1.109"}.get(name)
+
+    monkeypatch.setattr(init, "interface_ipv4", fake_iface)
+    assert init.resolve_ip() == "192.168.1.109"
+
+
+def test_resolve_ip_falls_back_to_ap_when_nothing_else(monkeypatch) -> None:
+    monkeypatch.setattr(init, "_route_source_ipv4", lambda: None)
+    monkeypatch.setattr(init, "interface_ipv4", lambda iface: "192.168.4.1" if iface == "wlan0" else None)
+    monkeypatch.setattr(init, "_hostname_ipv4", lambda: None)
+    assert init.resolve_ip() == "192.168.4.1"
+
+
+def test_route_source_ipv4_parses_src(monkeypatch) -> None:
+    class _Res:
+        stdout = "1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.109 uid 1000\n"
+
+    monkeypatch.setattr(init.subprocess, "run", lambda *a, **k: _Res())
+    assert init._route_source_ipv4() == "192.168.1.109"
+
+
 def test_target_sink_default_and_explicit() -> None:
     cfg = Config()
     assert init.target_sink(cfg) == init.VOICEHAT_SINK  # @DEFAULT_SINK@ → voiceHAT

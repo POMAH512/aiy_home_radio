@@ -26,6 +26,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from . import library
 from . import stations as station_catalog
@@ -51,6 +52,37 @@ def _queue_pos(entry: Dict[str, Any]) -> int:
     """Позиция записи очереди для сортировки (``-1``, если неизвестна)."""
     pos = entry.get("pos")
     return pos if isinstance(pos, int) else -1
+
+
+def _station_host(url: str) -> str:
+    """Хост потока станции (для группировки по вещателю)."""
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _station_after(station_id: Optional[str], step: int):
+    """Соседняя станция каталога, по возможности от ДРУГОГО вещателя.
+
+    ``step`` = +1 (вперёд) или -1 (назад). Если у текущей станции сменить
+    вещателя нельзя (каталог из одного хоста), возвращается обычный сосед, то
+    есть поведение остаётся прежним.
+    """
+    first = station_catalog.neighbour(station_id or "", step)
+    current = station_catalog.by_id(station_id) if station_id else None
+    if first is None or current is None:
+        return first
+    host = _station_host(current.url)
+    candidate = first
+    for _ in range(len(station_catalog.STATIONS)):
+        if _station_host(candidate.url) != host:
+            return candidate
+        nxt = station_catalog.neighbour(candidate.id, step)
+        if nxt is None:
+            break
+        candidate = nxt
+    return first
 
 
 class Controller(ABC):
@@ -244,8 +276,14 @@ class RadioController(Controller):
             log.debug("Не удалось сохранить user_paused: %s", exc)
 
     def _cycle_station(self, step: int) -> None:
-        """Переходит к соседней станции плоского каталога (с зацикливанием)."""
-        station = station_catalog.neighbour(self.station_id, step)
+        """Переходит к соседней станции каталога, по возможности меняя вещателя.
+
+        У одной сети (напр. ``radiorecord.hostingradio.ru``) рекламные блоки идут
+        синхронно: несколько нажатий подряд попадали в ту же рекламу. Поэтому
+        ищем ближайшего соседа с ДРУГИМ хостом; если весь каталог от одного
+        вещателя — берём обычного соседа.
+        """
+        station = _station_after(self.station_id, step)
         if station is None:
             log.warning("Каталог станций пуст — переключать нечего")
             return

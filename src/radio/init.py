@@ -63,6 +63,12 @@ log = logging.getLogger(__name__)
 #: Сетевые интерфейсы в порядке предпочтения.
 _PREFERRED_INTERFACES = ("wlan0", "eth0", "usb0")
 
+#: Подсеть режима точки доступа (см. tools/network/wifi_switcher.py:
+#: ``ap_settings.ip`` = 192.168.4.1/24). Этот адрес доступен только клиентам
+#: самой точки доступа — SSH и веб из домашней сети по нему не отвечают,
+#: поэтому в приветствии его называть нельзя.
+_AP_ADDRESS_PREFIX = "192.168.4."
+
 #: Сколько секунд ждать получения IPv4-адреса (сеть поднимается не сразу).
 _NETWORK_WAIT_SECONDS = 45.0
 
@@ -71,6 +77,7 @@ _NETWORK_POLL_SECONDS = 2.0
 
 _IPV4_RE = re.compile(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})")
 _IPV4_FULL_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+_ROUTE_SRC_RE = re.compile(r"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})")
 
 # --- контракт voiceHAT / фазы --------------------------------------------
 
@@ -378,13 +385,51 @@ def _hostname_ipv4() -> Optional[str]:
     return None
 
 
+def _route_source_ipv4() -> Optional[str]:
+    """IPv4-источник маршрута по умолчанию через ``ip -4 route get``.
+
+    Это адрес того интерфейса, через который машина реально выходит наружу
+    (кабель ``eth0`` при поднятой точке доступа или ``wlan0`` в клиентском
+    режиме) — именно по нему работают SSH и веб-интерфейс.
+    """
+    try:
+        result = subprocess.run(
+            ["ip", "-4", "route", "get", "1.1.1.1"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug("Не удалось выполнить ip route get: %s", exc)
+        return None
+    match = _ROUTE_SRC_RE.search(result.stdout or "")
+    return match.group(1) if match else None
+
+
 def resolve_ip() -> str:
-    """IPv4 устройства: сперва wlan0, затем eth0/usb0, затем ``hostname -I``."""
+    """IPv4, по которому доступны SSH и веб-интерфейс.
+
+    Порядок: источник маршрута по умолчанию → ``wlan0``/``eth0``/``usb0`` →
+    ``hostname -I``. Адрес точки доступа (192.168.4.0/24) пропускается: он живёт
+    только для клиентов AP, из домашней сети по нему не подключиться.
+    Если других адресов нет — называем хотя бы его.
+    """
+    candidates: List[str] = []
+    route_address = _route_source_ipv4()
+    if route_address:
+        candidates.append(route_address)
     for interface in _PREFERRED_INTERFACES:
         address = interface_ipv4(interface)
         if address:
+            candidates.append(address)
+    host_address = _hostname_ipv4()
+    if host_address:
+        candidates.append(host_address)
+
+    for address in candidates:
+        if not address.startswith(_AP_ADDRESS_PREFIX):
             return address
-    return _hostname_ipv4() or "неизвестен"
+    return candidates[0] if candidates else "неизвестен"
 
 
 def spell_ip(address: str) -> str:
