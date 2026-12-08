@@ -1,7 +1,7 @@
 # Network tools (Raspberry Pi radio)
 
 Fixed versions of the legacy Raspberry-Pi Wi-Fi/network scripts. Python 3
-standard library only — no pip dependencies.
+standard library only - no pip dependencies.
 
 | File | Purpose |
 |------|---------|
@@ -26,9 +26,9 @@ Backups of the original system network configs live in
 `wifi_switcher.py` ships with placeholder Access-Point credentials in its
 top-level `CONFIG["ap_settings"]` section. **Change these before deploying**:
 
-- `ssid` — the broadcast network name (default `RadioAP`)
-- `password` — the WPA2 passphrase, 8+ chars (default `ChangeMe12345`)
-- `channel` — Wi-Fi channel (default `7`)
+- `ssid` - the broadcast network name (default `RadioAP`)
+- `password` - the WPA2 passphrase, 8+ chars (default `ChangeMe12345`)
+- `channel` - Wi-Fi channel (default `7`)
 
 ## Usage
 
@@ -62,21 +62,21 @@ the current one for `REQ_CHECKS = 2` consecutive checks.
 
 ## Fixes vs the legacy scripts
 
-1. **Paths** — no references to the legacy `internet_radio` deployment path.
+1. **Paths** - no references to the legacy `internet_radio` deployment path.
    Backups go to `/home/pi/radio/data/net-conf`; the monitor points at the
    installed switcher `/home/pi/radio/tools/network/wifi_switcher.py` (override
    with `RADIO_WIFI_SWITCHER`).
-2. **Non-destructive firewall** — the `iptables -t nat -F` / `iptables -F` full
+2. **Non-destructive firewall** - the `iptables -t nat -F` / `iptables -F` full
    table flushes are gone. NAT/FORWARD rules live in dedicated chains
    `RADIO_NAT` (nat table) and `RADIO_FWD` (filter table). Only those chains are
    flushed and re-populated; the `POSTROUTING`/`FORWARD` jump rules are added
    only if missing (`iptables -C` check), so repeated runs neither stack
    duplicates nor wipe unrelated firewall rules.
-3. **Persistent forwarding** — IPv4 forwarding is written to
+3. **Persistent forwarding** - IPv4 forwarding is written to
    `/etc/sysctl.d/99-radio-forward.conf` and applied with
    `sysctl -w net.ipv4.ip_forward=1` (not just echoed into `/proc`).
-4. **Anti-flap / hysteresis** — switching happens only after 2 consecutive
+4. **Anti-flap / hysteresis** - switching happens only after 2 consecutive
    identical decisions instead of every 10 s.
-5. **Concise output** — debug spam removed; only short status lines are printed.
-6. **Config section** — AP SSID/password/channel are grouped in `CONFIG` (change
+5. **Concise output** - debug spam removed; only short status lines are printed.
+6. **Config section** - AP SSID/password/channel are grouped in `CONFIG` (change
    them before use).
