@@ -29,12 +29,14 @@ CONFIG = {
     "dnsmasq_conf": "/etc/dnsmasq.conf",
     "hostapd_conf": "/etc/hostapd/hostapd.conf",
 
-    # Access Point settings -- CHANGE THESE.
+    # Access Point settings. Реальные SSID и пароль задаются на устройстве
+    # переменными окружения RADIO_AP_SSID / RADIO_AP_PASSWORD (или правкой
+    # этого файла при развёртывании). В git значения не хранятся.
     "ap_settings": {
         "ip": "192.168.4.1/24",
         "dhcp_range": "192.168.4.2,192.168.4.100,255.255.255.0,24h",
-        "ssid": "RadioAP",           # <-- change me
-        "password": "ChangeMe12345",  # <-- change me (8+ chars)
+        "ssid": os.environ.get("RADIO_AP_SSID", "ChangeMe-SSID"),
+        "password": os.environ.get("RADIO_AP_PASSWORD", "change-me-please"),  # 8+ символов
         "channel": "7",
     },
 }
@@ -62,18 +64,66 @@ def run(cmd, check=False):
 
 
 def init_backups():
-    """Create one-time backups of the original network configs."""
+    """Create one-time backups of the original network configs.
+
+    ВАЖНО: ``dhcpcd.conf`` не бэкапим, если он уже в AP-режиме (наш же
+    сгенерированный файл с ``denyinterfaces wlan0``): иначе «оригиналом»
+    станет AP-конфиг, и клиентский режим восстановит сам себя (11.11.2026
+    Pi после переноса без кабеля не поднял Wi-Fi именно по этой причине).
+    """
     backup_path = Path(CONFIG["backup_dir"])
     backup_path.mkdir(parents=True, exist_ok=True)
+
+    dhcpcd_path = Path(CONFIG["dhcpcd_conf"])
+    dhcpcd_is_ours = False
+    try:
+        dhcpcd_is_ours = "denyinterfaces wlan0" in dhcpcd_path.read_text()
+    except OSError:
+        pass
 
     for src, dst in (
         (CONFIG["dhcpcd_conf"], "dhcpcd.conf.backup"),
         (CONFIG["wpa_supplicant_conf"], "wpa_supplicant.conf.backup"),
     ):
+        if dst == "dhcpcd.conf.backup" and dhcpcd_is_ours:
+            log("[backup] dhcpcd.conf в AP-режиме — копию не делаю")
+            continue
         dst_path = backup_path / dst
         if not dst_path.exists() and Path(src).exists():
             shutil.copy(src, str(dst_path))
             log(f"[backup] {dst}")
+
+
+#: dhcpcd.conf для клиентского режима. Генерируем сами, а не восстанавливаем
+#: из бэкапа: бэкап может оказаться AP-конфигом (см. init_backups).
+CLIENT_DHCPCD_CONF = """\
+# Сгенерировано wifi_switcher.py: клиентский режим Wi-Fi.
+# (AP-режим пишет свой файл с denyinterfaces wlan0 — не путать.)
+hostname
+clientid
+persistent
+option rapid_commit
+option domain_name_servers, domain_name, domain_search
+interface eth0
+interface wlan0
+"""
+
+
+def _wlan0_ipv4(timeout=30.0):
+    """IPv4 на wlan0 или None (ждём до timeout секунд)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            out = subprocess.run(["ip", "-4", "-o", "addr", "show", "wlan0"],
+                                 capture_output=True, text=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for token in out.split():
+            if token.count(".") == 3 and token[0].isdigit():
+                return token.split("/")[0]
+        time.sleep(2)
+    return None
+
 
 
 def set_client_mode():
@@ -86,17 +136,21 @@ def set_client_mode():
         time.sleep(2)
 
         backup_path = Path(CONFIG["backup_dir"])
-        if (backup_path / "dhcpcd.conf.backup").exists():
-            shutil.copy(backup_path / "dhcpcd.conf.backup", CONFIG["dhcpcd_conf"])
+        # dhcpcd.conf пишем сами: бэкап мог быть снят в AP-режиме.
+        Path(CONFIG["dhcpcd_conf"]).write_text(CLIENT_DHCPCD_CONF)
         if (backup_path / "wpa_supplicant.conf.backup").exists():
             shutil.copy(backup_path / "wpa_supplicant.conf.backup",
                         CONFIG["wpa_supplicant_conf"])
 
         run(["systemctl", "restart", "dhcpcd"], check=True)
         run(["systemctl", "start", "wpa_supplicant"], check=True)
-        time.sleep(3)
-        log("[mode] client active")
-        return True
+
+        address = _wlan0_ipv4(timeout=30)
+        if address:
+            log(f"[mode] client active, wlan0={address}")
+            return True
+        log("[mode] client active, но IPv4 на wlan0 не появился за 30 с")
+        return False
     except Exception as e:  # noqa: BLE001 - report and continue
         log(f"[mode] client switch failed: {e}")
         return False
@@ -124,7 +178,7 @@ def set_ap_mode():
             "server=8.8.8.8\n"
             "server=8.8.4.4\n"
             "dhcp-option=3,192.168.4.1\n"
-            "dhcp-option=6,8.8.8.8\n"
+            "dhcp-option=6,192.168.4.1\n"
         )
 
         Path(CONFIG["hostapd_conf"]).write_text(
@@ -149,7 +203,11 @@ def set_ap_mode():
         time.sleep(2)
         run(["systemctl", "restart", "hostapd"], check=True)
         run(["systemctl", "restart", "dnsmasq"], check=True)
-        run(["iw", "dev", "wlan0", "set", "txpower", "fixed", "10"], check=True)
+        # txpower не критичен: если iw нет — режим AP всё равно рабочий.
+        # ВАЖНО: у пользователя pi /usr/sbin и /sbin не в PATH, поэтому
+        # вызываем по абсолютному пути (иначе FileNotFoundError).
+        iw_bin = "/sbin/iw" if os.path.exists("/sbin/iw") else "/usr/sbin/iw"
+        run([iw_bin, "dev", "wlan0", "set", "txpower", "fixed", "10"], check=False)
 
         log("[mode] ap active")
         return True

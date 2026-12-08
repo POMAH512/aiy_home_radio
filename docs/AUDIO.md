@@ -79,3 +79,65 @@ subprocess, в опросе статуса он лишний.
 
 **Проверено на Pi.** Поток принудительно на 0 % → `repair_music_volume()` →
 `True`, громкость 100 %, монитор sink: `peak=345 rms=79`.
+
+### 11.11.2026: холодный старт звука — приветствие дважды
+
+**Симптом.** После загрузки Pi приветствие звучит дважды: первая часть
+обрывается, потом всё повторяется. В журнале `radio-init`:
+
+```
+WARNING radio.tts: PCM-поток: запись в pacat зависла (>10 с) — поток убит
+WARNING radio.audio.session: Объявление: PCM-поток оборван на фразе <…>
+        (запись в pacat зависла (>10 с)) — переоткрываю и повторяю
+```
+
+В журнале `pulseaudio` в эти же секунды:
+
+```
+E: [alsa-sink-…voicehat-codec-0] alsa-sink.c: ALSA woke us up to write new
+   data to the device, but there was actually nothing to write.
+E: … Most likely this is a bug in the ALSA driver
+   'snd_soc_rpi_simple_soundcard'.
+E: … We were woken up with POLLOUT set -- however a subsequent
+   snd_pcm_avail() returned 0 or another value < min_avail.
+```
+
+**Причина.** Не карта и не кнопка: на «холодном» старте (первый звук после
+инициализации карты) длинный PCM-поток `pacat` залипает. Через
+`write_timeout` (10 с) запись обрывается, `_RestartableStream` переоткрывает
+поток и повторяет фразу целиком (так и задумано), поэтому слышно дважды.
+Залипание всегда приходило на ВТОРУЮ фразу — после паузы внутри потока.
+
+**Что проверено на железе (11.11.2026).**
+- `pactl suspend-sink @DEFAULT_SINK@ 1` + объявление → залипание
+  воспроизводится детерминированно; `pactl suspend-sink … 0` перед запуском
+  лечит именно этот случай (после правки `ensure_sink_active` — 0 залипаний).
+- Простой тишины 20 с недостаточно для воспроизведения: `module-suspend-on-idle`
+  в `/etc/pulse/default.pa` уже закомментирован, `tsched=0` у
+  `module-udev-detect` уже стоит с прошлых правок.
+- Пофразовый пайплайн `ffmpeg|pacat` (так играет джингл) на холодном старте
+  НЕ залипает — залипает только общий поток на всё объявление.
+
+**Исправление** (коммит `9c6fe27`).
+- `Tts.prewarm()` — прогрев тракта тишиной: `write_silence(600 мс)` с разовым
+  таймаутом 2 с и до 6 попыток. Зависание видно по таймауту, а повтор ничего
+  не озвучивает.
+- `PcmWriter.write()` / `write_silence()` — необязательный разовый `timeout=`:
+  поток при зависании по-прежнему помечается оборванным.
+- `AudioSession.speak_text(..., use_stream=False)` — приветствие играет
+  ПОФРАЗОВО пайплайном (`init.p7_greeting`), потому что залипает именно
+  общий поток.
+- `ensure_sink_active()` — `pactl suspend-sink <sink> 0` перед открытием
+  потока (`Tts.open_writer`) и перед каждой пайплайн-игрой (`Tts._run_pipeline`).
+
+**Проверено.** 3 холодные загрузки подряд: 0 `зависла`, 0 `переоткрываю`,
+приветствие один раз (до правок залипало в 4 загрузках из ~6). Тёплый путь
+(объявления из веб-интерфейса и с кнопки) не изменился, предупреждений TTS
+нет. Тесты: **1003 passed**, ruff чист.
+
+**Откат.** На Pi 3: `src/radio/tts.py.bak-20261111b`,
+`src/radio/init.py.bak-20261111c`,
+`src/radio/audio/pacat.py.bak-20261111`,
+`src/radio/audio/stream.py.bak-20261111b`,
+`src/radio/audio/session.py.bak-20261111c` — вернуть и
+`systemctl --user restart radio-web radio-gpio`.

@@ -34,12 +34,21 @@ AP_INTERFACE = "wlan0"
 # Dedicated chains so unrelated firewall rules are never touched.
 NAT_CHAIN = "RADIO_NAT"      # in the nat table
 FWD_CHAIN = "RADIO_FWD"      # in the filter table
+MSS_CHAIN = "RADIO_MSS"      # in the mangle table (TCP MSS clamping)
 
 FORWARD_CONF = "/etc/sysctl.d/99-radio-forward.conf"
 
 CHECK_INTERVAL = 10   # seconds between full checks
 REQ_CHECKS = 2        # consecutive identical checks required to switch mode
-PING_TARGET = "yandex.ru"
+# 12.11-13.11.2026: after AP mode the reverse switch sometimes ends with wlan0
+# up but not associated (no IPv4), and the loop then saw desired==current==client
+# and did nothing forever — the device stayed offline until a reboot.
+CLIENT_FAIL_CHECKS = 6      # ~60 s without IPv4 before re-running the switcher
+CLIENT_RETRY_COOLDOWN = 180  # never re-run the client switcher more often than this
+# Ping IP literals first. 12.11.2026: with a USB-tethered phone as the uplink,
+# `ping yandex.ru` failed (name resolution through the tether) while the
+# interface had working internet, so AP mode never came up.
+PING_TARGETS = ("1.1.1.1", "77.88.8.8", "yandex.ru")
 
 
 def log(msg):
@@ -123,6 +132,15 @@ def setup_nat(internet_interface):
         if not have_rule("filter", "FORWARD", "-j", FWD_CHAIN):
             _iptables("-A", "FORWARD", "-j", FWD_CHAIN, table="filter")
 
+        # MSS clamping: без него через AP не открываются HTTPS-страницы,
+        # если uplink с MTU < 1500 (PPPoE). 11.11.2026 — «нет интернета» через AP.
+        ensure_chain("mangle", MSS_CHAIN)
+        _iptables("-F", MSS_CHAIN, table="mangle")
+        _iptables("-A", MSS_CHAIN, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN",
+                  "-j", "TCPMSS", "--clamp-mss-to-pmtu", table="mangle")
+        if not have_rule("mangle", "FORWARD", "-j", MSS_CHAIN):
+            _iptables("-A", "FORWARD", "-j", MSS_CHAIN, table="mangle")
+
         log(f"[nat] ready for {internet_interface}")
         return True
     except Exception as e:  # noqa: BLE001 - report and continue
@@ -156,18 +174,19 @@ def get_current_wifi_mode():
 # internet check
 # ---------------------------------------------------------------------------
 def interface_has_internet(interface):
-    """True if `interface` can reach PING_TARGET (up to 3 attempts)."""
-    for _ in range(3):
-        try:
-            result = subprocess.run(
-                ["ping", "-I", interface, "-c", "1", "-W", "2", PING_TARGET],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=3,
-            )
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            continue
-        if result.returncode == 0:
-            return True
+    """True if `interface` can reach one of PING_TARGETS (3 attempts each)."""
+    for target in PING_TARGETS:
+        for _ in range(3):
+            try:
+                result = subprocess.run(
+                    ["ping", "-I", interface, "-c", "1", "-W", "2", target],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            except (subprocess.TimeoutExpired, FileNotFoundError):
+                continue
+            if result.returncode == 0:
+                return True
     return False
 
 
@@ -210,19 +229,65 @@ def decide():
     return "client", None
 
 
+def nat_ok(internet_interface):
+    """True if all NAT/FORWARD/MSS rules for the AP are in place."""
+    checks = [
+        have_rule("nat", "POSTROUTING", "-j", NAT_CHAIN),
+        have_rule("filter", "FORWARD", "-j", FWD_CHAIN),
+        have_rule("mangle", "FORWARD", "-j", MSS_CHAIN),
+        have_rule("nat", NAT_CHAIN, "-o", internet_interface, "-j", "MASQUERADE"),
+        have_rule("filter", FWD_CHAIN, "-i", AP_INTERFACE, "-o", internet_interface,
+                  "-j", "ACCEPT"),
+        have_rule("mangle", MSS_CHAIN, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN",
+                  "-j", "TCPMSS", "--clamp-mss-to-pmtu"),
+    ]
+    return all(checks)
+
+
+def _wlan0_has_ipv4():
+    """True if wlan0 currently holds an IPv4 address."""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", AP_INTERFACE],
+                             capture_output=True, text=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True  # не мешаем, если ip недоступен
+    return "inet " in out
+
+
 def monitor_interfaces():
     log("start monitor: usb0/eth0 -> AP, otherwise -> client")
     pending_mode = None
     pending_count = 0
+    last_state = None
+    client_fail = 0
+    last_client_retry = 0.0
 
     while True:
         desired, uplink = decide()
         current = get_current_wifi_mode()
-        log(f"[check] desired={desired} current={current}"
-            + (f" uplink={uplink}" if uplink else ""))
+        state = (desired, current, uplink)
+        if state != last_state:
+            log(f"[check] desired={desired} current={current}"
+                + (f" uplink={uplink}" if uplink else ""))
+            last_state = state
 
         if desired == current:
             pending_mode, pending_count = None, 0
+            # Саморемонт: если правила NAT/MSS пропали (перезагрузка, ручной
+            # flush, порядок старта), возвращаем их на месте, не меняя режим.
+            if current == "ap" and uplink and not nat_ok(uplink):
+                log("[nat] правила пропали — восстанавливаю")
+                setup_nat(uplink)
+            elif current == "client" and not _wlan0_has_ipv4():
+                client_fail += 1
+                if (client_fail >= CLIENT_FAIL_CHECKS
+                        and time.time() - last_client_retry > CLIENT_RETRY_COOLDOWN):
+                    log("[heal] клиентский режим без IPv4 — повторяю переключение")
+                    switch_wifi_mode("client")
+                    last_client_retry = time.time()
+                    client_fail = 0
+            else:
+                client_fail = 0
         else:
             if desired == pending_mode:
                 pending_count += 1
