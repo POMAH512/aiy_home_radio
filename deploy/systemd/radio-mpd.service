@@ -12,8 +12,15 @@ ExecStartPre=-/usr/bin/pkill -x mpd
 ExecStartPre=-/usr/bin/sleep 0.5
 # MPD подключается как user-сервис и отдаёт звук в PulseAudio.
 ExecStart=/usr/bin/mpd --no-daemon /home/pi/radio/deploy/mpd.conf
+# Самолечение: после SIGILL (status=4) проверяем и при необходимости
+# переустанавливаем системные аудио-библиотеки (см. deploy/mpd-healthcheck.sh).
+ExecStopPost=/home/pi/radio/deploy/mpd-healthcheck.sh
 Restart=on-failure
 RestartSec=3
+# Лечимся, но не уходим в бесконечный цикл: 6 падений за 15 минут — стоп.
+# (systemd 241 понимает старое имя StartLimitInterval, не ...Sec.)
+StartLimitInterval=900
+StartLimitBurst=6
 # Попытка realtime-приоритета аудио-потока MPD (иначе ядро пишет
 # «sched_setscheduler failed: Operation not permitted» на непривилегированных).
 LimitRTPRIO=95
