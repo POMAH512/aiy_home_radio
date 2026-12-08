@@ -35,7 +35,7 @@ mpd:
 youtubot:
   host: music.example.com      # публичный хост сервера youtubot
   port: 22
-  user: ""                  # пользователь из конфига (НЕ хардкодить в git)
+  user: ""                  # пользователь на сервере
   password: null            # пароль (или используйте key_file)
   key_file: null            # путь к приватному SSH-ключу
   host_key: null            # ожидаемый host key (ed25519), опционально
@@ -54,7 +54,7 @@ youtubot:
   delete_remote_after_download: true
 
 # --- Погода (wttr.in, без API-ключа) -----------------------------------
-# Координаты чувствительны — только в config.yaml, не в git!
+# Координаты для запросов погоды.
 # Используются, только если geo.json недоступен (см. geo ниже).
 weather:
   latitude: null            # широта (например 55.75)

@@ -52,7 +52,7 @@ HTTP-запроса**. Их делают долгоживущие фоновые
 | Юнит | Тип | Назначение |
 |------|-----|------------|
 | `radio-inetmonitor.service` | simple | Супервизор Wi-Fi: AP-режим или клиент в зависимости от наличия uplink (`tools/network/inetmonitor.py`); `Restart=always`, `RestartSec=10`. |
-| `wifi-powersave-off.service` | oneshot | Отключает энергосбережение Wi-Fi (power save off), чтобы поток не засыпал и эфир не заикался. Host-level юнит, вне git-дерева проекта. |
+| `wifi-powersave-off.service` | oneshot | Отключает энергосбережение Wi-Fi (power save off), чтобы поток не засыпал и эфир не заикался. Host-level юнит. |
 
 Порядок загрузки согласован через `After=`/`Wants=`: аудио-инициализация
 (`radio-audio-init`) собирает карту/sink и включает усилитель РАНЬШЕ, чем стартует

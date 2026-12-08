@@ -154,7 +154,7 @@ else
     echo "==> /dev/gpiomem нет: GPIO остаётся выключенным"
 fi
 
-# Seed the editable station list on a fresh install (data/ is gitignored).
+# Seed the editable station list on a fresh install.
 if [ ! -f "$ROOT_DIR/data/stations.txt" ] && [ -f "$ROOT_DIR/stations.example.txt" ]; then
     cp "$ROOT_DIR/stations.example.txt" "$ROOT_DIR/data/stations.txt"
 fi
