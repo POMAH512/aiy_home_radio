@@ -7,22 +7,22 @@ best-effort, логируется в файл ``data/logs/init.log`` и попа
 
 Фазы:
 
-- **P0 preflight** — env для ``pactl`` (XDG/DBUS), логирование, ``boot_id``,
+- **P0 preflight** - env для ``pactl`` (XDG/DBUS), логирование, ``boot_id``,
   uptime, ``vcgencmd get_throttled`` (с таймаутом), ``/proc/asound/cards``.
-- **P1 card** (stage audio) — ждём ALSA-карту voiceHAT ПО ИМЕНИ (не ``card0``);
-  при отсутствии — ``sudo modprobe`` трёх модулей в порядке и повторное ожидание.
-- **P2 PA + sink** (stage audio) — ``pactl`` готов, настроенный voiceHAT-sink
+- **P1 card** (stage audio) - ждём ALSA-карту voiceHAT ПО ИМЕНИ (не ``card0``);
+  при отсутствии - ``sudo modprobe`` трёх модулей в порядке и повторное ожидание.
+- **P2 PA + sink** (stage audio) - ``pactl`` готов, настроенный voiceHAT-sink
   присутствует; при только ``auto_null`` перезапуск PulseAudio; дефолт сверяем
   по ``Default Sink:`` из ``pactl info`` (на PA 12.2 ``get-default-sink`` нет).
-- **P3 amp** (stage audio) — включение усилителя GPIO16.
-- **P4 MPD** (stage all) — ждём MPD, пауза если играет; ``boot.silent`` → флаг
+- **P3 amp** (stage audio) - включение усилителя GPIO16.
+- **P4 MPD** (stage all) - ждём MPD, пауза если играет; ``boot.silent`` → флаг
   ``user_paused`` (тот же механизм, что и autoplay).
-- **P5 volume** (stage all) — sink = ``audio.sink_volume``, unmute; sink-input MPD
+- **P5 volume** (stage all) - sink = ``audio.sink_volume``, unmute; sink-input MPD
   на 100%; программная громкость MPD = ``audio.boot_volume`` только если задана.
-- **P6 chain verify** (stage all, ``boot.verify``) — проверка цепочки и, при
+- **P6 chain verify** (stage all, ``boot.verify``) - проверка цепочки и, при
   ``boot.probe``, короткий тестовый сигнал через тот же путь (``TTS.play_file``)
   с проверкой sink-input RUNNING и роста ``hw_ptr``; повтор только на ЯВНОМ провале.
-- **P7 greeting** (stage all) — ``probe → jingle1 → речь → jingle2``; шаги
+- **P7 greeting** (stage all) - ``probe → jingle1 → речь → jingle2``; шаги
   идемпотентны в пределах одного ``boot_id`` (нельзя озвучить дважды).
   Приветствие best-effort: если до общего дедлайна init осталось меньше
   :data:`_GREETING_MIN_BUDGET`, фаза пропускается с WARNING.
@@ -65,7 +65,7 @@ _PREFERRED_INTERFACES = ("wlan0", "eth0", "usb0")
 
 #: Подсеть режима точки доступа (см. tools/network/wifi_switcher.py:
 #: ``ap_settings.ip`` = 192.168.4.1/24). Этот адрес доступен только клиентам
-#: самой точки доступа — SSH и веб из домашней сети по нему не отвечают,
+#: самой точки доступа - SSH и веб из домашней сети по нему не отвечают,
 #: поэтому в приветствии его называть нельзя.
 _AP_ADDRESS_PREFIX = "192.168.4."
 
@@ -98,7 +98,7 @@ _MPD_WAIT = 15.0
 
 #: Минимальный остаток бюджета, при котором P7 вообще начинает приветствие, сек.
 #: Джингл + речь + финальный джингл длятся ~10-12 с; при меньшем остатке
-#: приветствие не успевает и только задерживает загрузку — лучше пропустить.
+#: приветствие не успевает и только задерживает загрузку - лучше пропустить.
 _GREETING_MIN_BUDGET = 15.0
 
 #: Сколько секунд бюджета P7 резервируем под синтез и проигрывание фразы, сек.
@@ -136,7 +136,7 @@ class _Failed:
 
 
 def _default_run(args: List[str], timeout: float = _CMD_TIMEOUT) -> Any:
-    """Системный запуск команды; локаль C — англ. ключи ``pactl``."""
+    """Системный запуск команды; локаль C - англ. ключи ``pactl``."""
     env = dict(os.environ)
     # Force the C locale: the Pi inherits LC_ALL=ru_RU.UTF-8, which makes
     # ``pactl`` print localized keys ("Аудиоприёмник №0", "Имя:", "Состояние:")
@@ -204,7 +204,7 @@ def parse_default_sink(text: str) -> Optional[str]:
     """Имя default sink из ``pactl get-default-sink`` (первая непустая строка).
 
     На PulseAudio 12.2 (Debian Buster) такой команды нет, поэтому основной
-    источник — :func:`parse_default_sink_info`; эта функция оставлена как
+    источник - :func:`parse_default_sink_info`; эта функция оставлена как
     совместимый fallback для новых версий.
     """
     for line in (text or "").splitlines():
@@ -246,7 +246,7 @@ def _sink_block(text: str, sink_name: str) -> Optional[List[str]]:
 
 
 def parse_sink_mute(text: str, sink_name: str) -> Optional[bool]:
-    """``Mute:`` нужного sink'а из ``pactl list sinks`` (``None`` — не нашли).
+    """``Mute:`` нужного sink'а из ``pactl list sinks`` (``None`` - не нашли).
 
     На PA 12.2 ``pactl get-sink-mute`` не существует, поэтому читаем блок.
     Провал команды (``No valid command specified.``) не содержит ни ``Sink #``,
@@ -294,7 +294,7 @@ def parse_percent(text: str) -> Optional[int]:
 
 
 def parse_mute(text: str) -> Optional[bool]:
-    """``True`` — mute on, ``False`` — off, ``None`` — не распознано."""
+    """``True`` - mute on, ``False`` - off, ``None`` - не распознано."""
     low = (text or "").lower()
     if "yes" in low:
         return True
@@ -348,7 +348,7 @@ def classify_probe(
         if b == a:
             return "fail"
     if sink_running is False:
-        return "fail"  # плеер не создал sink-input — определённый провал
+        return "fail"  # плеер не создал sink-input - определённый провал
     return "ambiguous"
 
 
@@ -390,7 +390,7 @@ def _route_source_ipv4() -> Optional[str]:
 
     Это адрес того интерфейса, через который машина реально выходит наружу
     (кабель ``eth0`` при поднятой точке доступа или ``wlan0`` в клиентском
-    режиме) — именно по нему работают SSH и веб-интерфейс.
+    режиме) - именно по нему работают SSH и веб-интерфейс.
     """
     try:
         result = subprocess.run(
@@ -412,7 +412,7 @@ def resolve_ip() -> str:
     Порядок: источник маршрута по умолчанию → ``wlan0``/``eth0``/``usb0`` →
     ``hostname -I``. Адрес точки доступа (192.168.4.0/24) пропускается: он живёт
     только для клиентов AP, из домашней сети по нему не подключиться.
-    Если других адресов нет — называем хотя бы его.
+    Если других адресов нет - называем хотя бы его.
     """
     candidates: List[str] = []
     route_address = _route_source_ipv4()
@@ -442,8 +442,8 @@ def greeting_text(
 ) -> str:
     """Фраза приветствия по времени суток, с адресом, удобным для произнесения.
 
-    ``hour`` (0..23) — для тестов; по умолчанию берётся текущий локальный час.
-    ``city`` — город из ``geo.json``; если его нет, называем только IP.
+    ``hour`` (0..23) - для тестов; по умолчанию берётся текущий локальный час.
+    ``city`` - город из ``geo.json``; если его нет, называем только IP.
     """
     if hour is None:
         hour = datetime.now().hour
@@ -485,7 +485,7 @@ def wait_for_network(timeout: float = _NETWORK_WAIT_SECONDS) -> bool:
 def target_sink(cfg: Config) -> str:
     """Реальный sink для громкости/проверок.
 
-    ``audio.sink`` по умолчанию ``@DEFAULT_SINK@`` — это синтаксис pactl, а не имя
+    ``audio.sink`` по умолчанию ``@DEFAULT_SINK@`` - это синтаксис pactl, а не имя
     PA-устройства; тогда берём voiceHAT-sink. Заданное имя используем как есть.
     """
     sink = str(getattr(cfg.audio, "sink", "") or "")
@@ -642,7 +642,7 @@ class InitRunner:
             return None
 
     def _throttled(self) -> Optional[str]:
-        # ``vcgencmd`` может подвиснуть — жёсткий таймаут.
+        # ``vcgencmd`` может подвиснуть - жёсткий таймаут.
         text = self._text(["vcgencmd", "get_throttled"], timeout=3.0).strip()
         return text or None
 
@@ -713,7 +713,7 @@ class InitRunner:
         sinks = parse_short_sinks(self._text(["pactl", "list", "short", "sinks"]))
         while sink not in sinks and attempts < 2 and not self._at_total():
             attempts += 1
-            log.warning("init: sink %s отсутствует — рестарт PulseAudio", sink)
+            log.warning("init: sink %s отсутствует - рестарт PulseAudio", sink)
             self._run(["systemctl", "--user", "restart", "pulseaudio"])
             self._sleep(3.0)
             sinks = parse_short_sinks(self._text(["pactl", "list", "short", "sinks"]))
@@ -722,7 +722,7 @@ class InitRunner:
             log.error("init: voiceHAT-sink %s не появился", sink)
             return "fail"
 
-        # PA 12.2 (Buster): команды ``get-default-sink`` нет — берём из ``pactl info``.
+        # PA 12.2 (Buster): команды ``get-default-sink`` нет - берём из ``pactl info``.
         default = parse_default_sink_info(info_text)
         if default != sink:
             self._run(["pactl", "set-default-sink", sink])
@@ -780,7 +780,7 @@ class InitRunner:
             try:
                 set_user_paused(self.cfg.paths.data_dir, True)
                 self.report["user_paused"] = True
-                log.info("init: boot.silent — выставлен user_paused (ждём «play»)")
+                log.info("init: boot.silent - выставлен user_paused (ждём «play»)")
             except Exception as exc:  # noqa: BLE001
                 log.debug("init: не удалось выставить user_paused: %s", exc)
         return "ok" if up else "fail"
@@ -792,7 +792,7 @@ class InitRunner:
         sink = target_sink(cfg)
         level = max(0, min(100, int(getattr(cfg.audio, "sink_volume", 100))))
         # ЕДИНСТВЕННОЕ место записи громкости sink (константа железа).
-        # Пользовательская ручка — громкость MPD; sink в рантайме не меняем.
+        # Пользовательская ручка - громкость MPD; sink в рантайме не меняем.
         self._run(["pactl", "set-sink-volume", sink, f"{level}%"])
         self._run(["pactl", "set-sink-mute", sink, "0"])
 
@@ -801,7 +801,7 @@ class InitRunner:
         )
         stream_volume: Optional[int] = None
         if input_idx is not None:
-            # Громкость потока MPD — владение ducking'а; здесь только стартовое
+            # Громкость потока MPD - владение ducking'а; здесь только стартовое
             # значение 100%, пока музыка ещё не играла.
             self._run(
                 ["pactl", "set-sink-input-volume", str(input_idx), "100%"]
@@ -810,7 +810,7 @@ class InitRunner:
 
         boot_volume = getattr(cfg.audio, "boot_volume", None)
         if boot_volume is None:
-            # Явной «громкости MPD при старте» нет — берём boot.volume
+            # Явной «громкости MPD при старте» нет - берём boot.volume
             # (громкость при включении питания): иначе после загрузки
             # остаётся громкость из state-файла MPD (случайно громкая).
             boot_volume = getattr(cfg.boot, "volume", None)
@@ -828,7 +828,7 @@ class InitRunner:
             mpd_volume = None
         log.info(
             "init: громкость mpd=%s%% sink=%s%% stream=%s%% "
-            "(ручка = MPD; sink — константа; поток — только ducking)",
+            "(ручка = MPD; sink - константа; поток - только ducking)",
             "?" if mpd_volume is None else mpd_volume,
             level,
             "?" if stream_volume is None else stream_volume,
@@ -1015,7 +1015,7 @@ class InitRunner:
             if result == "ok":
                 return "ok"
             if result == "ambiguous":
-                return "ambiguous"  # однозначности нет — не повторяем
+                return "ambiguous"  # однозначности нет - не повторяем
             log.warning(
                 "init: проба не подтвердилась (%s), попытка %d/%d",
                 outcome,
@@ -1044,12 +1044,12 @@ class InitRunner:
         return max(0, min(100, mpd_volume + headroom))
 
     def _geo_city(self) -> Optional[str]:
-        """Город для приветствия: кэш, а при смене публичного IP — свежий.
+        """Город для приветствия: кэш, а при смене публичного IP - свежий.
 
         Возраст кэша сам по себе не признак устаревания: устройство может
-        стоять выключенным ночь в том же городе. Признак переезда — смена
+        стоять выключенным ночь в том же городе. Признак переезда - смена
         публичного IP; тогда гео обновляется ДО приветствия (вариант B).
-        Нет сети или IP не изменился — говорим кэшированный город мгновенно.
+        Нет сети или IP не изменился - говорим кэшированный город мгновенно.
         """
         try:
             return city_for_greeting(self.cfg)
@@ -1074,10 +1074,10 @@ class InitRunner:
     def p7_greeting(self, deadline: Optional[float] = None) -> str:
         """Приветствие; best-effort и в пределах общего бюджета init.
 
-        ``deadline`` — АБСОЛЮТНЫЙ дедлайн init (monotonic), который передаёт
+        ``deadline`` - АБСОЛЮТНЫЙ дедлайн init (monotonic), который передаёт
         :meth:`run`. Если остатка меньше :data:`_GREETING_MIN_BUDGET`, фаза
         штатно пропускается: инициализация важнее приветствия. Ожидание сети
-        ограничено остатком бюджета, но синтез/проигрывание не прерываются —
+        ограничено остатком бюджета, но синтез/проигрывание не прерываются -
         после них фаза всё равно завершается (бюджет не продлевается).
         """
         if not getattr(self.cfg.boot, "enabled", True):
@@ -1135,11 +1135,11 @@ class InitRunner:
                 except Exception as exc:  # noqa: BLE001
                     log.debug("init: сеть не дождались: %s", exc)
             else:
-                log.debug("init: сеть не ждём — бюджет приветствия исчерпан")
+                log.debug("init: сеть не ждём - бюджет приветствия исчерпан")
             address = self._ip_resolver()
             city = self._geo_city()
             try:
-                # Во время boot MPD не играет — пауза не нужна. Речь идёт без
+                # Во время boot MPD не играет - пауза не нужна. Речь идёт без
                 # ducking'а и с pad_ms=0 на фразу: начинается, пока хвостовой
                 # пад джингла ещё доигрывается.
                 AudioSession(tts, NullPauser(), AnnouncingFlag()).speak_text(
@@ -1147,7 +1147,7 @@ class InitRunner:
                     greeting_text(address, city=city),
                     volume=volume,
                     duck=False,
-                    # Приветствие — первый звук после загрузки. На холодном
+                    # Приветствие - первый звук после загрузки. На холодном
                     # старте общий PCM-поток залипает после паузы между
                     # фразами (см. Tts.prewarm), и приветствие повторялось бы
                     # целиком; пофразовый пайплайн ffmpeg|pacat этим не страдает.
@@ -1229,7 +1229,7 @@ def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
         "--stage",
         choices=("audio", "all"),
         default="all",
-        help="audio — только звук (карта/sink/усилитель); all — плюс MPD/громкость/приветствие",
+        help="audio - только звук (карта/sink/усилитель); all - плюс MPD/громкость/приветствие",
     )
     return parser.parse_args(argv)
 

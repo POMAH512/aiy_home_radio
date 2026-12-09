@@ -2,7 +2,7 @@
 
 Идея: когда обменная папка сервера почти пуста (нет незабранных ``.ogg``), а
 текущая волна исчерпана (осталось ``<= autoplay.server_refill_at`` непройденных
-пунктов), мы сами отправляем ``request.txt`` с сидом — «исполнитель + название»
+пунктов), мы сами отправляем ``request.txt`` с сидом - «исполнитель + название»
 текущего трека. Сервер делает по нему новый микс (новую волну).
 
 Правила запроса (важно!): сервер при новой пачке СТИРАЕТ обменную папку, поэтому
@@ -18,7 +18,7 @@
 
 - сид, кулдауны и флаг fallback помнятся в ``data/autoplay_state.json``;
 - пока пачка едет, включается ``autoplay.fallback_station`` (без тишины);
-- как только локальные треки появились — возвращаемся к «Моему плейлисту»;
+- как только локальные треки появились - возвращаемся к «Моему плейлисту»;
 - ``user_paused``: ручной стоп/пауза отключает автовозбуждение (resume) до
   ручного «play».
 
@@ -74,7 +74,7 @@ def _write_state(path: Path, data: Dict[str, Any]) -> None:
 
 
 def set_user_paused(data_dir: Any, paused: bool) -> None:
-    """Запомнить ручной стоп/паузу — автовозбуждение не должно с ним спорить."""
+    """Запомнить ручной стоп/паузу - автовозбуждение не должно с ним спорить."""
     path = state_path(data_dir)
     data = _read_state(path)
     data["user_paused"] = bool(paused)
@@ -125,7 +125,7 @@ class Autoplay:
         self._last_progress_at = 0.0
         #: Когда впервые заметили незабранные серверные файлы (для форс-запроса).
         self._last_untaken_at: Optional[float] = None
-        #: ``sig`` волны на момент последнего отправленного запроса (``None`` —
+        #: ``sig`` волны на момент последнего отправленного запроса (``None`` -
         #: запроса ещё не было). Смена sig = сервер ответил, окно снимаем.
         self._request_sig: Optional[str] = None
         self._load_state()
@@ -135,7 +135,7 @@ class Autoplay:
     def tick(self, fetcher: Any = None) -> None:
         """Один такт автопродления (resume → fallback → новый запрос).
 
-        ``fetcher`` — уже открытая сессия такта (её даёт ``WaveSyncWorker``).
+        ``fetcher`` - уже открытая сессия такта (её даёт ``WaveSyncWorker``).
         Тогда второй SSH не открывается и чужая сессия не закрывается: замер
         26.10.2026 показал две сессии на каждый такт в ожидании волны.
         """
@@ -148,12 +148,12 @@ class Autoplay:
     # --- не оставляем тишину при непустой очереди -------------------------
 
     def _maybe_resume(self) -> None:
-        """Плеер стоит — вернуть звук, не меняя выбранный пользователем источник.
+        """Плеер стоит - вернуть звук, не меняя выбранный пользователем источник.
 
         Не срабатывает, если пользователь сам нажал «стоп»/«пауза»
         (``user_paused``), иначе автоматика спорила бы с человеком. Для радио
         переподключаем ту же станцию (поток мог умереть из-за сети), для
-        плейлиста — возобновляем непустую очередь.
+        плейлиста - возобновляем непустую очередь.
         """
         sync = getattr(self._controller, "sync_source", None)
         if callable(sync):
@@ -175,19 +175,19 @@ class Autoplay:
                     self._controller.play_station()
                 else:
                     self._controller.play_station(station_id)
-                log.info("autoplay: радио стояло — переподключаю станцию")
+                log.info("autoplay: радио стояло - переподключаю станцию")
                 return
             if not self._controller.queue_files():
                 return
             self._controller.play_playlist()
-            log.info("autoplay: плеер стоял, а очередь не пуста — возобновляю")
+            log.info("autoplay: плеер стоял, а очередь не пуста - возобновляю")
         except Exception as exc:  # noqa: BLE001 - MPD/плейлист могут отказать
             log.debug("autoplay: возобновление: %s", exc)
 
     # --- не даём эфиру замолчать -----------------------------------------
 
     def _maybe_fallback(self) -> None:
-        """Очередь пуста — играть станцию, чтобы не было тишины.
+        """Очередь пуста - играть станцию, чтобы не было тишины.
 
         Когда локальные треки снова появились, возвращаемся к «Моему плейлисту».
         """
@@ -210,7 +210,7 @@ class Autoplay:
                     return
                 self._fallback_active = False
                 self._save_state()
-                log.info("autoplay: локальные треки появились — возвращаюсь к списку")
+                log.info("autoplay: локальные треки появились - возвращаюсь к списку")
             return
 
         if self._fallback_active:
@@ -235,20 +235,20 @@ class Autoplay:
             return
         self._fallback_active = True
         self._save_state()
-        log.info("autoplay: список пуст — включаю станцию %s", station.name)
+        log.info("autoplay: список пуст - включаю станцию %s", station.name)
 
     # --- запрос продолжения ----------------------------------------------
 
     def _stale_request(self, fetcher, now: float) -> bool:
-        """``True`` — непустой ``request.txt`` висит, а сервер давно молчит.
+        """``True`` - непустой ``request.txt`` висит, а сервер давно молчит.
 
         Молчание меряем по свежести ЛЮБОГО файла канала: если ``newest`` не
-        меняется ``request_stale_seconds`` — запрос протух, его можно
+        меняется ``request_stale_seconds`` - запрос протух, его можно
         перезаписать новым сидом.
         """
         probe = getattr(fetcher, "channel_newest_mtime", None)
         if not callable(probe):
-            return False  # нечем измерить прогресс — запрос не трогаем
+            return False  # нечем измерить прогресс - запрос не трогаем
         try:
             raw = probe()
         except Exception:  # noqa: BLE001 - сервер внешний
@@ -272,9 +272,9 @@ class Autoplay:
         now = self._clock()
 
         # Хвост считаем ДО проверок окна ожидания и кулдауна. Если волна принесла
-        # играбельные пункты (``playable`` непусто) — значит она ПРИШЛА, снимаем
+        # играбельные пункты (``playable`` непусто) - значит она ПРИШЛА, снимаем
         # окно ``_pending_until`` сразу, иначе следующий заказ запаздывает на
-        # ``pending_seconds``. Если сервер молчит и хвост не наполняется — окно
+        # ``pending_seconds``. Если сервер молчит и хвост не наполняется - окно
         # остаётся (повтор не раньше ``pending_seconds``, не по таймеру).
         try:
             local_names = local_audio_names(cfg.paths.music_dir)
@@ -285,11 +285,11 @@ class Autoplay:
         remaining = self._wave.remaining()
         cur_sig = self._wave.read()[0]
         if playable:
-            # Волна пришла и принесла играбельные пункты — окно больше не нужно.
+            # Волна пришла и принесла играбельные пункты - окно больше не нужно.
             self._pending_until = 0.0
         if self._request_sig is not None and cur_sig != self._request_sig:
             # Сервер ответил: манифест сменился (``sig`` другой), даже если топ-ап
-            # уже разобрал хвост в очередь (``playable`` пуст) — окно снимаем.
+            # уже разобрал хвост в очередь (``playable`` пуст) - окно снимаем.
             self._pending_until = 0.0
 
         if now < self._pending_until:
@@ -301,13 +301,13 @@ class Autoplay:
         if seed is None or not self._seed_allowed(seed, now):
             return
 
-        # Легаси-правило: заказываем ТОЛЬКО когда хвост исчерпан — от курсора не
+        # Легаси-правило: заказываем ТОЛЬКО когда хвост исчерпан - от курсора не
         # осталось ни одного пункта манифеста (в т.ч. нерезолвимых «обещаний»).
-        # Пока в хвосте хоть что-то есть — не сжигаем его новым заказом (буфер
-        # может опустеть и заиграет fallback — это ожидаемо).
+        # Пока в хвосте хоть что-то есть - не сжигаем его новым заказом (буфер
+        # может опустеть и заиграет fallback - это ожидаемо).
         if remaining:
             log.debug(
-                "autoplay: хвост ещё не исчерпан (%s пунктов) — жду", len(remaining)
+                "autoplay: хвост ещё не исчерпан (%s пунктов) - жду", len(remaining)
             )
             return
 
@@ -319,29 +319,29 @@ class Autoplay:
             untaken = sum(
                 1 for n in files if Path(n).suffix.lower() in _SERVER_AUDIO_EXTS
             )
-            # сервер при новой пачке СТИРАЕТ обменную папку — обычно ждём, пока
+            # сервер при новой пачке СТИРАЕТ обменную папку - обычно ждём, пока
             # разберут незабранный остаток. Но если он недоставляемый и висит
-            # дольше ``request_stale_seconds`` — заказываем всё равно, иначе один
+            # дольше ``request_stale_seconds`` - заказываем всё равно, иначе один
             # файл блокирует продление навсегда.
             if untaken > 0:
                 if self._last_untaken_at is None:
                     self._last_untaken_at = now
                 if now - self._last_untaken_at < cfg.autoplay.request_stale_seconds:
                     log.debug(
-                        "autoplay: на сервере ещё %s незабранных — жду фетчер", untaken
+                        "autoplay: на сервере ещё %s незабранных - жду фетчер", untaken
                     )
                     return
                 log.warning(
-                    "autoplay: незабранные висят > %.0f c — заказываю всё равно",
+                    "autoplay: незабранные висят > %.0f c - заказываю всё равно",
                     cfg.autoplay.request_stale_seconds,
                 )
             else:
                 self._last_untaken_at = None
             if server_request_pending(fetcher, cfg.youtubot.request_filename):
                 if not self._stale_request(fetcher, now):
-                    log.debug("autoplay: request.txt уже висит — не мешаю")
+                    log.debug("autoplay: request.txt уже висит - не мешаю")
                     return
-                log.warning("autoplay: request.txt протух — повторяю запрос")
+                log.warning("autoplay: request.txt протух - повторяю запрос")
             # Режим A: вместе с запросом обновляем снимок диска (known.txt).
             fetcher.write_known(known_snapshot_lines(cfg))
             fetcher.write_request(seed)
@@ -401,10 +401,10 @@ class Autoplay:
         return seed or None
 
     def _tail_seed(self) -> Optional[str]:
-        """Сид новой волны — ПОСЛЕДНИЙ пункт текущего плейлиста (манифеста).
+        """Сид новой волны - ПОСЛЕДНИЙ пункт текущего плейлиста (манифеста).
 
         Так продолжение строится от конца плейлиста, как и задумано: доиграли
-        до последнего трека — новый подбор вокруг него. Раньше сидом был трек,
+        до последнего трека - новый подбор вокруг него. Раньше сидом был трек,
         случайно игравший в момент, когда хвост опустел (за 1-2 трека до конца).
         """
         try:
@@ -422,13 +422,13 @@ class Autoplay:
         last = self._seeds.get(seed)
         if last is None or now - last >= self._cfg.autoplay.seed_cooldown_seconds:
             return True
-        log.debug("autoplay: сид %r недавно уже заказывали — пропускаю", seed)
+        log.debug("autoplay: сид %r недавно уже заказывали - пропускаю", seed)
         return False
 
     # --- состояние --------------------------------------------------------
 
     def note_manual_source(self) -> None:
-        """Пользователь сам сменил источник — снимаем флаг fallback.
+        """Пользователь сам сменил источник - снимаем флаг fallback.
 
         Иначе, когда в плейлисте появятся локальные треки, ``_maybe_fallback``
         вернул бы воспроизведение к списку вопреки ручному выбору радио.

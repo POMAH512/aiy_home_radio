@@ -67,7 +67,7 @@ def test_missing_file_probes_without_cache(tmp_path) -> None:
     assert cache.duration(missing) is None
     cache.duration(missing)
 
-    assert len(probe.calls) == 2  # нечего кэшировать — ключа нет
+    assert len(probe.calls) == 2  # нечего кэшировать - ключа нет
 
 
 def test_capacity_evicts_oldest(tmp_path) -> None:

@@ -10,7 +10,7 @@
     .venv/bin/python tools/hil_smoke.py --json     # машине
     .venv/bin/python tools/hil_smoke.py --out report.json
 
-Код возврата: 0 — все проверки ok, 1 — есть failed, 2 — нет ни одной проверки
+Код возврата: 0 - все проверки ok, 1 - есть failed, 2 - нет ни одной проверки
 (например, запущено не на Pi).
 """
 
@@ -27,11 +27,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-#: Юниты, которые должны быть активны (radio-init — oneshot, он уже вышел).
+#: Юниты, которые должны быть активны (radio-init - oneshot, он уже вышел).
 REQUIRED_UNITS = ("radio-web", "radio-mpd", "radio-gpio", "radio-audio-init")
 #: Имя sink-input MPD в PulseAudio.
 MPD_STREAM_NAME = "Music Player Daemon"
-#: Пин усилителя voiceHAT (SDMODE); level=1 — включён.
+#: Пин усилителя voiceHAT (SDMODE); level=1 - включён.
 AMP_PIN = 16
 GEO_FILE = Path("/home/pi/geo.json")
 API_URL = "http://127.0.0.1:8083/api/weather"
@@ -176,7 +176,7 @@ def check_stream(mpd_volume: int, run: Runner = run_command) -> Dict[str, Any]:
         "stream",
         not silent,
         f"#{stream['index']}: stream={volume}% при mpc={mpd_volume}%"
-        + (" — музыка играет в тишину" if silent else ""),
+        + (" - музыка играет в тишину" if silent else ""),
     )
 
 

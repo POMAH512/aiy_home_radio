@@ -6,13 +6,13 @@
 
 Состояния и шаблоны:
 
-- ``radio``        — ровный свет;
-- ``playlist``     — медленная пульсация;
-- ``paused``       — выключен;
-- ``buffering``    — частое мигание;
-- ``no_net``/AP    — тройное мигание;
-- ``announcement`` — ровный яркий свет;
-- ``error``        — очень частое мигание.
+- ``radio``        - ровный свет;
+- ``playlist``     - медленная пульсация;
+- ``paused``       - выключен;
+- ``buffering``    - частое мигание;
+- ``no_net``/AP    - тройное мигание;
+- ``announcement`` - ровный яркий свет;
+- ``error``        - очень частое мигание.
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ STATE_ERROR = "error"
 class Pattern:
     """Шаблон свечения: времена включения/выключения и число вспышек.
 
-    ``repeats`` — сколько раз мигнуть за цикл (``0`` = бесконечно ровно);
-    ``brightness`` — целевая яркость (для PWM-светодиодов).
+    ``repeats`` - сколько раз мигнуть за цикл (``0`` = бесконечно ровно);
+    ``brightness`` - целевая яркость (для PWM-светодиодов).
     """
 
     on_time: float
@@ -90,7 +90,7 @@ def state_from_status(
 
 
 def pattern_for(state: str) -> Pattern:
-    """Шаблон для состояния (по умолчанию — выключен)."""
+    """Шаблон для состояния (по умолчанию - выключен)."""
     return PATTERNS.get(state, PATTERNS[STATE_PAUSED])
 
 
@@ -139,7 +139,7 @@ class LedIndicator:
     def _loop(self) -> None:
         while self._running:
             if self._feedback_active():
-                # Жест сам управляет LED — не перетираем вспышки отклика.
+                # Жест сам управляет LED - не перетираем вспышки отклика.
                 self._sleep_changed(lambda: False, self._tick)
                 continue
             state = self._state_provider()

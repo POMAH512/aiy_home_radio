@@ -2,7 +2,7 @@
 
 Точный порт логики rpi-radio: helpers не трогают диск и локи, а лишь читают и
 меняют переданный словарь (``sig``/``titles``/``cursor``/``stall_since``/
-``pending``/``until``). Дисковое хранилище — тонкая обёртка (см. ``radio.wave``).
+``pending``/``until``). Дисковое хранилище - тонкая обёртка (см. ``radio.wave``).
 """
 
 from __future__ import annotations
@@ -28,10 +28,10 @@ def wave_read(data: dict) -> Tuple[str, List[str], int, Optional[float]]:
 
 
 def wave_set(data: dict, sig: str, titles: List[str]) -> bool:
-    """Зафиксировать манифест волны. ``True`` — это новая волна (``sig`` изменился).
+    """Зафиксировать манифест волны. ``True`` - это новая волна (``sig`` изменился).
 
     Пустой ``titles`` игнорируем (манифест мог быть временно удалён другим
-    клиентом) — текущую волну не стираем. При новой волне курсор и ``stall``
+    клиентом) - текущую волну не стираем. При новой волне курсор и ``stall``
     сбрасываются.
     """
     titles = [str(t) for t in titles if str(t).strip()]
@@ -76,7 +76,7 @@ def available_get(data: dict) -> List[str]:
 
 
 def pending_set(data: dict, pending: bool, ttl: Optional[float] = None) -> None:
-    """Выставить/снять флаг «грузится волна» (``ttl`` — авто-снятие, сек)."""
+    """Выставить/снять флаг «грузится волна» (``ttl`` - авто-снятие, сек)."""
     data["pending"] = bool(pending)
     if pending and ttl:
         data["until"] = time.time() + float(ttl)

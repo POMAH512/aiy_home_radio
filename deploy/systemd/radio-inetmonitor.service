@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=PYTHONUNBUFFERED=1
-# Системный python3 (3.7.3) на этом Pi повреждён (segfault) — используем venv.
+# Системный python3 (3.7.3) на этом Pi повреждён (segfault) - используем venv.
 ExecStart=/home/pi/radio/.venv/bin/python /home/pi/radio/tools/network/inetmonitor.py
 Restart=always
 RestartSec=10

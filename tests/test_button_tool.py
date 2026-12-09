@@ -16,7 +16,7 @@ def test_classify_short_below_threshold():
 
 
 def test_classify_boundary_is_long():
-    # Ровно порог — уже долгое нажатие (как hold_time в gpiozero).
+    # Ровно порог - уже долгое нажатие (как hold_time в gpiozero).
     assert button_test.classify(0.7, 0.7) == "long"
 
 
@@ -107,7 +107,7 @@ def test_parse_mpc_state():
 
 
 def test_gesture_action_layout():
-    """1 — следующий, 2 — пауза/играть, 3 — +5 (вверх), 4 — −5 (вниз)."""
+    """1 - следующий, 2 - пауза/играть, 3 - +5 (вверх), 4 - −5 (вниз)."""
     assert button_test.gesture_action(1, "playing") == (
         "следующий", "/api/next", None)
     assert button_test.gesture_action(1, "paused") == (

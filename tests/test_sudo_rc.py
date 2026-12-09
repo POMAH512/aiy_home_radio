@@ -34,7 +34,7 @@ class Clock:
 
 
 def _runner(clock: Clock, *, raises: bool = False):
-    """``modprobe`` отвечает rc=1 (или бросает), остальные команды — rc=0."""
+    """``modprobe`` отвечает rc=1 (или бросает), остальные команды - rc=0."""
 
     def run(args, timeout=None):
         if list(args[:2]) == ["sudo", "modprobe"]:

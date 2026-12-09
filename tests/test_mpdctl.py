@@ -187,7 +187,7 @@ def test_play_stream_keeps_local_queue(monkeypatch) -> None:
 
 
 def test_play_stream_purges_only_streams(monkeypatch) -> None:
-    """Прежние потоки уходят, локальные треки — нет."""
+    """Прежние потоки уходят, локальные треки - нет."""
     state = _install_stateful_mpd(monkeypatch)
     state.songs = ["a.ogg", "http://old", "b.ogg", "https://old2"]
     ctrl = MPDController(MPDConfig())

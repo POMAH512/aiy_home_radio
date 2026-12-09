@@ -1,6 +1,6 @@
 """Единый пульт PulseAudio: поиск sink-input MPD, чтение/запись громкости.
 
-Все обращения к ``pactl`` идут через переданный ``run`` — это шов для тестов
+Все обращения к ``pactl`` идут через переданный ``run`` - это шов для тестов
 (в :class:`radio.tts.TTS` им служит ``TTS._run_mixer`` с форсированной локалью
 ``C``). Собственный subprocess здесь не создаётся.
 """
@@ -27,7 +27,7 @@ class PulseMixer:
     def find_sink_input(self) -> Optional[int]:
         """Индекс sink-input с ``application.name == duck_input_name`` или ``None``.
 
-        ``None`` — MPD сейчас ничего не отдаёт (нет sink-input): приглушать
+        ``None`` - MPD сейчас ничего не отдаёт (нет sink-input): приглушать
         нечего, это не ошибка.
         """
         if not self.duck_input_name:
@@ -43,9 +43,9 @@ class PulseMixer:
     def get_volume(self, index: int) -> Optional[int]:
         """Текущая громкость sink-input в процентах или ``None`` при неудаче.
 
-        Основной путь — разбор ``pactl list sink-inputs`` (одна команда, без
+        Основной путь - разбор ``pactl list sink-inputs`` (одна команда, без
         лишнего round-trip). ``pactl get-sink-input-volume`` есть не во всех
-        версиях PA (в 12.2 нет: ``No valid command specified.``), поэтому он —
+        версиях PA (в 12.2 нет: ``No valid command specified.``), поэтому он -
         только последний резерв. Метод НИКОГДА не поднимает исключений.
         """
         try:
@@ -73,7 +73,7 @@ class PulseMixer:
         """Устанавливает громкость sink-input в процентах (кламп 0..150).
 
         Возвращает ``True`` только при успешном коде возврата ``pactl``.
-        Ненулевой код или исключение — ``False`` и WARNING с ``stderr``:
+        Ненулевой код или исключение - ``False`` и WARNING с ``stderr``:
         вызывающий (ducking) обязан увидеть отказ, а не считать его успехом.
         """
         level = max(0, min(150, int(percent)))

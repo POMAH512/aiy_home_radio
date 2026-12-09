@@ -1,4 +1,4 @@
-"""Тесты усилителя voiceHAT (``radio.amp``) — без реального GPIO/subprocess."""
+"""Тесты усилителя voiceHAT (``radio.amp``) - без реального GPIO/subprocess."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def test_set_amp_ok_and_fail() -> None:
 # --- ensure_amp -----------------------------------------------------------
 
 def test_ensure_amp_card_absent() -> None:
-    """Нет ALSA-карты — ничего не делаем (команды не вызываются)."""
+    """Нет ALSA-карты - ничего не делаем (команды не вызываются)."""
     runner = FakeRunner(levels=[])
     ok = amp.ensure_amp(runner=runner, card_present=lambda: False)
     assert ok is False
@@ -65,7 +65,7 @@ def test_ensure_amp_card_absent() -> None:
 
 
 def test_ensure_amp_already_on() -> None:
-    """Пин уже ON — возвращаем True, ``set`` не зовём."""
+    """Пин уже ON - возвращаем True, ``set`` не зовём."""
     runner = FakeRunner(levels=[1])
     ok = amp.ensure_amp(runner=runner, card_present=lambda: True)
     assert ok is True
@@ -117,7 +117,7 @@ def test_ensure_amp_fallback_cycles_mpd() -> None:
 
 
 def test_ensure_amp_not_playing_no_cycle() -> None:
-    """Не играет — цикл MPD не трогаем, возвращаем False."""
+    """Не играет - цикл MPD не трогаем, возвращаем False."""
     runner = FakeRunner(levels=[0, 0])
 
     class MPD:
@@ -137,7 +137,7 @@ def test_ensure_amp_not_playing_no_cycle() -> None:
 
 
 def test_ensure_amp_playing_but_no_song_no_cycle() -> None:
-    """``play`` без текущего трека — цикл не запускаем."""
+    """``play`` без текущего трека - цикл не запускаем."""
     runner = FakeRunner(levels=[0, 0])
 
     class MPD:

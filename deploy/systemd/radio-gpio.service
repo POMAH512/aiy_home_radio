@@ -1,5 +1,5 @@
 [Unit]
-Description=aiy_home_radio — кнопка и LED на GPIO (жесты, индикация состояния)
+Description=aiy_home_radio - кнопка и LED на GPIO (жесты, индикация состояния)
 After=radio-mpd.service radio-init.service
 Wants=radio-mpd.service
 

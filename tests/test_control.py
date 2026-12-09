@@ -190,7 +190,7 @@ def test_pauser_pauses_for_playlist() -> None:
 
 
 def test_pauser_no_resume_when_not_playing() -> None:
-    """Если MPD не играл — не ставим на паузу и не возобновляем."""
+    """Если MPD не играл - не ставим на паузу и не возобновляем."""
     ctrl = _controller()
     ctrl.mpd._state = "pause"
     ctrl.source = SOURCE_PLAYLIST
@@ -212,7 +212,7 @@ def test_beep_plays_without_pausing_radio() -> None:
 
 
 def test_beep_volume_follows_mpd() -> None:
-    """Громкость писка — текущая громкость MPD (кламп 0..100)."""
+    """Громкость писка - текущая громкость MPD (кламп 0..100)."""
     ctrl = _controller()
     ctrl.mpd._volume = 73
     ctrl.beep()
@@ -276,7 +276,7 @@ def test_speak_volume_headroom_configurable() -> None:
 
 
 def test_speak_volume_safe_default_when_mpd_volume_unknown() -> None:
-    """MPD отдаёт -1 — безопасный дефолт 40 (``_safe_announce_volume``)."""
+    """MPD отдаёт -1 - безопасный дефолт 40 (``_safe_announce_volume``)."""
     ctrl = _controller()
     ctrl.mpd._volume = -1
     ctrl.speak("Погода")
@@ -367,7 +367,7 @@ def test_next_from_paused_resumes_playback() -> None:
 
 
 def test_next_from_playing_keeps_old_behaviour() -> None:
-    """MPD играет: прежнее поведение — ``next`` и удаление покинутого трека."""
+    """MPD играет: прежнее поведение - ``next`` и удаление покинутого трека."""
     ctrl = _controller()
     ctrl.source = SOURCE_PLAYLIST
     ctrl.mpd._state = "play"
@@ -522,7 +522,7 @@ def test_is_announcing_false_by_default() -> None:
 
 
 def test_is_announcing_true_during_speak_and_resets() -> None:
-    """Пока играет объявление — ``is_announcing`` True, после — снова False."""
+    """Пока играет объявление - ``is_announcing`` True, после - снова False."""
     ctrl = _controller()
     seen = []
 
@@ -650,7 +650,7 @@ def test_source_target_label_syncs_before_choice(monkeypatch) -> None:
 
 
 def test_poweroff_announces_via_announcer_then_calls_systemctl(monkeypatch) -> None:
-    """Прощание — через Announcer (он берёт межпроцессный замок), затем systemctl."""
+    """Прощание - через Announcer (он берёт межпроцессный замок), затем systemctl."""
     ctrl = _controller()
     events = []
 
@@ -709,7 +709,7 @@ def test_play_station_failure_restores_factual_source() -> None:
 
 
 def test_actual_source_returns_flag_when_mpd_current_fails() -> None:
-    """MPD недоступен — actual_source возвращает исходный флаг, не падает."""
+    """MPD недоступен - actual_source возвращает исходный флаг, не падает."""
     ctrl = _controller()
     ctrl.source = SOURCE_RADIO
 
@@ -729,7 +729,7 @@ def test_source_target_label_from_radio_is_playlist() -> None:
 
 
 def test_source_target_label_from_playlist_names_current_station() -> None:
-    """Из плейлиста — имя станции, которую реально выберет play_station()."""
+    """Из плейлиста - имя станции, которую реально выберет play_station()."""
     ctrl = _controller()
     ctrl.source = SOURCE_PLAYLIST
     ctrl.station_id = station_catalog.STATIONS[1].id
@@ -739,7 +739,7 @@ def test_source_target_label_from_playlist_names_current_station() -> None:
 
 
 def test_source_target_label_playlist_falls_back_to_first_station() -> None:
-    """Без валидного id play_station() берёт первую станцию — её и называем."""
+    """Без валидного id play_station() берёт первую станцию - её и называем."""
     ctrl = _controller()
     ctrl.source = SOURCE_PLAYLIST
     ctrl.station_id = None
@@ -771,7 +771,7 @@ def test_speak_current_playlist_says_playlist(monkeypatch) -> None:
 
 
 def test_speak_current_radio_without_station_says_radio(monkeypatch) -> None:
-    """Станция не определена — короткое «Радио» без имени."""
+    """Станция не определена - короткое «Радио» без имени."""
     ctrl = _controller()
     ctrl.source = SOURCE_RADIO
     monkeypatch.setattr(ctrl, "current_station", lambda: None)
@@ -782,7 +782,7 @@ def test_speak_current_radio_without_station_says_radio(monkeypatch) -> None:
 
 
 def test_play_sample_missing_file_is_not_announcing(tmp_path) -> None:
-    """Отсутствующий образец — не объявление, флаг не поднимается."""
+    """Отсутствующий образец - не объявление, флаг не поднимается."""
     ctrl = _controller()
     ctrl.play_sample(tmp_path / "нет-такого.mp3")
     assert ctrl.is_announcing() is False
@@ -826,7 +826,7 @@ class _BrokenTTS(FakeTTS):
 
 
 def test_speak_swallows_pcm_stream_error(caplog) -> None:
-    """PcmStreamError не выходит в вызывающий поток — только warning."""
+    """PcmStreamError не выходит в вызывающий поток - только warning."""
     ctrl = _controller()
     ctrl.tts = _BrokenTTS()
     # Сессия и сервис держат ссылку на плеер: пересобираем под сломанный TTS.

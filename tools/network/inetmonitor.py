@@ -42,7 +42,7 @@ CHECK_INTERVAL = 10   # seconds between full checks
 REQ_CHECKS = 2        # consecutive identical checks required to switch mode
 # 12.11-13.11.2026: after AP mode the reverse switch sometimes ends with wlan0
 # up but not associated (no IPv4), and the loop then saw desired==current==client
-# and did nothing forever — the device stayed offline until a reboot.
+# and did nothing forever - the device stayed offline until a reboot.
 CLIENT_FAIL_CHECKS = 6      # ~60 s without IPv4 before re-running the switcher
 CLIENT_RETRY_COOLDOWN = 180  # never re-run the client switcher more often than this
 # Ping IP literals first. 12.11.2026: with a USB-tethered phone as the uplink,
@@ -133,7 +133,7 @@ def setup_nat(internet_interface):
             _iptables("-A", "FORWARD", "-j", FWD_CHAIN, table="filter")
 
         # MSS clamping: без него через AP не открываются HTTPS-страницы,
-        # если uplink с MTU < 1500 (PPPoE). 11.11.2026 — «нет интернета» через AP.
+        # если uplink с MTU < 1500 (PPPoE). 11.11.2026 - «нет интернета» через AP.
         ensure_chain("mangle", MSS_CHAIN)
         _iptables("-F", MSS_CHAIN, table="mangle")
         _iptables("-A", MSS_CHAIN, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN",
@@ -276,13 +276,13 @@ def monitor_interfaces():
             # Саморемонт: если правила NAT/MSS пропали (перезагрузка, ручной
             # flush, порядок старта), возвращаем их на месте, не меняя режим.
             if current == "ap" and uplink and not nat_ok(uplink):
-                log("[nat] правила пропали — восстанавливаю")
+                log("[nat] правила пропали - восстанавливаю")
                 setup_nat(uplink)
             elif current == "client" and not _wlan0_has_ipv4():
                 client_fail += 1
                 if (client_fail >= CLIENT_FAIL_CHECKS
                         and time.time() - last_client_retry > CLIENT_RETRY_COOLDOWN):
-                    log("[heal] клиентский режим без IPv4 — повторяю переключение")
+                    log("[heal] клиентский режим без IPv4 - повторяю переключение")
                     switch_wifi_mode("client")
                     last_client_retry = time.time()
                     client_fail = 0

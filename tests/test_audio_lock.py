@@ -1,6 +1,6 @@
 """Межпроцессный замок объявлений: файл, таймаут и интеграция с control.
 
-Ключевой инвариант: ``radio-web`` и ``radio-gpio`` — разные процессы, поэтому
+Ключевой инвариант: ``radio-web`` и ``radio-gpio`` - разные процессы, поэтому
 второе объявление не должно начинаться, пока первое не закончилось, даже если
 у каждого процесса свой ``RadioController``/``AudioSession``.
 """
@@ -127,7 +127,7 @@ def test_acquire_release_and_file_survives(tmp_path) -> None:
 
 
 def test_second_instance_is_blocked_until_release(tmp_path) -> None:
-    """Второе взятие (отдельный fd) не проходит, после release — проходит."""
+    """Второе взятие (отдельный fd) не проходит, после release - проходит."""
     path = tmp_path / "audio.lock"
     first = AudioLock(path)
     second = AudioLock(path)
@@ -261,7 +261,7 @@ def test_two_controllers_serialize_across_processes(tmp_path) -> None:
         assert entered.wait(2.0), "первый speak не дошёл до синтеза"
 
         second = _controller(path, timeout=0.1)
-        second.speak("Погода")  # замок занят первым процессом — пропуск
+        second.speak("Погода")  # замок занят первым процессом - пропуск
         assert second.tts.synthesized == []
         assert second.tts.played == []
     finally:

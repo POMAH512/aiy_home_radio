@@ -112,7 +112,7 @@ def test_clothing_hint_light_hat() -> None:
 
 
 def test_clothing_hint_wind_boundaries() -> None:
-    """Ветер 4..7 м/с не даёт ветрозащиты, 8..12 — даёт, >=13 — очень сильный."""
+    """Ветер 4..7 м/с не даёт ветрозащиты, 8..12 - даёт, >=13 - очень сильный."""
     for wind in (3, 4, 7):
         hint = weather.clothing_hint(15, wind, None)
         assert "Сильный ветер" not in hint
@@ -136,7 +136,7 @@ def test_clothing_hint_strong_wind_and_heat() -> None:
 
 
 def test_clothing_hint_humidity_cold() -> None:
-    """Высокая влажность в холоде даёт совет «Сыро», низкая — ничего."""
+    """Высокая влажность в холоде даёт совет «Сыро», низкая - ничего."""
     for humidity in (20, 50, 75):
         hint = weather.clothing_hint(5, 1, None, humidity)
         assert "Сыро" not in hint
@@ -296,7 +296,7 @@ def test_format_weather_passes_humidity() -> None:
 
 
 def test_format_weather_uses_raw_wind_for_hint() -> None:
-    """В подсказке — дробный ветер, в озвучке — округлённый."""
+    """В подсказке - дробный ветер, в озвучке - округлённый."""
     data = {
         "current": {
             "temperature_2m": 15,
@@ -358,7 +358,7 @@ class _FakeResponse:
 
 
 class _FakeSession:
-    """Сессия requests-совместимая: MET отдаёт свой ответ, остальное — wttr."""
+    """Сессия requests-совместимая: MET отдаёт свой ответ, остальное - wttr."""
 
     def __init__(self, met: dict | None = None, wttr: dict | None = None) -> None:
         self.calls: list[tuple[str, dict]] = []
@@ -387,7 +387,7 @@ def test_normalize_met_sample() -> None:
     assert current["weather_code"] == 2  # partlycloudy
     assert current["relative_humidity_2m"] == 75
     assert current["wind_speed_10m"] == 3.0
-    # wind chill при +8 °C и 3 м/с — не выше фактической
+    # wind chill при +8 °C и 3 м/с - не выше фактической
     assert current["apparent_temperature"] <= 8.0
 
 
@@ -421,7 +421,7 @@ def test_met_symbol_to_wmo() -> None:
 
 
 def test_apparent_temperature_wind_chill() -> None:
-    """На морозе с ветром ощущается холоднее; в тепле — как есть."""
+    """На морозе с ветром ощущается холоднее; в тепле - как есть."""
     assert weather._apparent_temperature(20.0, 5.0) == 20.0
     assert weather._apparent_temperature(5.0, 0.5) == 5.0
     assert weather._apparent_temperature(-10.0, 5.0) < -10.0
@@ -464,7 +464,7 @@ def test_get_weather_text_uses_geo_coordinates(tmp_path) -> None:
 
 
 def test_weather_falls_back_to_wttr_when_met_broken() -> None:
-    """MET отдал мусор — берём wttr.in."""
+    """MET отдал мусор - берём wttr.in."""
     session = _FakeSession(met={})
     text = weather.get_weather_text(_weather_config(55.75, 37.62), session=session)
     assert any(url.startswith(weather.WTTR_URL) for url in session.urls)
@@ -482,7 +482,7 @@ def test_weather_proxy_passed_to_met_and_wttr() -> None:
     """weather.proxy уходит в requests и для MET, и для запасного wttr.
 
     На Pi 3 ``api.met.no`` напрямую не отвечает (TCP-таймаут), поэтому погода
-    идёт через ``http://127.0.0.1:12334`` — SSH-туннель до Hiddify на Pi 5.
+    идёт через ``http://127.0.0.1:12334`` - SSH-туннель до Hiddify на Pi 5.
     """
     cfg = _weather_config(55.75, 37.62)
     cfg.weather.proxy = "http://127.0.0.1:12334"
@@ -492,9 +492,9 @@ def test_weather_proxy_passed_to_met_and_wttr() -> None:
         "http": "http://127.0.0.1:12334",
         "https": "http://127.0.0.1:12334",
     }
-    assert session.kwargs[0]["proxies"] == expected  # первый заход — MET
+    assert session.kwargs[0]["proxies"] == expected  # первый заход - MET
     assert any(url.startswith(weather.WTTR_URL) for url in session.urls)
-    assert session.kwargs[-1]["proxies"] == expected  # запасной — wttr.in
+    assert session.kwargs[-1]["proxies"] == expected  # запасной - wttr.in
 
 
 def test_weather_proxy_blank_means_direct() -> None:

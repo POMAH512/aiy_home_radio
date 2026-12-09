@@ -6,9 +6,9 @@
 потерю старта (onset), слышимую длительность (потерю хвоста), пик и RMS.
 
 Режимы:
-  plain  — ``paplay <файл>`` (без фильтров, «сырой» путь в PA)
-  simple — ``ffmpeg -i <файл> -f pulse default`` (без -af)
-  prod   — ровно прод-команда ``radio.tts.build_play_command``
+  plain  - ``paplay <файл>`` (без фильтров, «сырой» путь в PA)
+  simple - ``ffmpeg -i <файл> -f pulse default`` (без -af)
+  prod   - ровно прод-команда ``radio.tts.build_play_command``
 
 Запуск на Pi:
   PYTHONPATH=/home/pi/radio/src RADIO_CONFIG=/home/pi/radio/config.yaml \

@@ -111,7 +111,7 @@ class StubFetcher:
 
 
 class EmptyRequestFetcher(StubFetcher):
-    """``request.txt`` присутствует, но пуст (0 байт) — сервер уже «съел» запрос."""
+    """``request.txt`` присутствует, но пуст (0 байт) - сервер уже «съел» запрос."""
 
     def request_pending(self):
         return False
@@ -258,7 +258,7 @@ def test_topup_does_not_redownload_existing_file(tmp_path) -> None:
 
 
 def test_topup_manifest_wins_over_local_library(tmp_path) -> None:
-    """Волна — первый источник: серверный пункт качается, даже если библиотека полна."""
+    """Волна - первый источник: серверный пункт качается, даже если библиотека полна."""
     cfg = make_config(tmp_path, list_target=2)
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True, exist_ok=True)
@@ -277,7 +277,7 @@ def test_topup_manifest_wins_over_local_library(tmp_path) -> None:
     assert result["added"][0] == "Srv One.ogg"  # волна впереди библиотеки
     assert fetcher.downloaded == ["Srv One.ogg"]
     assert wave.read()[2] == 1  # курсор прошёл пункт
-    # Добор из библиотеки — только чтобы дотянуть до target.
+    # Добор из библиотеки - только чтобы дотянуть до target.
     assert len(queue.files) == 2
 
 
@@ -302,7 +302,7 @@ def test_topup_evicts_oldest_when_buffer_exceeded(tmp_path) -> None:
     top_up_tick(cfg, wave, fetcher, queue)
 
     assert not (music / "Old.ogg").exists()  # самый давний вытеснен
-    assert (music / "Keep.ogg").exists()  # в очереди — защищён
+    assert (music / "Keep.ogg").exists()  # в очереди - защищён
     assert (music / "Srv.ogg").exists()
     assert queue.files == ["Keep.ogg", "Srv.ogg"]
 
@@ -364,14 +364,14 @@ def test_manifest_entries_parses_v2_columns(tmp_path) -> None:
 
 
 def test_manifest_entries_parses_client_norm_hint(tmp_path) -> None:
-    """4-е поле — норма локального файла (сервер прислал для знакомого пункта)."""
+    """4-е поле - норма локального файла (сервер прислал для знакомого пункта)."""
     text = "Grigory Leps - Waterfall\tVID9\t4:00\tгригорий лепс водопадом\n"
 
     _sig, titles, ids, hints = manifest_entries(text)
 
     assert titles == ["Grigory Leps - Waterfall"]
     assert hints == {"grigory leps waterfall": "григорий лепс водопадом"}
-    # id доступен и по норме-подсказке — после подстановки имени файла.
+    # id доступен и по норме-подсказке - после подстановки имени файла.
     assert ids["григорий лепс водопадом"] == "VID9"
 
 
@@ -387,7 +387,7 @@ def test_manifest_entries_ignores_blank_hint(tmp_path) -> None:
 def test_manifest_entries_ignores_short_hint(tmp_path) -> None:
     """Короткая подсказка (``ай``) не должна подменять заказанный трек.
 
-    Регресс: «ай» — подстрока «трогай», сервер присылал её как подсказку для
+    Регресс: «ай» - подстрока «трогай», сервер присылал её как подсказку для
     «Не трогай осень», клиент ставил чужой `АЙ.ogg` и запоминал ложную связку id.
     """
     text = "БУТЫРКА - Не трогай осень\tVID9\t5:45\tай\n"
@@ -449,11 +449,11 @@ def test_explicit_order_first_item_bypasses_repeat_guard(tmp_path) -> None:
 
 
 def test_pending_not_cleared_by_missing_request_with_old_manifest(tmp_path) -> None:
-    """request исчез, но старый непустой манифест — это гонка, pending не снимаем.
+    """request исчез, но старый непустой манифест - это гонка, pending не снимаем.
 
     Сервер пишет ``playlist.txt`` и удаляет ``request.txt`` не атомарно; если
     погасить pending в этот момент, воркер уйдёт в простой (очередь полна) и
-    новый манифест не прочитает — заказ зависнет (баг 27.11.2026).
+    новый манифест не прочитает - заказ зависнет (баг 27.11.2026).
     """
     cfg = make_config(tmp_path, list_target=3, repeat_guard_minutes=0)
     wave = WaveState(tmp_path / "wave_state.json")
@@ -535,7 +535,7 @@ def test_topup_records_id_for_existing_file_without_download(tmp_path) -> None:
 
 
 def test_topup_records_id_for_repeat_skipped_by_guard(tmp_path) -> None:
-    """Повтор пропущен, но id запоминается — сервер отсечёт его по id дальше."""
+    """Повтор пропущен, но id запоминается - сервер отсечёт его по id дальше."""
     cfg = make_config(tmp_path, list_target=1, repeat_guard_minutes=240)
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True, exist_ok=True)
@@ -574,13 +574,13 @@ def test_local_refill_skips_empty_files(tmp_path) -> None:
 
 
 def test_topup_fallback_skips_file_mpd_rejected(tmp_path) -> None:
-    """Страховочный добор: MPD не принял файл — пункт не считается забранным."""
+    """Страховочный добор: MPD не принял файл - пункт не считается забранным."""
     cfg = make_config(tmp_path, list_target=2, repeat_guard_minutes=0)
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True, exist_ok=True)
     (music / "Old.ogg").write_bytes(b"x")
     (music / "Fresh.ogg").write_bytes(b"x")
-    os.utime(music / "Old.ogg", (1000.0, 1000.0))  # самый давний — его и берём первым
+    os.utime(music / "Old.ogg", (1000.0, 1000.0))  # самый давний - его и берём первым
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(manifest="", server_files=[], request_present=False)
 
@@ -599,10 +599,10 @@ def test_topup_fallback_skips_file_mpd_rejected(tmp_path) -> None:
 
 
 def test_topup_skips_missing_items_and_empties_tail(tmp_path) -> None:
-    """Пункта нет ни на диске, ни на сервере — пропускаем сразу, хвост пустеет.
+    """Пункта нет ни на диске, ни на сервере - пропускаем сразу, хвост пустеет.
 
     Сервер пишет манифест ПОСЛЕ загрузки файлов, поэтому ждать нечего; пустой
-    хвост — сигнал автопродлению заказать новую волну.
+    хвост - сигнал автопродлению заказать новую волну.
     """
     cfg = make_config(tmp_path, list_target=3)
     wave = WaveState(tmp_path / "wave_state.json")
@@ -621,7 +621,7 @@ def test_topup_skips_missing_items_and_empties_tail(tmp_path) -> None:
 
 
 def test_topup_skips_missing_item_with_request_pending(tmp_path) -> None:
-    """Висящий request.txt не держит недоставляемый пункт — пропускаем."""
+    """Висящий request.txt не держит недоставляемый пункт - пропускаем."""
     cfg = make_config(tmp_path, list_target=3, stale=1800.0)
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(manifest="Missing", server_files=[], request_present=True)
@@ -667,7 +667,7 @@ def test_topup_skips_last_missing_item(tmp_path) -> None:
 
 
 def test_topup_late_server_file_still_picked_up(tmp_path) -> None:
-    """Файл доехал после пропуска волны — страховочный путь забирает его."""
+    """Файл доехал после пропуска волны - страховочный путь забирает его."""
     cfg = make_config(tmp_path, list_target=3)
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(
@@ -734,7 +734,7 @@ def test_drain_when_full_ignores_empty_request(tmp_path) -> None:
 
 
 def test_topup_refills_after_consume(tmp_path) -> None:
-    """Проигранный (consume) трек уходит из очереди — добор заполняет снова."""
+    """Проигранный (consume) трек уходит из очереди - добор заполняет снова."""
     cfg = make_config(tmp_path, list_target=2)
     wave = WaveState(tmp_path / "wave_state.json")
     fetcher = StubFetcher(
@@ -755,7 +755,7 @@ def test_topup_refills_after_consume(tmp_path) -> None:
 # --- добор из локальной библиотеки ----------------------------------------
 
 def test_local_refill_names_lru_order(tmp_path) -> None:
-    """Порядок LRU: без метки — по mtime; старые (малые ts) идут первыми."""
+    """Порядок LRU: без метки - по mtime; старые (малые ts) идут первыми."""
     music = Path(tmp_path) / "music"
     music.mkdir(parents=True, exist_ok=True)
     for name in ("A.ogg", "B.ogg", "C.ogg"):
@@ -789,7 +789,7 @@ def test_local_refill_names_empty_library(tmp_path) -> None:
 
 
 def test_topup_refills_from_local_library_when_wave_empty(tmp_path) -> None:
-    """Манифеста и серверных файлов нет — буфер добирается из библиотеки."""
+    """Манифеста и серверных файлов нет - буфер добирается из библиотеки."""
     cfg = make_config(tmp_path, list_target=3)
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True, exist_ok=True)
@@ -861,7 +861,7 @@ def test_topup_remembers_known_after_download(tmp_path) -> None:
     # Персистентный known.json из order.py больше НЕ ведётся.
     assert library.load_known(library.known_path(cfg.paths.data_dir)) == []
 
-    # Файл удаляем (проигран) и делаем такт — имя уходит из следующего снимка.
+    # Файл удаляем (проигран) и делаем такт - имя уходит из следующего снимка.
     (Path(cfg.paths.music_dir) / "Solo.ogg").unlink()
     top_up_tick(cfg, wave, fetcher, queue)
     assert fetcher.known[-1] == ["#v2"]
@@ -892,10 +892,10 @@ def test_topup_pushes_known_only_on_change(tmp_path) -> None:
     top_up_tick(cfg, wave, fetcher, queue)
     assert fetcher.known == [["#v2", "alpha"]]
 
-    top_up_tick(cfg, wave, fetcher, queue)  # снимок не изменился — не пишем
+    top_up_tick(cfg, wave, fetcher, queue)  # снимок не изменился - не пишем
     assert fetcher.known == [["#v2", "alpha"]]
 
-    (music / "Beta.ogg").write_bytes(b"x")  # диск изменился — выкладываем заново
+    (music / "Beta.ogg").write_bytes(b"x")  # диск изменился - выкладываем заново
     top_up_tick(cfg, wave, fetcher, queue)
     assert fetcher.known == [["#v2", "alpha"], ["#v2", "alpha", "beta"]]
 
@@ -903,7 +903,7 @@ def test_topup_pushes_known_only_on_change(tmp_path) -> None:
 # --- диск-первый порядок новой волны (матч known в начале хвоста) ---------
 
 def test_topup_new_wave_keeps_manifest_order(tmp_path) -> None:
-    """Порядок манифеста — это порядок плейлиста: диск-совпадения НЕ переставляем."""
+    """Порядок манифеста - это порядок плейлиста: диск-совпадения НЕ переставляем."""
     cfg = make_config(tmp_path, list_target=3)
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True, exist_ok=True)
@@ -1002,7 +1002,7 @@ def test_wave_payload_hides_track_already_queued(tmp_path) -> None:
 
     # Без очереди пункт виден в хвосте (файл есть на диске).
     assert wave_payload(cfg, wave) == [{"title": "On Disk", "source": "disk"}]
-    # Тот же файл уже в очереди — серая строка «с диска» не нужна.
+    # Тот же файл уже в очереди - серая строка «с диска» не нужна.
     assert wave_payload(cfg, wave, queue_names=["On Disk.ogg"]) == []
 
 
@@ -1020,7 +1020,7 @@ def test_clear_pending_trims_to_playing_plus_one() -> None:
 
 
 def test_clear_pending_empties_when_stopped() -> None:
-    """Ничего не играет — очередь очищается полностью."""
+    """Ничего не играет - очередь очищается полностью."""
     ctrl = RadioController(Config())
     ctrl.mpd = CtrlMPD(["a.ogg", "b.ogg"], playing=None)
 

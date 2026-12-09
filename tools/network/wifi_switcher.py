@@ -86,7 +86,7 @@ def init_backups():
         (CONFIG["wpa_supplicant_conf"], "wpa_supplicant.conf.backup"),
     ):
         if dst == "dhcpcd.conf.backup" and dhcpcd_is_ours:
-            log("[backup] dhcpcd.conf в AP-режиме — копию не делаю")
+            log("[backup] dhcpcd.conf в AP-режиме - копию не делаю")
             continue
         dst_path = backup_path / dst
         if not dst_path.exists() and Path(src).exists():
@@ -98,7 +98,7 @@ def init_backups():
 #: из бэкапа: бэкап может оказаться AP-конфигом (см. init_backups).
 CLIENT_DHCPCD_CONF = """\
 # Сгенерировано wifi_switcher.py: клиентский режим Wi-Fi.
-# (AP-режим пишет свой файл с denyinterfaces wlan0 — не путать.)
+# (AP-режим пишет свой файл с denyinterfaces wlan0 - не путать.)
 hostname
 clientid
 persistent
@@ -203,7 +203,7 @@ def set_ap_mode():
         time.sleep(2)
         run(["systemctl", "restart", "hostapd"], check=True)
         run(["systemctl", "restart", "dnsmasq"], check=True)
-        # txpower не критичен: если iw нет — режим AP всё равно рабочий.
+        # txpower не критичен: если iw нет - режим AP всё равно рабочий.
         # ВАЖНО: у пользователя pi /usr/sbin и /sbin не в PATH, поэтому
         # вызываем по абсолютному пути (иначе FileNotFoundError).
         iw_bin = "/sbin/iw" if os.path.exists("/sbin/iw") else "/usr/sbin/iw"

@@ -83,7 +83,7 @@ def test_neighbour_wraps_around() -> None:
 
 
 def test_neighbour_unknown_id() -> None:
-    """Неизвестный id: вперёд — первая станция, назад — последняя."""
+    """Неизвестный id: вперёд - первая станция, назад - последняя."""
     assert stations.neighbour("нет-такой", 1) == stations.STATIONS[0]
     assert stations.neighbour("нет-такой", -1) == stations.STATIONS[-1]
 

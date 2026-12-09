@@ -18,7 +18,7 @@ def test_defaults_when_file_missing(tmp_path) -> None:
 
 
 def test_web_config_default_port() -> None:
-    """Порт веб-интерфейса по умолчанию — 8083."""
+    """Порт веб-интерфейса по умолчанию - 8083."""
     assert WebConfig().port == 8083
     assert WebConfig().host == "0.0.0.0"
 
@@ -146,7 +146,7 @@ def test_audio_volume_fields_defaults(tmp_path) -> None:
 
 
 def test_audio_duck_level_defaults_to_floor(tmp_path) -> None:
-    """duck_level по умолчанию 10 — «пол», а не 0: утечка не даёт тишину."""
+    """duck_level по умолчанию 10 - «пол», а не 0: утечка не даёт тишину."""
     cfg = load_config(tmp_path / "нет.yaml")
     assert cfg.audio.duck_level == 10
 
@@ -248,7 +248,7 @@ def test_net_and_player_env_override(tmp_path, monkeypatch) -> None:
 
 
 def test_invalid_top_level_raises(tmp_path) -> None:
-    """Неверный корневой тип yaml — ошибка."""
+    """Неверный корневой тип yaml - ошибка."""
     path = tmp_path / "config.yaml"
     path.write_text("- 1\n- 2\n", encoding="utf-8")
     try:
@@ -267,7 +267,7 @@ def test_env_path_override(tmp_path, monkeypatch) -> None:
 
 
 def test_stations_file_default(tmp_path) -> None:
-    """Каталог станций по умолчанию — <корень проекта>/data/stations.txt."""
+    """Каталог станций по умолчанию - <корень проекта>/data/stations.txt."""
     cfg = load_config(tmp_path / "нет.yaml")
     assert cfg.paths.stations_file == PROJECT_ROOT / "data" / "stations.txt"
 
@@ -336,7 +336,7 @@ def test_autoplay_intervals_defaults(tmp_path) -> None:
 
 
 def test_autoplay_intervals_from_yaml_and_env(tmp_path, monkeypatch) -> None:
-    """Периоды циклов читаются из yaml, env важнее, значения < 1 с — к 1 с."""
+    """Периоды циклов читаются из yaml, env важнее, значения < 1 с - к 1 с."""
     path = tmp_path / "config.yaml"
     path.write_text(
         "autoplay:\n"

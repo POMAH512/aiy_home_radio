@@ -19,7 +19,7 @@ def test_spawn_runs_target_and_tracks_thread() -> None:
 
 
 def test_stop_all_calls_stoppers_in_reverse_order() -> None:
-    """Что запущено позже — гасится раньше."""
+    """Что запущено позже - гасится раньше."""
     workers = Workers()
     calls: list[str] = []
     workers.register("first", lambda: calls.append("first"))
@@ -70,7 +70,7 @@ def test_stop_all_is_idempotent() -> None:
 
 
 def test_stop_all_does_not_join_current_thread() -> None:
-    """Если stop_all вызван из самого потока — не вешаемся на self-join."""
+    """Если stop_all вызван из самого потока - не вешаемся на self-join."""
     workers = Workers()
     result: dict = {}
 

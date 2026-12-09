@@ -3,17 +3,17 @@
 После загрузки Raspberry Pi звук бывает ТИХИМ даже при исправном ALSA/PulseAudio:
 усилитель AIY voiceHAT остаётся ВЫКЛЮЧЕННЫМ. Драйвер ``googlevoicehat-codec``
 включает его только на ALSA PCM trigger ``START``/``RESUME``/``PAUSE_RELEASE``,
-а PulseAudio держит PCM открытым (``state: RUNNING``) — поэтому последующие
+а PulseAudio держит PCM открытым (``state: RUNNING``) - поэтому последующие
 проигрывания (приветствие, MPD) DAI не перезапускают, и усилитель молчит.
 
-Пин SDMODE усилителя — GPIO16. Пользователь ``pi`` в группе ``gpio``, поэтому
+Пин SDMODE усилителя - GPIO16. Пользователь ``pi`` в группе ``gpio``, поэтому
 ``raspi-gpio`` работает без sudo:
 
 - ``raspi-gpio get 16`` → ``GPIO 16: level=0 fsel=1 func=OUTPUT``;
-- ``raspi-gpio set 16 op dh`` — включить, ``dl`` — выключить.
+- ``raspi-gpio set 16 op dh`` - включить, ``dl`` - выключить.
 
 Fallback, если пин не помог: форсировать свежий PCM STOP→START
-(``mpd.stop(); пауза; mpd.play()``) — тогда драйвер включит усилитель сам.
+(``mpd.stop(); пауза; mpd.play()``) - тогда драйвер включит усилитель сам.
 Перезапуск выполняется под замком MPD и с backoff: после неудачи следующая
 попытка не раньше 30, 60, 120 ... 600 с (иначе трек рвался бы каждые 30 с).
 
@@ -71,9 +71,9 @@ def parse_card_index(
 ) -> Optional[int]:
     """Индекс ALSA-карты voiceHAT в ``/proc/asound/cards`` (или ``None``).
 
-    Строки вида `` 0 [sndrpigooglevoi]: RPi-simple - ...`` — берём номер и
+    Строки вида `` 0 [sndrpigooglevoi]: RPi-simple - ...`` - берём номер и
     короткое имя в скобках, сравниваем подсказки подстрокой без учёта регистра.
-    Карта не обязана быть нулевой: если voiceHAT собралась как card1 — вернём 1.
+    Карта не обязана быть нулевой: если voiceHAT собралась как card1 - вернём 1.
     """
     hints = [h.lower() for h in (name_hints or DEFAULT_CARD_HINTS) if h]
     for line in (text or "").splitlines():
@@ -104,7 +104,7 @@ def card_index_by_name(
             text = Path(cards_path or CARDS_PATH).read_text(
                 encoding="utf-8", errors="replace"
             )
-    except Exception:  # noqa: BLE001 - нет файла/прав — карты нет
+    except Exception:  # noqa: BLE001 - нет файла/прав - карты нет
         return None
     return parse_card_index(text, name_hints)
 
@@ -128,7 +128,7 @@ def read_amp_level(
     run = runner or _run
     try:
         result = run(["raspi-gpio", "get", str(int(pin))])
-    except Exception as exc:  # noqa: BLE001 - нет команды/таймаут — не критично
+    except Exception as exc:  # noqa: BLE001 - нет команды/таймаут - не критично
         log.debug("amp: raspi-gpio get не удался: %s", exc)
         return None
     match = _LEVEL_RE.search(getattr(result, "stdout", "") or "")
@@ -186,7 +186,7 @@ class AmpBackoff:
 
     Усилитель может не подтвердиться даже после перезапуска потока; без
     памяти об этом каждый следующий вызов ``ensure_amp`` снова останавливал
-    бы и перезапускал трек (на Pi — заметный рывок каждые 30 с). После
+    бы и перезапускал трек (на Pi - заметный рывок каждые 30 с). После
     неудачи следующая ПОПЫТКА ПЕРЕЗАПУСКА разрешена не раньше ``30, 60, 120
     ... 600`` секунд; успех сбрасывает счётчик.
 
@@ -285,7 +285,7 @@ def ensure_amp(
     sleep: Optional[Callable[[float], None]] = None,
     backoff: Optional[AmpBackoff] = None,
 ) -> bool:
-    """Best-effort включает усилитель; ``True`` — если пин в итоге ON.
+    """Best-effort включает усилитель; ``True`` - если пин в итоге ON.
 
     Совместимая обёртка над :func:`ensure_amp_report` (тот же результат в
     виде ``bool``). Признак «PCM перезапускали» доступен вызывающему через
@@ -317,7 +317,7 @@ def ensure_amp_report(
 
     - нет ALSA-карты → ``ok=False`` (backoff не трогаем);
     - пин уже ON → ``ok=True``, счётчик неудач сбрасывается;
-    - иначе включаем пин; если не помогло и MPD играет — под замком MPD
+    - иначе включаем пин; если не помогло и MPD играет - под замком MPD
       форсируем свежий PCM ``stop(); пауза; play()`` (не чаще разрешённого
       backoff'ом), затем читаем пин снова;
     - неудачный перезапуск увеличивает backoff (30→60→...→600 с) и пишет

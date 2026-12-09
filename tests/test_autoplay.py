@@ -169,7 +169,7 @@ def test_seed_is_last_playlist_item(tmp_path) -> None:
 
 
 def test_no_seed_when_server_has_untaken(tmp_path) -> None:
-    """Пока на сервере есть незабранные аудио — новую волну не заказываем."""
+    """Пока на сервере есть незабранные аудио - новую волну не заказываем."""
     cfg = make_cfg(tmp_path)
     wave = FakeWave(remaining=[])  # хвост исчерпан, но сервер не пуст
     ctrl = FakeController()
@@ -191,10 +191,10 @@ def test_no_order_while_tail_not_exhausted(tmp_path) -> None:
     fetcher = StubFetcher(files=[], request_present=False)
     auto = _auto(cfg, wave, ctrl, fetcher)
 
-    auto._maybe_request()  # хвост = 2 пункта — не исчерпан
+    auto._maybe_request()  # хвост = 2 пункта - не исчерпан
     assert fetcher.requests == []
 
-    # Оба пункта забраны (курсор в конце) — хвост исчерпан, заказ уходит.
+    # Оба пункта забраны (курсор в конце) - хвост исчерпан, заказ уходит.
     wave._titles = []
     auto._maybe_request()
     assert fetcher.requests == ["Viktor Kino"]
@@ -287,7 +287,7 @@ def test_request_pushes_disk_known(tmp_path) -> None:
 
 
 def test_request_forced_when_untaken_stale(tmp_path) -> None:
-    """Недоставляемый серверный файл висит > request_stale_seconds — заказываем всё равно."""
+    """Недоставляемый серверный файл висит > request_stale_seconds - заказываем всё равно."""
     cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
     ctrl = FakeController()
     _playing(ctrl)
@@ -335,7 +335,7 @@ def test_seed_cooldown_honored(tmp_path) -> None:
     auto._maybe_request()
     assert len(fetcher.requests) == 1
 
-    auto._maybe_request()  # сразу — cooldown/pending не истекли
+    auto._maybe_request()  # сразу - cooldown/pending не истекли
     assert len(fetcher.requests) == 1
 
     clock["t"] += 2000  # > cooldown и > seed_cooldown
@@ -364,13 +364,13 @@ def test_pending_window_cleared_when_wave_fills_tail(tmp_path) -> None:
     assert len(fetcher.requests) == 1
     assert auto._pending_until == 1300.0  # окно выставлено (now + pending_seconds)
 
-    # Волна приехала и наполнила хвост (2 играбельных пункта) — окно снимаем.
+    # Волна приехала и наполнила хвост (2 играбельных пункта) - окно снимаем.
     wave._titles = ["A", "B"]
     wave._available = ["A.ogg", "B.ogg"]
     clock["t"] += 50
     auto._maybe_request()
     assert auto._pending_until == 0.0  # окно сброшено по факту наполнения
-    assert len(fetcher.requests) == 1  # хвост ещё не исчерпан — заказ не нужен
+    assert len(fetcher.requests) == 1  # хвост ещё не исчерпан - заказ не нужен
 
     # Хвост снова исчерпан, кулдаун прошёл → заказ уходит, окно не мешает.
     wave._titles = []
@@ -410,7 +410,7 @@ def test_pending_window_kept_while_server_silent(tmp_path) -> None:
 
 
 def test_pending_window_not_cleared_by_promise_only(tmp_path) -> None:
-    """Волна принесла только нерезолвимое «обещание» — окно НЕ снимаем."""
+    """Волна принесла только нерезолвимое «обещание» - окно НЕ снимаем."""
     cfg = make_cfg(
         tmp_path,
         pending_seconds=300.0,
@@ -427,7 +427,7 @@ def test_pending_window_not_cleared_by_promise_only(tmp_path) -> None:
     auto._maybe_request()
     assert len(fetcher.requests) == 1
 
-    wave._titles = ["Promise"]  # нерезолвимый пункт — играбельных нет
+    wave._titles = ["Promise"]  # нерезолвимый пункт - играбельных нет
     clock["t"] += 50
     auto._maybe_request()
     assert auto._pending_until == 1300.0  # окно держится, волна не наполнила хвост
@@ -525,7 +525,7 @@ def test_fallback_plays_station_when_queue_empty(tmp_path) -> None:
 
 
 def test_fallback_returns_to_list_when_locals_appear(tmp_path) -> None:
-    """Локальные треки появились — возвращаемся к «Моему плейлисту»."""
+    """Локальные треки появились - возвращаемся к «Моему плейлисту»."""
     cfg = make_cfg(tmp_path)
     ctrl = FakeController()
     ctrl.locals = []
@@ -543,7 +543,7 @@ def test_fallback_returns_to_list_when_locals_appear(tmp_path) -> None:
 
 
 def test_fallback_disabled(tmp_path) -> None:
-    """``fallback_enabled=false`` — станцию не включаем."""
+    """``fallback_enabled=false`` - станцию не включаем."""
     cfg = make_cfg(tmp_path, fallback_enabled=False)
     ctrl = FakeController()
     ctrl.locals = []
@@ -622,7 +622,7 @@ class GrowingMtimeFetcher(StubFetcher):
 
 
 def test_autoplay_requeues_when_request_stale(tmp_path) -> None:
-    """Сервер молчит дольше окна — протухший request.txt перезаписываем сидом."""
+    """Сервер молчит дольше окна - протухший request.txt перезаписываем сидом."""
     cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
     wave = FakeWave(remaining=[])
     ctrl = FakeController()
@@ -644,7 +644,7 @@ def test_autoplay_requeues_when_request_stale(tmp_path) -> None:
 
 
 def test_autoplay_keeps_waiting_while_channel_progresses(tmp_path) -> None:
-    """Файлы канала обновляются — запрос не протухает, даже если время идёт."""
+    """Файлы канала обновляются - запрос не протухает, даже если время идёт."""
     cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
     wave = FakeWave(remaining=[])
     ctrl = FakeController()
@@ -661,7 +661,7 @@ def test_autoplay_keeps_waiting_while_channel_progresses(tmp_path) -> None:
 
 
 def test_autoplay_request_stale_conservative_without_probe(tmp_path) -> None:
-    """Без channel_newest_mtime нечем мерить прогресс — request не трогаем."""
+    """Без channel_newest_mtime нечем мерить прогресс - request не трогаем."""
     cfg = make_cfg(tmp_path, request_stale_seconds=1800.0)
     wave = FakeWave(remaining=[])
     ctrl = FakeController()
@@ -697,7 +697,7 @@ def test_user_paused_blocks_resume(tmp_path) -> None:
 
 
 def test_resume_when_queue_full_and_stopped(tmp_path) -> None:
-    """Очередь не пуста, плеер стоит — возобновляем первый локальный."""
+    """Очередь не пуста, плеер стоит - возобновляем первый локальный."""
     cfg = make_cfg(tmp_path)
     ctrl = FakeController()
     ctrl.locals = ["a.ogg"]
@@ -738,7 +738,7 @@ def test_resume_radio_without_station_id_uses_default(tmp_path) -> None:
 
 
 def test_resume_playlist_keeps_playlist(tmp_path) -> None:
-    """Мёртвый плейлист с непустой очередью — прежнее возобновление списка."""
+    """Мёртвый плейлист с непустой очередью - прежнее возобновление списка."""
     cfg = make_cfg(tmp_path)
     ctrl = FakeController()
     ctrl.source = SOURCE_PLAYLIST

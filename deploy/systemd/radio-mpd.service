@@ -1,5 +1,5 @@
 [Unit]
-Description=aiy_home_radio — MPD (аудио-движок интернет-радио)
+Description=aiy_home_radio - MPD (аудио-движок интернет-радио)
 After=sound.target radio-audio-init.service
 Wants=radio-audio-init.service
 
@@ -17,7 +17,7 @@ ExecStart=/usr/bin/mpd --no-daemon /home/pi/radio/deploy/mpd.conf
 ExecStopPost=/home/pi/radio/deploy/mpd-healthcheck.sh
 Restart=on-failure
 RestartSec=3
-# Лечимся, но не уходим в бесконечный цикл: 6 падений за 15 минут — стоп.
+# Лечимся, но не уходим в бесконечный цикл: 6 падений за 15 минут - стоп.
 # (systemd 241 понимает старое имя StartLimitInterval, не ...Sec.)
 StartLimitInterval=900
 StartLimitBurst=6

@@ -73,7 +73,7 @@ def _patch_popen(monkeypatch, process):
 
 
 def test_build_stream_command_one_format_device_and_latency() -> None:
-    """Формат/частота/каналы заданы один раз; sink и латентность — прежние."""
+    """Формат/частота/каналы заданы один раз; sink и латентность - прежние."""
     command = build_stream_command("@DEFAULT_SINK@", 200)
 
     assert command[0] == "pacat"
@@ -87,7 +87,7 @@ def test_build_stream_command_one_format_device_and_latency() -> None:
 
 
 def test_writer_writes_pcm_and_silence_then_closes(monkeypatch) -> None:
-    """write пишет байты, write_silence — нули нужной длины, close ждёт."""
+    """write пишет байты, write_silence - нули нужной длины, close ждёт."""
     process = _PacatProc()
     commands = _patch_popen(monkeypatch, process)
 
@@ -104,7 +104,7 @@ def test_writer_writes_pcm_and_silence_then_closes(monkeypatch) -> None:
 
 
 def test_writer_silence_zero_writes_nothing(monkeypatch) -> None:
-    """Нулевая пауза не пишет ни байта (gap_ms=0 — обычный случай)."""
+    """Нулевая пауза не пишет ни байта (gap_ms=0 - обычный случай)."""
     process = _PacatProc()
     _patch_popen(monkeypatch, process)
 
@@ -130,7 +130,7 @@ def test_writer_close_nonzero_is_warning_not_exception(
 
 
 def test_writer_popen_failure_raises_stream_error(monkeypatch) -> None:
-    """Если pacat не стартовал — PcmStreamError (вызывающий уйдёт в фолбэк)."""
+    """Если pacat не стартовал - PcmStreamError (вызывающий уйдёт в фолбэк)."""
 
     def popen(command, **kwargs):
         raise FileNotFoundError("pacat")

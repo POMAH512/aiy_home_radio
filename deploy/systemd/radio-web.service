@@ -1,5 +1,5 @@
 [Unit]
-Description=aiy_home_radio — веб-интерфейс интернет-радио (Flask)
+Description=aiy_home_radio - веб-интерфейс интернет-радио (Flask)
 After=network-online.target radio-mpd.service radio-init.service
 Wants=network-online.target radio-init.service
 

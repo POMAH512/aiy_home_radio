@@ -97,7 +97,7 @@ def test_retry_propagates_non_retryable(monkeypatch) -> None:
 # --- классификация ошибок и политика попыток ------------------------------
 
 def test_is_network_error_dns_and_connection() -> None:
-    """DNS и отказ соединения — «сеть недоступна»."""
+    """DNS и отказ соединения - «сеть недоступна»."""
     import socket
 
     assert netutil.is_network_error(socket.gaierror(-2, "Name or service not known"))
@@ -106,7 +106,7 @@ def test_is_network_error_dns_and_connection() -> None:
 
 
 def test_is_network_error_ignores_timeout_and_http() -> None:
-    """Таймаут и HTTP-ошибки — не сетевые: их повторяем больше раз."""
+    """Таймаут и HTTP-ошибки - не сетевые: их повторяем больше раз."""
     assert not netutil.is_network_error(TimeoutError("превышен таймаут 8 с"))
     assert not netutil.is_network_error(ValueError("429"))
 
@@ -135,7 +135,7 @@ def test_retry_attempts_for_network_uses_fewer_tries(monkeypatch) -> None:
         netutil.retry(boom, attempts=5, attempts_for=attempts_for)
 
     assert calls["n"] == 3
-    # В сообщении и в атрибуте — реальное число попыток, а не исходный лимит.
+    # В сообщении и в атрибуте - реальное число попыток, а не исходный лимит.
     assert caught.value.attempts == 3
     assert "за 3 попыток" in str(caught.value)
 

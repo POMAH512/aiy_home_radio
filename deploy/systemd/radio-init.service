@@ -1,5 +1,5 @@
 [Unit]
-Description=aiy_home_radio — инициализация: MPD, громкость, проверка цепочки, приветствие
+Description=aiy_home_radio - инициализация: MPD, громкость, проверка цепочки, приветствие
 After=radio-mpd.service radio-audio-init.service network-online.target pulseaudio.service
 Wants=radio-mpd.service radio-audio-init.service network-online.target
 Before=radio-web.service

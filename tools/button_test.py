@@ -2,11 +2,11 @@
 """Терминальный тест кнопки: счёт нажатий подряд, длительность и звук.
 
 Счёт СЕРИЙНЫЙ: нажатия, разделённые паузой короче ``--gap`` (по умолчанию 1 с),
-считаются подряд; пауза длиннее — счёт обнуляется, следующее нажатие снова первое.
-Раскладка как в боевом сервисе: 1 клик — следующий трек/станция, 2 — пауза/играть,
-3 — громкость +5 (ВВЕРХ), 4 — громкость −5 (ВНИЗ). Удержание: 3 с — смена источника, 20 с —
-предупреждение, 30 с — «выключил бы» (питание НЕ выключается). Короткое нажатие
-сопровождается писком. Ctrl+C — сводка за сессию.
+считаются подряд; пауза длиннее - счёт обнуляется, следующее нажатие снова первое.
+Раскладка как в боевом сервисе: 1 клик - следующий трек/станция, 2 - пауза/играть,
+3 - громкость +5 (ВВЕРХ), 4 - громкость −5 (ВНИЗ). Удержание: 3 с - смена источника, 20 с -
+предупреждение, 30 с - «выключил бы» (питание НЕ выключается). Короткое нажатие
+сопровождается писком. Ctrl+C - сводка за сессию.
 
 Пин может держать только один процесс, поэтому на время теста сервис кнопки
 останавливаем (иначе gpiozero не сможет занять GPIO):
@@ -49,7 +49,7 @@ SOUND_FREQ = BEEP_FREQ
 SOUND_AMPLITUDE = BEEP_AMPLITUDE
 WAV_DIR = "/tmp"
 
-#: Вехи удержания и шаг кликов — как в боевом сервисе.
+#: Вехи удержания и шаг кликов - как в боевом сервисе.
 SOURCE_HOLD = 3.0
 POWEROFF_WARN = 20.0
 POWEROFF_HOLD = 30.0
@@ -118,7 +118,7 @@ class Series:
         """Учитывает нажатие; возвращает ``(тип, счёт, была_ли_пауза)``."""
         kind = classify(duration, hold)
         if kind == "long":
-            # Удержание — отдельный жест, серию кликов оно закрывает.
+            # Удержание - отдельный жест, серию кликов оно закрывает.
             was_open = self.count > 0
             self.count = 0
             self.last = now
@@ -170,7 +170,7 @@ def beep_volume(volume):
 
 
 def read_volume():
-    """Текущая громкость MPD в процентах — тот уровень, что слышен сейчас."""
+    """Текущая громкость MPD в процентах - тот уровень, что слышен сейчас."""
     try:
         out = subprocess.run(["mpc", "status"], capture_output=True, text=True, timeout=2)
         volume = parse_mpc_volume(out.stdout)
@@ -234,7 +234,7 @@ def api_post(path: str, body=None):
 def current_label():
     """Что играет сейчас: ``(текст, источник)`` по ``/api/now``.
 
-    Для радио — имя станции (приложение кладёт его в ``title``), для трека — название.
+    Для радио - имя станции (приложение кладёт его в ``title``), для трека - название.
     """
     try:
         with urllib.request.urlopen(API + "/api/now", timeout=5) as resp:
@@ -251,7 +251,7 @@ def current_label():
 def gesture_action(count: int, state):
     """Действие по числу кликов: ``(описание, путь API, тело POST)``.
 
-    ``(None, None, None)`` — для такого числа кликов действия нет.
+    ``(None, None, None)`` - для такого числа кликов действия нет.
     """
     if count == 1:
         return "следующий", "/api/next", None
@@ -291,7 +291,7 @@ class Sound:
             self.error = "звук выключен (--no-sound)"
             return
         if self.player is None:
-            self.error = "не найден paplay/ffplay/aplay — звука не будет"
+            self.error = "не найден paplay/ffplay/aplay - звука не будет"
             return
         try:
             self.beep_path = write_wav("%s/button_test_beep.wav" % directory,
@@ -460,14 +460,14 @@ def run(args: argparse.Namespace) -> int:
                 printer("   → жест %d: нет действия" % count)
             return
         code, response = api_post(path, body)
-        printer("   → жест %d: %s — %s" % (count, description, code or response))
+        printer("   → жест %d: %s - %s" % (count, description, code or response))
         if code != 200:
             return
         if count == 1:
             announce_current()
         elif count in (3, 4):
             volume = read_volume()
-            printer("   громкость %s%% — говорю" % volume)
+            printer("   громкость %s%% - говорю" % volume)
             announcer.say_volume_async(volume)
 
     def cancel_clicks() -> None:
@@ -493,7 +493,7 @@ def run(args: argparse.Namespace) -> int:
         printer("\u25bc нажата")
 
     def start_hold_monitor(started: float) -> None:
-        """Вехи удержания 5/20/30 с — как в боевом сервисе."""
+        """Вехи удержания 5/20/30 с - как в боевом сервисе."""
         def worker() -> None:
             source_done = False
             warn_done = False
@@ -506,7 +506,7 @@ def run(args: argparse.Namespace) -> int:
                         printer("      управление выключено")
                     else:
                         code, response = api_post("/api/source")
-                        printer("      /api/source — %s" % (code or response))
+                        printer("      /api/source - %s" % (code or response))
                         if code == 200:
                             announce_source()
                 if not warn_done and elapsed >= POWEROFF_WARN:
@@ -541,7 +541,7 @@ def run(args: argparse.Namespace) -> int:
             schedule_click()
 
     def progress_loop() -> None:
-        """Пока кнопка нажата — печатает, сколько уже держится."""
+        """Пока кнопка нажата - печатает, сколько уже держится."""
         while not stop.is_set():
             if not pressed.wait(0.05):
                 continue
@@ -592,7 +592,7 @@ def run(args: argparse.Namespace) -> int:
         built = "?"
     print("сборка: %s (после заливки перезапускай программу)" % built, flush=True)
     print("Кнопка GPIO%d | hold=%.2f с, bounce=%.2f с, %s | сброс серии после %.1f с | "
-          "окно жестов %.2f с | звук: %s | озвучка: %s | Ctrl+C — итог"
+          "окно жестов %.2f с | звук: %s | озвучка: %s | Ctrl+C - итог"
           % (args.pin, args.hold, args.bounce,
              "pull-down" if args.pull_down else "pull-up", args.gap,
              args.click_window,
@@ -632,11 +632,11 @@ def level_mode(pin: int) -> int:
     """Сырой уровень пина через ``raspi-gpio get``: видно, возвращается ли линия.
 
     Пин при этом не занимается, поэтому режим работает и при запущенном
-    ``radio-gpio``: нажал — уровень сменился, отпустил — должен вернуться.
+    ``radio-gpio``: нажал - уровень сменился, отпустил - должен вернуться.
     """
     import re
 
-    print("Сырой уровень GPIO%d (raspi-gpio get), Ctrl+C — стоп" % pin, flush=True)
+    print("Сырой уровень GPIO%d (raspi-gpio get), Ctrl+C - стоп" % pin, flush=True)
     last = None
     started = time.monotonic()
     try:

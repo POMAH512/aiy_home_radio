@@ -59,12 +59,12 @@ def test_resolve_sound_missing_returns_none_without_raising(tmp_path) -> None:
     sounds = tmp_path / "empty_sounds"
     sounds.mkdir()
     assert scheduler.resolve_sound("nope", sounds) is None
-    # Каталог вообще не существует — тоже None, без исключения.
+    # Каталог вообще не существует - тоже None, без исключения.
     assert scheduler.resolve_sound("nope", tmp_path / "нет_каталога") is None
 
 
 def test_resolve_sound_keywords_return_none(tmp_path) -> None:
-    """Ключевые слова weather/holiday/holyday — не звуки."""
+    """Ключевые слова weather/holiday/holyday - не звуки."""
     sounds = tmp_path / "sounds"
     sounds.mkdir()
     for action in ("weather", "holiday", "holyday", "WEATHER", " Holiday "):
@@ -72,7 +72,7 @@ def test_resolve_sound_keywords_return_none(tmp_path) -> None:
 
 
 def test_resolve_sound_empty_returns_none(tmp_path) -> None:
-    """Пустое действие — ``None``."""
+    """Пустое действие - ``None``."""
     assert scheduler.resolve_sound("", tmp_path) is None
     assert scheduler.resolve_sound("   ", tmp_path) is None
 
@@ -108,7 +108,7 @@ def test_parse_schedule_pairs_skips_comments_and_tail(tmp_path) -> None:
 # --- config: schedule_dir и производные файлы ---------------------------
 
 def test_config_schedule_dir_defaults(tmp_path) -> None:
-    """По умолчанию каталог расписания — ``data/schedule`` и три файла в нём."""
+    """По умолчанию каталог расписания - ``data/schedule`` и три файла в нём."""
     cfg = load_config(tmp_path / "нет.yaml")
     schedule_dir = PROJECT_ROOT / "data" / "schedule"
     assert cfg.paths.schedule_dir == schedule_dir
@@ -214,7 +214,7 @@ def test_long_ticks_fire_event_exactly_once() -> None:
 
 
 def test_event_fires_when_late_within_window() -> None:
-    """Событие 08:00, первый опрос 08:07, окно 15 мин — срабатывает."""
+    """Событие 08:00, первый опрос 08:07, окно 15 мин - срабатывает."""
     entry = scheduler.ScheduleEntry("08:00", "weather")
     sched = _make_scheduler([entry], catch_up=15)
 
@@ -222,7 +222,7 @@ def test_event_fires_when_late_within_window() -> None:
 
 
 def test_event_too_late_for_small_window_warns(caplog) -> None:
-    """Окно 3 мин, опрос 08:07 — не играем, пишем WARNING об опоздании."""
+    """Окно 3 мин, опрос 08:07 - не играем, пишем WARNING об опоздании."""
     entry = scheduler.ScheduleEntry("08:00", "weather")
     sched = _make_scheduler([entry], catch_up=3)
 
@@ -254,7 +254,7 @@ def test_missed_before_start_is_not_warned(caplog) -> None:
 
 
 def test_missed_after_start_is_warned(caplog) -> None:
-    """Событие, ставшее просроченным уже при работающем сервисе, — предупреждаем."""
+    """Событие, ставшее просроченным уже при работающем сервисе, - предупреждаем."""
     entry = scheduler.ScheduleEntry("08:00", "weather")
     sched = scheduler.Scheduler(
         [entry],
@@ -290,7 +290,7 @@ def test_missed_warning_logged_once_per_day(caplog) -> None:
 
 
 def test_midnight_event_fires_after_date_change() -> None:
-    """Событие 23:58, опрос 00:03 — срабатывает как «вчерашнее», один раз."""
+    """Событие 23:58, опрос 00:03 - срабатывает как «вчерашнее», один раз."""
     entry = scheduler.ScheduleEntry("23:58", "weather")
     sched = _make_scheduler([entry], catch_up=15)
 
@@ -298,12 +298,12 @@ def test_midnight_event_fires_after_date_change() -> None:
     sched.mark_fired(entry)
     # Всё ещё в окне, но событие уже отработало за вчерашнюю дату.
     assert sched.poll(datetime(2026, 10, 19, 0, 10, 0)) == []
-    # Новое наступление сегодня вечером — снова можно.
+    # Новое наступление сегодня вечером - снова можно.
     assert sched.poll(datetime(2026, 10, 19, 23, 59, 0)) == [entry]
 
 
 def test_failed_playback_repeats_only_inside_window() -> None:
-    """Без mark_fired (сбой) опрос в окне повторяет, вне окна — уже нет."""
+    """Без mark_fired (сбой) опрос в окне повторяет, вне окна - уже нет."""
     entry = scheduler.ScheduleEntry("08:00", "weather")
     sched = _make_scheduler([entry], catch_up=15)
 
@@ -315,7 +315,7 @@ def test_failed_playback_repeats_only_inside_window() -> None:
 
 
 def test_zero_catch_up_matches_exact_hh_mm(caplog) -> None:
-    """catch_up_minutes=0 — прежнее точное совпадение HH:MM, без WARNING."""
+    """catch_up_minutes=0 - прежнее точное совпадение HH:MM, без WARNING."""
     entry = scheduler.ScheduleEntry("08:00", "weather")
 
     with caplog.at_level(logging.WARNING, logger="radio.scheduler"):
@@ -331,7 +331,7 @@ def test_zero_catch_up_matches_exact_hh_mm(caplog) -> None:
 # --- Scheduler: звуковые образцы не догоняются после рестарта ------------
 
 def test_sound_before_start_is_not_caught_up(caplog) -> None:
-    """Старт 10:09, звук 10:00 — не возвращается (куранты не повторяются)."""
+    """Старт 10:09, звук 10:00 - не возвращается (куранты не повторяются)."""
     entry = scheduler.ScheduleEntry("10:00", "bombombom.mp3")
     sched = scheduler.Scheduler(
         [entry],
@@ -349,7 +349,7 @@ def test_sound_before_start_is_not_caught_up(caplog) -> None:
 
 
 def test_sound_live_fire_is_returned() -> None:
-    """Сервис работал с 09:50, опрос ровно в 10:00 — событие играется."""
+    """Сервис работал с 09:50, опрос ровно в 10:00 - событие играется."""
     entry = scheduler.ScheduleEntry("10:00", "bombombom.mp3")
     sched = scheduler.Scheduler(
         [entry],
@@ -363,7 +363,7 @@ def test_sound_live_fire_is_returned() -> None:
 
 
 def test_weather_before_start_is_still_caught_up() -> None:
-    """Старт 10:09, погода 10:00 — объявление по-прежнему догоняется."""
+    """Старт 10:09, погода 10:00 - объявление по-прежнему догоняется."""
     entry = scheduler.ScheduleEntry("10:00", "weather")
     sched = scheduler.Scheduler(
         [entry],
@@ -379,7 +379,7 @@ def test_weather_before_start_is_still_caught_up() -> None:
 # --- config: autoplay.catch_up_minutes ----------------------------------
 
 def test_config_catch_up_minutes_default(tmp_path) -> None:
-    """По умолчанию окно догона — 15 минут."""
+    """По умолчанию окно догона - 15 минут."""
     cfg = load_config(tmp_path / "нет.yaml")
     assert cfg.autoplay.catch_up_minutes == 15
 

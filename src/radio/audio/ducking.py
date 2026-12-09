@@ -55,7 +55,7 @@ class MusicPauser:
 
     Поведение один-в-один с прежним ``control._with_pause``:
 
-    - живой поток (``source() == "radio"``) не паузим — ICY-сервер рвёт
+    - живой поток (``source() == "radio"``) не паузим - ICY-сервер рвёт
       соединение;
     - паузу ставим только если MPD сейчас в состоянии ``play``;
     - возобновляем только если сами паузили (был ``play``);
@@ -153,8 +153,8 @@ class SharedDuck:
 
         После ``set`` фактическая громкость ПЕРЕЧИТЫВАЕТСЯ: отказ PulseAudio
         (или гонка с пересозданием sink-input) не должен оставаться невидимым.
-        Исключение не поднимаем — объявление важнее, но WARNING показывает
-        причину. Повтор ``set`` — не более одного.
+        Исключение не поднимаем - объявление важнее, но WARNING показывает
+        причину. Повтор ``set`` - не более одного.
         """
         try:
             sink = self._mixer.find_sink_input()
@@ -167,11 +167,11 @@ class SharedDuck:
         self._sink = sink
         self._original = original
         if original is None:
-            # Без исходной громкости восстанавливать нечего — не глушим.
+            # Без исходной громкости восстанавливать нечего - не глушим.
             return
         if self._set_volume(sink, self._level) is False:
             log.warning(
-                "Ducking: не удалось применить duck к #%s — повтор", sink
+                "Ducking: не удалось применить duck к #%s - повтор", sink
             )
             self._set_volume(sink, self._level)
         actual = self._read_volume(sink)
@@ -187,7 +187,7 @@ class SharedDuck:
         Перед восстановлением текущая громкость перечитывается. Если она уже
         не равна duck-уровню и не равна запомненной исходной, значит громкостью
         уже управляет кто-то другой (MPD применил новый volume, пользователь
-        нажал кнопку) — чужую правку не затираем.
+        нажал кнопку) - чужую правку не затираем.
         """
         sink, original = self._sink, self._original
         self._sink = None
@@ -197,7 +197,7 @@ class SharedDuck:
         current = self._read_volume(sink)
         if current is None:
             # Поток MPD пересоздан (пауза/смена трека/рестарт): индекс мёртв.
-            # Восстанавливаем в НОВЫЙ поток — иначе он унаследует 0% из
+            # Восстанавливаем в НОВЫЙ поток - иначе он унаследует 0% из
             # module-stream-restore и музыка будет играть в тишину.
             fresh = self._find_sink()
             if fresh is None:
@@ -224,7 +224,7 @@ class SharedDuck:
                 return
         if int(current) != self._level and int(current) != int(original):
             log.info(
-                "Ducking: громкость уже изменена во время объявления (%s) — "
+                "Ducking: громкость уже изменена во время объявления (%s) - "
                 "восстановление пропущено",
                 current,
             )
@@ -245,7 +245,7 @@ class SharedDuck:
             return None
 
     def _set_volume(self, sink: int, level: int) -> Any:
-        """``set_volume`` с защитой от исключений; ``False`` — явный отказ."""
+        """``set_volume`` с защитой от исключений; ``False`` - явный отказ."""
         try:
             return self._mixer.set_volume(sink, level)
         except Exception as exc:  # noqa: BLE001 - ducking не должен ронять поток
@@ -263,7 +263,7 @@ class SharedDuck:
             return False
 
     def _find_sink(self) -> Optional[int]:
-        """Текущий sink-input MPD (``None`` — нет или ошибка PulseAudio)."""
+        """Текущий sink-input MPD (``None`` - нет или ошибка PulseAudio)."""
         try:
             return self._mixer.find_sink_input()
         except Exception as exc:  # noqa: BLE001 - проверка не критична
@@ -277,15 +277,15 @@ class SharedDuck:
         играет, но её не слышно, а UI показывает прежнюю громкость. Повтор
         дешёвый и лечит гонку с пересозданием sink-input.
 
-        ``None`` — не успех: если sink-input исчез, это норма (INFO), а если он
-        есть, но громкость не прочиталась — WARNING. После одного повтора
+        ``None`` - не успех: если sink-input исчез, это норма (INFO), а если он
+        есть, но громкость не прочиталась - WARNING. После одного повтора
         расхождение логируется с фактическим значением.
         """
         actual = self._read_volume(sink)
         if actual is None:
             if self._sink_gone():
                 log.info(
-                    "Ducking: sink-input #%s исчез — восстановление не требуется",
+                    "Ducking: sink-input #%s исчез - восстановление не требуется",
                     sink,
                 )
             else:
@@ -298,7 +298,7 @@ class SharedDuck:
         if int(actual) == int(expected):
             return
         log.warning(
-            "Ducking: громкость не вернулась (%s вместо %s) — повтор",
+            "Ducking: громкость не вернулась (%s вместо %s) - повтор",
             actual,
             expected,
         )
@@ -307,7 +307,7 @@ class SharedDuck:
         if actual is None:
             if self._sink_gone():
                 log.info(
-                    "Ducking: sink-input #%s исчез — восстановление не требуется",
+                    "Ducking: sink-input #%s исчез - восстановление не требуется",
                     sink,
                 )
             else:

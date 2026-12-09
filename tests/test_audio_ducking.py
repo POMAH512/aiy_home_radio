@@ -47,7 +47,7 @@ class _FakeMixer(PulseMixer):
 
 
 def test_nested_duck_reads_once_ducks_once_restores_once() -> None:
-    """Два вложенных ``with``: 1 get, 2 set — (level) на входе и (original) на выходе."""
+    """Два вложенных ``with``: 1 get, 2 set - (level) на входе и (original) на выходе."""
     mixer = _FakeMixer(volume=100)
     duck = SharedDuck(mixer, 25)
 
@@ -79,7 +79,7 @@ def test_second_entry_does_not_reread_current_volume() -> None:
             with duck:
                 assert mixer.get_calls == 2
 
-    # Внутри блока get: исходная + проверка duck'а; на выходе — ещё две.
+    # Внутри блока get: исходная + проверка duck'а; на выходе - ещё две.
     assert mixer.get_calls == 4
     assert mixer.set_calls == [(7, 30), (7, 90)]
 
@@ -266,7 +266,7 @@ class _StubbornMixer(_FakeMixer):
 
 
 def test_restore_is_verified_and_retried(caplog) -> None:
-    """Громкость осталась на duck_level — повтор, а не тихая музыка."""
+    """Громкость осталась на duck_level - повтор, а не тихая музыка."""
     mixer = _StubbornMixer(volume=100)
     with SharedDuck(mixer, 0):
         pass
@@ -336,7 +336,7 @@ def test_user_volume_change_during_announcement_is_not_overwritten(caplog) -> No
 
 
 def test_restore_skipped_when_sink_input_disappeared(caplog) -> None:
-    """Sink-input исчез — восстанавливать нечего, поэтому нет ни set, ни WARNING."""
+    """Sink-input исчез - восстанавливать нечего, поэтому нет ни set, ни WARNING."""
     caplog.set_level(logging.INFO)
     mixer = _FakeMixer(volume=100)
 
@@ -393,7 +393,7 @@ class _RecreatedMixer:
 
 
 def test_unduck_restores_into_recreated_sink_input() -> None:
-    """Старый поток исчез — громкость возвращается в новый, а не в мёртвый."""
+    """Старый поток исчез - громкость возвращается в новый, а не в мёртвый."""
     mixer = _RecreatedMixer()
 
     with SharedDuck(mixer, 0):

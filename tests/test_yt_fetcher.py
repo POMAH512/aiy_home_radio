@@ -40,7 +40,7 @@ class FakeSFTP:
 
 
 class FakeSFTPPlain:
-    """Заглушка без ``posix_rename`` — проверяем запасной ``rename``."""
+    """Заглушка без ``posix_rename`` - проверяем запасной ``rename``."""
 
     def __init__(self):
         self.calls = []
@@ -187,10 +187,10 @@ def test_legacy_removers_absent() -> None:
     assert not hasattr(YtFetcher, "delete_request")
 
 
-# --- request.txt: отсутствие файла — не ошибка --------------------------
+# --- request.txt: отсутствие файла - не ошибка --------------------------
 
 def _fetcher_retries(attempts: int = 3) -> YtFetcher:
-    """Fetcher с несколькими попытками — проверяем, ретраится ли вызов."""
+    """Fetcher с несколькими попытками - проверяем, ретраится ли вызов."""
     return YtFetcher(
         YoutubotConfig(channel_dir="downloads/pi"),
         NetConfig(attempts=attempts, backoff=0.0, timeout=5.0),
@@ -234,9 +234,9 @@ def test_request_pending_network_error_still_retries(monkeypatch) -> None:
 
 # --- каноническая нормализация названий (паритет с сервером youtubot) ------
 #
-# Ключ ``normalize_title`` — общий с сервером (``youtubot/library.py``):
+# Ключ ``normalize_title`` - общий с сервером (``youtubot/library.py``):
 # по нему сервер понимает ``known.txt``. Любое расхождение = «сервер не узнаёт
-# трек и качает его повторно». Кейсы ниже — реальные имена из библиотеки
+# трек и качает его повторно». Кейсы ниже - реальные имена из библиотеки
 # (замер 24.10.2026: 21 трек из 341 сервер не узнавал).
 
 
@@ -246,7 +246,7 @@ def test_request_pending_network_error_still_retries(monkeypatch) -> None:
         # Шумные скобки удаляются целиком (поведение не изменилось).
         ("Kino - Gruppa Krovi (Official Video)", "kino gruppa krovi"),
         ("Песня [Live 2019]", "песня"),
-        # Значимая скобка СОХРАНЯЕТСЯ — иначе дедуп разъезжается с сервером.
+        # Значимая скобка СОХРАНЯЕТСЯ - иначе дедуп разъезжается с сервером.
         ("Песня (Remix)", "песня remix"),
         (
             "Tiësto - In My Memory (DJ Vegas Remix) ｜ Mohib Beats",
@@ -264,13 +264,13 @@ def test_request_pending_network_error_still_retries(monkeypatch) -> None:
         ),
         # Скобка в середине: обе части названия остаются.
         ("A (B) C", "a b c"),
-        # Подчёркивание — разделитель слов (сервер делает так же).
+        # Подчёркивание - разделитель слов (сервер делает так же).
         ("Clean_Name", "clean name"),
         # Хвост после •/@ обрезается.
         ("Artik & Asti - Грустный дэнс • Official", "artik asti грустный дэнс"),
-        # Числа и длительности в скобках — шум.
+        # Числа и длительности в скобках - шум.
         ("Song (3:45)", "song"),
-        # Год вне скобок — шум.
+        # Год вне скобок - шум.
         ("HammAli & Navai - Ноты (2018)", "hammali navai ноты"),
         # Непустой результат даже из чистого шума: пустой ключ ломает дедуп.
         ("Official Video", "official video"),

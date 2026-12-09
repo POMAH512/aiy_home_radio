@@ -1,5 +1,5 @@
 [Unit]
-Description=aiy_home_radio — инициализация звука (карта/sink voiceHAT/усилитель)
+Description=aiy_home_radio - инициализация звука (карта/sink voiceHAT/усилитель)
 After=sound.target pulseaudio.service
 Wants=pulseaudio.service
 Before=radio-mpd.service

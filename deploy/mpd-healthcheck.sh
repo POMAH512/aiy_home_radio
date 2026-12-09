@@ -3,7 +3,7 @@
 # Если MPD убит сигналом SIGILL (status=4), проверяем целостность системных
 # аудио-библиотек и переустанавливаем побитые пакеты: 11.11.2026 SIGILL был
 # вызван битым libFLAC.so.8.3.0 (одна инструкция), а не «плохими» файлами.
-# Ремонт — не чаще раза в час, чтобы не молотить apt при серии падений.
+# Ремонт - не чаще раза в час, чтобы не молотить apt при серии падений.
 set -u
 
 LOG=/home/pi/radio/data/logs/mpd-health.log
@@ -34,11 +34,11 @@ for p in $PKGS; do
 done
 
 if [ -z "$bad" ]; then
-    echo "$(date '+%F %T') SIGILL: библиотеки целы (виновник — не система)" >> "$LOG"
+    echo "$(date '+%F %T') SIGILL: библиотеки целы (виновник - не система)" >> "$LOG"
     exit 0
 fi
 
-echo "$(date '+%F %T') SIGILL: побиты пакеты:$bad — переустанавливаю" >> "$LOG"
+echo "$(date '+%F %T') SIGILL: побиты пакеты:$bad - переустанавливаю" >> "$LOG"
 # shellcheck disable=SC2086
 if sudo -n /usr/bin/apt-get install -y --reinstall $bad >> "$LOG" 2>&1; then
     echo "$(date '+%F %T') переустановлено:$bad (MPD подхватит при рестарте)" >> "$LOG"

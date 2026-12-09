@@ -30,7 +30,7 @@ def _meeus_orthodox_easter(year: int) -> date:
 
 
 def test_calculate_easter_known_years() -> None:
-    """Православная Пасха в григорианском календаре — известные годы."""
+    """Православная Пасха в григорианском календаре - известные годы."""
     assert holidays.calculate_easter(2023) == date(2023, 4, 16)
     assert holidays.calculate_easter(2024) == date(2024, 5, 5)
     assert holidays.calculate_easter(2025) == date(2025, 4, 20)
@@ -38,7 +38,7 @@ def test_calculate_easter_known_years() -> None:
 
 
 def test_calculate_easter_matches_meeus_1900_2099() -> None:
-    """Пасха совпадает с независимым алгоритмом на всём сроке 1900–2099."""
+    """Пасха совпадает с независимым алгоритмом на всём сроке 1900-2099."""
     for year in range(1900, holidays.EASTER_LAST_YEAR + 1):
         assert holidays.calculate_easter(year) == _meeus_orthodox_easter(year)
 
@@ -72,9 +72,9 @@ def test_orthodox_floating_offsets() -> None:
 
 def test_calculate_floating_date_first_and_last() -> None:
     """Расчёт плавающих праздников: первая неделя и последняя неделя."""
-    # Первый понедельник мая 2024 — 6 мая.
+    # Первый понедельник мая 2024 - 6 мая.
     assert holidays.calculate_floating_date(2024, 5, 1, 0) == date(2024, 5, 6)
-    # Последнее воскресенье мая 2024 — 26 мая.
+    # Последнее воскресенье мая 2024 - 26 мая.
     assert holidays.calculate_floating_date(2024, 5, 0, 6) == date(2024, 5, 26)
 
 
@@ -202,7 +202,7 @@ def test_feb29_matches_feb28_in_non_leap_year(tmp_path) -> None:
 
 
 def test_feb29_does_not_match_feb28_in_leap_year(tmp_path) -> None:
-    """В високосный год 28 февраля — не день рождения рождённого 29-го."""
+    """В високосный год 28 февраля - не день рождения рождённого 29-го."""
     path = tmp_path / "birthday.txt"
     _write(path, "Февральский\t29.02.2000\n")
     assert holidays.birthdays_for_date(date(2024, 2, 28), path) == []
@@ -212,7 +212,7 @@ def test_feb29_does_not_match_feb28_in_leap_year(tmp_path) -> None:
 
 
 def test_get_holiday_text_one_holiday_exact(tmp_path) -> None:
-    """Один праздник — точная фраза в единственном числе."""
+    """Один праздник - точная фраза в единственном числе."""
     holiday_file = tmp_path / "holiday.txt"
     birthday_file = tmp_path / "birthday.txt"
     _write(holiday_file, "09:05 День Победы\n")
@@ -224,7 +224,7 @@ def test_get_holiday_text_one_holiday_exact(tmp_path) -> None:
 
 
 def test_get_holiday_text_plural_holidays_joined(tmp_path) -> None:
-    """Несколько праздников — множественное число и «и»."""
+    """Несколько праздников - множественное число и «и»."""
     holiday_file = tmp_path / "holiday.txt"
     birthday_file = tmp_path / "birthday.txt"
     _write(holiday_file, "09:05 День Победы\n09:05 Тестовый праздник\n")
@@ -248,7 +248,7 @@ def test_get_holiday_text_duplicate_holidays_deduped(tmp_path) -> None:
 
 
 def test_get_holiday_text_one_birthday(tmp_path) -> None:
-    """Один именинник — «день рождения отмечает»."""
+    """Один именинник - «день рождения отмечает»."""
     holiday_file = tmp_path / "holiday.txt"
     birthday_file = tmp_path / "birthday.txt"
     _write(holiday_file, "")
@@ -256,11 +256,11 @@ def test_get_holiday_text_one_birthday(tmp_path) -> None:
     text = holidays.get_holiday_text(
         holiday_file, birthday_file, now=datetime(2026, 1, 1, 9)
     )
-    assert text == "Сегодня день рождения отмечает Иван — 36 лет."
+    assert text == "Сегодня день рождения отмечает Иван - 36 лет."
 
 
 def test_get_holiday_text_multiple_birthdays(tmp_path) -> None:
-    """Несколько именинников — «дни рождения отмечают»."""
+    """Несколько именинников - «дни рождения отмечают»."""
     holiday_file = tmp_path / "holiday.txt"
     birthday_file = tmp_path / "birthday.txt"
     _write(holiday_file, "")
@@ -269,12 +269,12 @@ def test_get_holiday_text_multiple_birthdays(tmp_path) -> None:
         holiday_file, birthday_file, now=datetime(2026, 1, 1, 9)
     )
     assert text == (
-        "Сегодня дни рождения отмечают Иван — 36 лет и Пётр — 25 лет."
+        "Сегодня дни рождения отмечают Иван - 36 лет и Пётр - 25 лет."
     )
 
 
 def test_get_holiday_text_holiday_and_birthday(tmp_path) -> None:
-    """Праздник и день рождения — «Также»."""
+    """Праздник и день рождения - «Также»."""
     holiday_file = tmp_path / "holiday.txt"
     birthday_file = tmp_path / "birthday.txt"
     _write(holiday_file, "01:01 Новый год\n")
@@ -284,12 +284,12 @@ def test_get_holiday_text_holiday_and_birthday(tmp_path) -> None:
     )
     assert text == (
         "Сегодня праздник: Новый год. "
-        "Также день рождения отмечает Иван — 36 лет."
+        "Также день рождения отмечает Иван - 36 лет."
     )
 
 
 def test_get_holiday_text_empty_today_exact(tmp_path) -> None:
-    """Пустые файлы до полудня — точная фраза про сегодня."""
+    """Пустые файлы до полудня - точная фраза про сегодня."""
     holiday_file = tmp_path / "holiday.txt"
     birthday_file = tmp_path / "birthday.txt"
     _write(holiday_file, "")
@@ -301,7 +301,7 @@ def test_get_holiday_text_empty_today_exact(tmp_path) -> None:
 
 
 def test_get_holiday_text_empty_tomorrow_exact(tmp_path) -> None:
-    """Пустые файлы после полудня — точная фраза про завтра."""
+    """Пустые файлы после полудня - точная фраза про завтра."""
     holiday_file = tmp_path / "holiday.txt"
     birthday_file = tmp_path / "birthday.txt"
     _write(holiday_file, "")
@@ -313,7 +313,7 @@ def test_get_holiday_text_empty_tomorrow_exact(tmp_path) -> None:
 
 
 def test_get_holiday_text_both_files_missing(tmp_path) -> None:
-    """Если нет обоих файлов — пустая строка."""
+    """Если нет обоих файлов - пустая строка."""
     text = holidays.get_holiday_text(
         tmp_path / "holiday.txt",
         tmp_path / "birthday.txt",
@@ -335,7 +335,7 @@ def test_get_holiday_text_one_file_missing(tmp_path) -> None:
     _write(birthday_file, "Иван\t01.01.1990\n")
     assert holidays.get_holiday_text(
         missing_holiday, birthday_file, now=datetime(2026, 1, 1, 9)
-    ) == "Сегодня день рождения отмечает Иван — 36 лет."
+    ) == "Сегодня день рождения отмечает Иван - 36 лет."
 
 
 def test_get_holiday_text_tomorrow_keeps_today_birthday(tmp_path) -> None:
@@ -348,7 +348,7 @@ def test_get_holiday_text_tomorrow_keeps_today_birthday(tmp_path) -> None:
         holiday_file, birthday_file, now=datetime(2026, 1, 1, 15)
     )
     assert text == (
-        "Сегодня день рождения отмечает Иван — 36 лет. "
+        "Сегодня день рождения отмечает Иван - 36 лет. "
         "Завтра праздник: Завтрашний праздник."
     )
 
@@ -400,7 +400,7 @@ def test_bundled_calendar_has_state_church_and_professional_days() -> None:
 
 
 def test_bundled_calendar_october_week_text() -> None:
-    """На неделе 20–26 октября 2026 уже есть что объявить."""
+    """На неделе 20-26 октября 2026 уже есть что объявить."""
     expected = {
         date(2026, 10, 20): "День военного связиста",
         date(2026, 10, 22): "День белых журавлей",

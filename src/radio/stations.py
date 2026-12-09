@@ -4,9 +4,9 @@
 проверены воспроизведением через MPD на самом Raspberry Pi.
 
 При старте веб-приложения каталог читается из hand-editable файла
-``data/stations.txt`` (см. :func:`load` и README). Значения ниже — встроенные
+``data/stations.txt`` (см. :func:`load` и README). Значения ниже - встроенные
 значения по умолчанию: они используются, если файл отсутствует/нечитаем/пуст.
-Если станция перестала играть — поправьте файл (или это значение по умолчанию)
+Если станция перестала играть - поправьте файл (или это значение по умолчанию)
 и перезапустите сервис.
 
 Источники: Radio Record (https://www.radiorecord.ru), открытые потоки
@@ -100,7 +100,7 @@ STATIONS: list[Station] = [
     Station("skazki", "Сказки (Record)", _RR + "skazki96.aacp", "kids"),
 ]
 
-#: Встроенные значения по умолчанию — используются, если файл каталога
+#: Встроенные значения по умолчанию - используются, если файл каталога
 #: отсутствует, нечитаем или не содержит ни одной станции.
 _BUILTIN_GENRE_NAMES: dict[str, str] = dict(GENRE_NAMES)
 _BUILTIN_STATIONS: list[Station] = list(STATIONS)
@@ -120,14 +120,14 @@ def _install(stations: list[Station], genre_names: dict[str, str]) -> None:
     GENRE_NAMES.update(genre_names)
 
 
-# Первичная инициализация — встроенный каталог (до любого вызова load()).
+# Первичная инициализация - встроенный каталог (до любого вызова load()).
 _install(_BUILTIN_STATIONS, _BUILTIN_GENRE_NAMES)
 
 
 def load(path: str | Path) -> list[Station]:
     """Загружает каталог станций из hand-editable текстового файла.
 
-    Формат — по одной записи на строку; поля разделены ``|``:
+    Формат - по одной записи на строку; поля разделены ``|``:
 
     * станция: ``id | Название | URL | жанр``;
     * жанр: ``genre: id | Отображаемое название`` (задаёт порядок в интерфейсе
@@ -137,7 +137,7 @@ def load(path: str | Path) -> list[Station]:
     неверным числом полей пропускаются с предупреждением в лог.
 
     Поведение-предохранитель: если файл отсутствует, нечитаем или не содержит
-    ни одной станции — каталог сбрасывается на встроенные значения по
+    ни одной станции - каталог сбрасывается на встроенные значения по
     умолчанию, а в лог пишется предупреждение. Функция никогда не бросает
     исключение и не оставляет каталог пустым.
 
@@ -153,7 +153,7 @@ def load(path: str | Path) -> list[Station]:
         text = file_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         log.warning(
-            "Не удалось прочитать каталог станций %s (%s) — беру встроенный список",
+            "Не удалось прочитать каталог станций %s (%s) - беру встроенный список",
             file_path,
             exc,
         )
@@ -170,18 +170,18 @@ def load(path: str | Path) -> list[Station]:
             rest = line[len("genre:") :].strip()
             parts = [part.strip() for part in rest.split("|")]
             if len(parts) != 2 or not parts[0] or not parts[1]:
-                log.warning("stations: строка %d — неверный формат жанра: %r", lineno, raw)
+                log.warning("stations: строка %d - неверный формат жанра: %r", lineno, raw)
                 continue
             genre_defs.append((parts[0], parts[1]))
             continue
         parts = [part.strip() for part in line.split("|")]
         if len(parts) != 4 or not all(parts):
-            log.warning("stations: строка %d — неверный формат станции: %r", lineno, raw)
+            log.warning("stations: строка %d - неверный формат станции: %r", lineno, raw)
             continue
         rows.append((parts[0], parts[1], parts[2], parts[3]))
 
     if not rows:
-        log.warning("Каталог станций %s пуст — беру встроенный список", file_path)
+        log.warning("Каталог станций %s пуст - беру встроенный список", file_path)
         _install(_BUILTIN_STATIONS, _BUILTIN_GENRE_NAMES)
         return list(STATIONS)
 
@@ -198,7 +198,7 @@ def load(path: str | Path) -> list[Station]:
     seen_ids: set[str] = set()
     for station_id, name, url, genre in rows:
         if station_id in seen_ids:
-            log.warning("stations: дубликат id %r — строка пропущена", station_id)
+            log.warning("stations: дубликат id %r - строка пропущена", station_id)
             continue
         seen_ids.add(station_id)
         if genre not in names:
@@ -233,7 +233,7 @@ def neighbour(station_id: str, step: int) -> Station | None:
     """Соседняя станция в ПЛОСКОМ порядке каталога (жанр за жанром), с зацикливанием.
 
     Если ``station_id`` неизвестен (напр. поток вне каталога), ``step > 0`` даёт
-    первую станцию, ``step < 0`` — последнюю.
+    первую станцию, ``step < 0`` - последнюю.
     """
     if not STATIONS:
         return None
@@ -246,7 +246,7 @@ def neighbour(station_id: str, step: int) -> Station | None:
 
 
 def genres_payload() -> list[dict]:
-    """Данные для /api/radio: жанры в порядке GENRE_NAMES, внутри — станции."""
+    """Данные для /api/radio: жанры в порядке GENRE_NAMES, внутри - станции."""
     out: list[dict] = []
     for genre_id, genre_name in GENRE_NAMES.items():
         items = [s for s in STATIONS if s.genre == genre_id]

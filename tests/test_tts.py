@@ -89,7 +89,7 @@ def _patch_player(monkeypatch, runner, pid: int = 4242) -> None:
         return _FakePopen(command, runner, pid=pid, **kwargs)
 
     monkeypatch.setattr(tts_module.subprocess, "Popen", factory)
-    # «Разбуживание» sink'а — отдельный вызов pactl: в тестах он не нужен и не
+    # «Разбуживание» sink'а - отдельный вызов pactl: в тестах он не нужен и не
     # должен попадать в фейковый Popen.
     monkeypatch.setattr(
         tts_module, "ensure_sink_active", lambda *args, **kwargs: True
@@ -127,7 +127,7 @@ def test_resolve_player_auto_falls_back_to_paplay(monkeypatch) -> None:
 
 
 def test_resolve_player_none_when_missing(monkeypatch) -> None:
-    """Если ни одного плеера нет — None."""
+    """Если ни одного плеера нет - None."""
     monkeypatch.setattr(pacat_module.shutil, "which", lambda name: None)
     assert resolve_player("auto") is None
 
@@ -152,7 +152,7 @@ def test_build_play_command_ffmpeg_no_volume() -> None:
     Цепочка ``-af``: ``aresample=48000`` (детерминированная длина пада),
     ``areverse,afade=t=in:st=0:d=0.040,areverse`` (короткий хвост гасится без
     опоры на длительность), ``apad=pad_len=57600`` (страховка от обрезки).
-    Вывод — сырой PCM в stdout (``-``), а не ``-f pulse``: его читает pacat.
+    Вывод - сырой PCM в stdout (``-``), а не ``-f pulse``: его читает pacat.
     """
     path = Path("/tmp/a.mp3")
     command = build_play_command("ffmpeg", path)
@@ -402,7 +402,7 @@ def test_play_file_ffmpeg_probes_duration_once(tmp_path, monkeypatch) -> None:
 
 
 def test_play_file_ffmpeg_pipeline_without_latency(tmp_path, monkeypatch) -> None:
-    """``sample_latency_ms=0`` — ``--latency-msec`` не передаётся."""
+    """``sample_latency_ms=0`` - ``--latency-msec`` не передаётся."""
     media = tmp_path / "phrase.mp3"
     media.write_bytes(b"x")
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: None)
@@ -466,7 +466,7 @@ def test_play_file_waits_sample_tail_after_pipeline(tmp_path, monkeypatch) -> No
 
 
 def test_play_file_no_tail_when_disabled(tmp_path, monkeypatch) -> None:
-    """``sample_tail_ms=0`` — после пайплайна не спим."""
+    """``sample_tail_ms=0`` - после пайплайна не спим."""
     media = tmp_path / "a.mp3"
     media.write_bytes(b"x")
     monkeypatch.setattr(tts_module, "_ffprobe_duration", lambda _p: 2.0)
@@ -486,7 +486,7 @@ def test_play_file_no_tail_when_disabled(tmp_path, monkeypatch) -> None:
 
 
 def test_play_file_missing_file(tmp_path) -> None:
-    """Отсутствующий файл — TTSError."""
+    """Отсутствующий файл - TTSError."""
     engine = TTS(AudioConfig(), tmp_path)
     with pytest.raises(TTSError):
         engine.play_file(tmp_path / "нет.mp3")
@@ -581,7 +581,7 @@ _VOLUME_SAMPLE = (
     "\tVolume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB\n"
 )
 
-#: Локализованный заголовок (ru_RU): ``Sink Input #`` не находится — вот почему
+#: Локализованный заголовок (ru_RU): ``Sink Input #`` не находится - вот почему
 #: локаль для pactl форсируется в C.
 _LOCALIZED_SAMPLE = (
     "Поток данных #16\n"
@@ -644,7 +644,7 @@ def test_get_sink_input_volume_unknown_index_returns_none(tmp_path, monkeypatch)
 
 
 def test_get_sink_input_volume_falls_back_to_command(tmp_path, monkeypatch) -> None:
-    """Если разбор списка не дал громкость — резервная команда PA 13+."""
+    """Если разбор списка не дал громкость - резервная команда PA 13+."""
     engine = TTS(AudioConfig(), tmp_path)
     monkeypatch.setattr(
         engine,
@@ -749,7 +749,7 @@ def test_duck_targets_mpd_sink_input_and_restores(tmp_path, monkeypatch) -> None
 
 
 def test_duck_noop_when_mpd_input_absent(tmp_path, monkeypatch) -> None:
-    """Нет sink-input MPD (не играет) — тихо ничего не делаем, без ошибок."""
+    """Нет sink-input MPD (не играет) - тихо ничего не делаем, без ошибок."""
     calls = []
     text = 'Sink Input #5\n\t\tapplication.name = "ffplay"\n'
     monkeypatch.setattr(tts_module.subprocess, "run", _fake_pactl(calls, text))
@@ -841,7 +841,7 @@ def test_short_phrase_is_cached_and_reused(tmp_path, monkeypatch) -> None:
 
 
 def test_short_phrase_cache_lookup_skips_synthesis(tmp_path, monkeypatch) -> None:
-    """Если сэмпл уже в библиотеке — синтез (сеть) не запускается вовсе."""
+    """Если сэмпл уже в библиотеке - синтез (сеть) не запускается вовсе."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
     cached = engine.cache_path("Погода")
     cached.parent.mkdir(parents=True, exist_ok=True)
@@ -921,7 +921,7 @@ def test_trim_cache_removes_stale_part_files(tmp_path) -> None:
 
 
 def test_should_cache_threshold() -> None:
-    """Кешируем любую непустую фразу до ``CACHE_MAX_LEN``; пустую — нет."""
+    """Кешируем любую непустую фразу до ``CACHE_MAX_LEN``; пустую - нет."""
     from radio.tts import CACHE_MAX_LEN, should_cache
 
     assert CACHE_MAX_LEN == 500
@@ -935,7 +935,7 @@ def test_should_cache_threshold() -> None:
 # --- config: play_pad_ms --------------------------------------------------
 
 def test_config_play_pad_ms_default(tmp_path) -> None:
-    """По умолчанию 1200 мс: пад — гарантия против сброса буфера PA."""
+    """По умолчанию 1200 мс: пад - гарантия против сброса буфера PA."""
     from radio.config import load_config
 
     cfg = load_config(tmp_path / "нет.yaml")
@@ -1037,7 +1037,7 @@ def test_config_sample_yaml(tmp_path) -> None:
 
 
 def test_config_sample_latency_ms_default_env_yaml(tmp_path, monkeypatch) -> None:
-    """``sample_latency_ms``: 200 по умолчанию, env и yaml (0/null — без параметра)."""
+    """``sample_latency_ms``: 200 по умолчанию, env и yaml (0/null - без параметра)."""
     from radio.config import load_config
 
     assert load_config(tmp_path / "нет.yaml").audio.sample_latency_ms == 200
@@ -1186,7 +1186,7 @@ def test_play_prepared_routes_to_play_file(tmp_path, monkeypatch) -> None:
 
 
 def test_slow_playback_logs_warning(tmp_path, monkeypatch, caplog) -> None:
-    """Медленное воспроизведение (>2 с) пишет INFO, фазы — в DEBUG."""
+    """Медленное воспроизведение (>2 с) пишет INFO, фазы - в DEBUG."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
     cached = engine.cache_path("Громкость 5")
     cached.parent.mkdir(parents=True, exist_ok=True)
@@ -1333,7 +1333,7 @@ def test_stream_file_writes_all_pcm_blocks_to_writer(tmp_path, monkeypatch) -> N
 
 
 def test_stream_file_ffmpeg_error_is_only_warning(tmp_path, monkeypatch, caplog) -> None:
-    """Ненулевой код ffmpeg не бросает исключение — одна фраза могла не выйти."""
+    """Ненулевой код ffmpeg не бросает исключение - одна фраза могла не выйти."""
     path = tmp_path / "phrase.mp3"
     path.write_bytes(b"mp3")
     process = _FfmpegProc([], code=1)
@@ -1371,7 +1371,7 @@ def test_synthesize_attempt_passes_explicit_socket_timeout(tmp_path, monkeypatch
 
 
 def test_repair_music_volume_restores_stuck_stream(tmp_path) -> None:
-    """Поток MPD на 0% (наследие ducking) — возвращаем 100%."""
+    """Поток MPD на 0% (наследие ducking) - возвращаем 100%."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
 
     class _Mixer:
@@ -1395,7 +1395,7 @@ def test_repair_music_volume_restores_stuck_stream(tmp_path) -> None:
 
 
 def test_repair_music_volume_keeps_working_stream(tmp_path) -> None:
-    """Поток уже на 100% — ничего не трогаем (лишних pactl нет)."""
+    """Поток уже на 100% - ничего не трогаем (лишних pactl нет)."""
     engine = TTS(AudioConfig(), tmp_path, NetConfig())
 
     class _Mixer:

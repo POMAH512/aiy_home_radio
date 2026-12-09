@@ -70,13 +70,13 @@ def test_pauser_pauses_and_resumes_playlist() -> None:
 
 
 def test_pauser_nested_does_not_resume_early() -> None:
-    """Вложенные объявления: пауза один раз, возврат — на последнем выходе."""
+    """Вложенные объявления: пауза один раз, возврат - на последнем выходе."""
     transport = _Transport()
     pauser = MusicPauser(transport, lambda: "playlist")
     with pauser:
         with pauser:
             assert transport.events == ["pause"]
-        # Внутреннее объявление закончилось — музыка ещё на паузе.
+        # Внутреннее объявление закончилось - музыка ещё на паузе.
         assert transport.events == ["pause"]
         assert transport.state == "pause"
     assert transport.events == ["pause", "play"]
@@ -91,7 +91,7 @@ def test_pauser_mpd_error_is_not_propagated() -> None:
 
 
 def test_pauser_resumes_even_if_pause_raises() -> None:
-    """Как прежний _with_pause: увидели play — на выходе пробуем play."""
+    """Как прежний _with_pause: увидели play - на выходе пробуем play."""
     transport = _Transport()
 
     def boom() -> None:
@@ -265,7 +265,7 @@ def test_speak_text_synthesizes_first_phrase_before_pausing() -> None:
 
     assert order[0] == ("synth", 0)  # синтез до паузы
     # Первая фраза уже играет под паузой (префетч следующей мог начаться
-    # раньше — порядок synth/play соседних фраз не важен).
+    # раньше - порядок synth/play соседних фраз не важен).
     first_play = next(item for item in order if item[0] == "play")
     assert first_play == ("play", 1)
 
@@ -421,7 +421,7 @@ def test_beep_prefers_paplay_over_aplay_and_pipeline(tmp_path, monkeypatch) -> N
 
 
 def test_beep_uses_aplay_when_paplay_missing(tmp_path, monkeypatch) -> None:
-    """Нет paplay — нативный путь через ``aplay -q`` (без ffmpeg)."""
+    """Нет paplay - нативный путь через ``aplay -q`` (без ffmpeg)."""
     captured = {}
     _patch_which(monkeypatch, {"aplay"})
     _patch_native_run(monkeypatch, captured)
@@ -438,7 +438,7 @@ def test_beep_uses_aplay_when_paplay_missing(tmp_path, monkeypatch) -> None:
 
 
 def test_beep_falls_back_to_aplay_when_paplay_fails(tmp_path, monkeypatch) -> None:
-    """paplay есть, но упал — пробуем aplay, а не сразу ffmpeg."""
+    """paplay есть, но упал - пробуем aplay, а не сразу ffmpeg."""
     captured = {}
     _patch_which(monkeypatch, {"paplay", "aplay"})
     _patch_native_run(monkeypatch, captured, returncodes={"paplay": 1})
@@ -453,7 +453,7 @@ def test_beep_falls_back_to_aplay_when_paplay_fails(tmp_path, monkeypatch) -> No
 
 
 def test_beep_pipeline_only_without_native_players(tmp_path, monkeypatch) -> None:
-    """ffmpeg|pacat — только когда нет ни paplay, ни aplay."""
+    """ffmpeg|pacat - только когда нет ни paplay, ни aplay."""
     captured = {}
     _patch_which(monkeypatch, set())
     _patch_native_run(monkeypatch, captured)
@@ -584,7 +584,7 @@ class _FakeProcess:
 
 
 def test_beep_spawns_new_pacat_process_per_press(tmp_path, monkeypatch) -> None:
-    """Каждое нажатие — свой короткий процесс: писки не копятся в очереди."""
+    """Каждое нажатие - свой короткий процесс: писки не копятся в очереди."""
     _patch_which(monkeypatch, {"pacat"})
     processes = []
     commands = []
@@ -611,7 +611,7 @@ def test_beep_spawns_new_pacat_process_per_press(tmp_path, monkeypatch) -> None:
 
 
 def _latency_of(command) -> int:
-    """Значение ``--latency-msec`` из команды ``pacat`` (0 — флага нет)."""
+    """Значение ``--latency-msec`` из команды ``pacat`` (0 - флага нет)."""
     parts = list(command)
     if "--latency-msec" not in parts:
         return 0
@@ -641,7 +641,7 @@ def test_beep_pacat_latency_is_small_by_default(tmp_path, monkeypatch) -> None:
 
 
 def test_beep_pacat_failure_falls_back_to_native(tmp_path, monkeypatch) -> None:
-    """Неудача pacat (код возврата) — пробуем нативный проигрыватель."""
+    """Неудача pacat (код возврата) - пробуем нативный проигрыватель."""
     _patch_which(monkeypatch, {"pacat", "paplay"})
     proc = _FakeProcess()
     proc.returncode = 1
@@ -899,7 +899,7 @@ def test_speak_text_streams_all_phrases_through_one_writer() -> None:
 
 
 def test_speak_text_use_stream_false_goes_per_phrase() -> None:
-    """``use_stream=False`` — пофразовый путь даже у потокового плеера.
+    """``use_stream=False`` - пофразовый путь даже у потокового плеера.
 
     Так играет приветствие: на холодном старте общий поток залипает после
     паузы между фразами, а пайплайн по фразе работает.
@@ -963,7 +963,7 @@ def test_speak_text_without_stream_support_uses_old_play_file() -> None:
 
 
 def test_speak_text_falls_back_when_stream_cannot_open(caplog) -> None:
-    """pacat не стартовал: объявление не теряем — идём пофразовым путём."""
+    """pacat не стартовал: объявление не теряем - идём пофразовым путём."""
     player = _PadPlayer()
 
     def open_writer():
@@ -1048,7 +1048,7 @@ def test_speak_text_stops_reopening_when_stream_keeps_failing(
     with caplog.at_level(logging.WARNING):
         session.speak_text(lambda phrase: f"path:{phrase}", _TEXT_TWO, 60, gap_ms=0)
 
-    # Первая фраза: попытка + повтор, дальше поток мёртв — новых не открываем.
+    # Первая фраза: попытка + повтор, дальше поток мёртв - новых не открываем.
     assert len(player.writers) == 2
     assert len(player.attempts) == 2
     assert player.played == []

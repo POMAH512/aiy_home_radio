@@ -107,7 +107,7 @@ def _controller(tmp_path, names=()):
         (music / name).write_bytes(b"x")
     ctrl.playlist = PlaylistManager(music)
     ctrl.history_path = Path(tmp_path) / "play_history.json"
-    # Сервис истории держит каталог/файл истории из конфига — переводим на temp.
+    # Сервис истории держит каталог/файл истории из конфига - переводим на temp.
     ctrl.tracklog.music_dir = music
     ctrl.tracklog.history_path = ctrl.history_path
     return ctrl
@@ -135,7 +135,7 @@ def test_play_playlist_named_moves_to_front(tmp_path) -> None:
 
 
 def test_play_playlist_empty_speaks(tmp_path, monkeypatch) -> None:
-    """Нет локальных треков в очереди — озвучиваем «Мой плейлист пуст»."""
+    """Нет локальных треков в очереди - озвучиваем «Мой плейлист пуст»."""
     ctrl = _controller(tmp_path)
     ctrl.mpd = FakeMPD(queue=[])
     spoken = []
@@ -270,7 +270,7 @@ def test_note_current_deletes_left_file(tmp_path) -> None:
     ctrl.note_current({"file": "b.ogg"})  # сменился текущий трек
 
     assert not (music / "a.ogg").exists()  # файл удалён
-    assert (music / "b.ogg").exists()  # текущий/в очереди — цел
+    assert (music / "b.ogg").exists()  # текущий/в очереди - цел
 
 
 def test_note_current_keeps_queued_file(tmp_path) -> None:
@@ -304,7 +304,7 @@ def test_poll_track_change_marks_once_per_track(tmp_path, monkeypatch) -> None:
     )
 
     ctrl.poll_track_change()
-    ctrl.poll_track_change()  # тот же трек — повторной пометки нет
+    ctrl.poll_track_change()  # тот же трек - повторной пометки нет
     assert marked == ["a.ogg"]
 
     ctrl.mpd._playing = "b.ogg"  # трек реально сменился
@@ -372,10 +372,10 @@ def test_delete_left_keeps_last_local_until_replacement(tmp_path) -> None:
     ctrl.tracklog.last_marked = "a.ogg"
 
     ctrl.tracklog.delete_left_file("a.ogg")
-    assert (ctrl.playlist.music_dir / "a.ogg").exists()  # держим — буфер был бы пуст
+    assert (ctrl.playlist.music_dir / "a.ogg").exists()  # держим - буфер был бы пуст
     assert "a.ogg" in ctrl.tracklog.pending_delete
 
-    # Появилась замена — отложенный файл можно удалить.
+    # Появилась замена - отложенный файл можно удалить.
     ctrl.mpd._queue = ["b.ogg"]
     ctrl.mpd._playing = "b.ogg"
     ctrl.flush_pending_deletes()
@@ -385,7 +385,7 @@ def test_delete_left_keeps_last_local_until_replacement(tmp_path) -> None:
 
 
 def test_delete_left_deletes_when_replacement_exists(tmp_path) -> None:
-    """Есть другой локальный трек в очереди — покинутый удаляем сразу."""
+    """Есть другой локальный трек в очереди - покинутый удаляем сразу."""
     ctrl = _controller(tmp_path, ["a.ogg", "b.ogg"])
     ctrl.config.youtubot.remove_played_files = True
     ctrl.mpd = FakeMPD(queue=["b.ogg"], playing="b.ogg")
@@ -411,7 +411,7 @@ def test_removal_plan_paused_song_minus_one_blocks_current(tmp_path) -> None:
 
 
 def test_removal_plan_allows_non_current(tmp_path) -> None:
-    """Не текущий трек (пока есть замена) — убираем."""
+    """Не текущий трек (пока есть замена) - убираем."""
     ctrl = _controller(tmp_path, ["a.ogg", "b.ogg"])
     ctrl.mpd = FakeMPD(queue=["a.ogg", "b.ogg"], playing="a.ogg")
 
@@ -422,7 +422,7 @@ def test_removal_plan_allows_non_current(tmp_path) -> None:
 
 
 def test_removal_plan_keeps_single_last_local(tmp_path) -> None:
-    """Единственный локальный трек (не текущий) не убираем — буфер не пустеет."""
+    """Единственный локальный трек (не текущий) не убираем - буфер не пустеет."""
     ctrl = _controller(tmp_path, ["a.ogg"])
     ctrl.mpd = FakeMPD(queue=["a.ogg"], playing="")
 
@@ -433,7 +433,7 @@ def test_removal_plan_keeps_single_last_local(tmp_path) -> None:
 
 
 def test_removal_plan_remove_all_keeps_one(tmp_path) -> None:
-    """Попытка убрать все локальные — минимум один остаётся."""
+    """Попытка убрать все локальные - минимум один остаётся."""
     ctrl = _controller(tmp_path, ["a.ogg", "b.ogg"])
     ctrl.mpd = FakeMPD(queue=["a.ogg", "b.ogg"], playing="")
 

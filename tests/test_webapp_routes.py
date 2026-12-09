@@ -303,7 +303,7 @@ def test_weather_reports_geo_city_coordinates_and_age(tmp_path, monkeypatch) -> 
 
 
 def test_weather_geo_disabled_uses_config_coordinates(tmp_path, monkeypatch) -> None:
-    """geo.enabled=false: город не отдаётся, координаты — из конфига."""
+    """geo.enabled=false: город не отдаётся, координаты - из конфига."""
     app, cfg = _app_cfg(tmp_path)
     cfg.geo.enabled = False
     cfg.geo.out_file = _write_geo(tmp_path / "geo.json")
@@ -357,11 +357,11 @@ def test_weather_survives_broken_or_empty_geo(
     payload = response.get_json()
     assert payload["ok"] is True
     assert payload["text"] == "Облачно"
-    # read_geo вернул None — город/точность/возраст не добавляются.
+    # read_geo вернул None - город/точность/возраст не добавляются.
     assert "city" not in payload
     assert "accuracy_m" not in payload
     assert "age_s" not in payload
-    # Запасной источник координат — weather.latitude/longitude.
+    # Запасной источник координат - weather.latitude/longitude.
     assert payload["coordinates"] == {"lat": 55.75, "lon": 37.62}
 
 

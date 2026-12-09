@@ -2,7 +2,7 @@
 
 На voiceHAT после ``module-suspend-on-idle`` первый ``pacat`` встаёт на
 записи, и объявление повторяет фразу (слышно дважды). Перед запуском потока
-отправляем ``pactl suspend-sink <sink> 0`` — проверено на устройстве.
+отправляем ``pactl suspend-sink <sink> 0`` - проверено на устройстве.
 """
 
 from __future__ import annotations

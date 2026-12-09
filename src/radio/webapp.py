@@ -62,7 +62,7 @@ from .yt_fetcher import YtFetcher
 log = logging.getLogger(__name__)
 
 #: Сколько секунд ждать освобождения MPD-замка на управляющих запросах
-#: (next/pause/play). Дольше — отвечаем «занято», чтобы запрос не «висел».
+#: (next/pause/play). Дольше - отвечаем «занято», чтобы запрос не «висел».
 CONTROL_LOCK_TIMEOUT = 2.0
 
 #: Префиксы потоковых (радио) записей очереди.
@@ -90,7 +90,7 @@ def create_app(config: Optional[Config] = None) -> Flask:
     cfg.paths.ensure_dirs()
     # Каталог станций читаем ДО создания контроллера: RadioController берёт
     # первую станцию из уже загруженного списка. Сбой/отсутствие файла не
-    # критичны — станции останутся встроенными (см. stations.load).
+    # критичны - станции останутся встроенными (см. stations.load).
     station_catalog.load(cfg.paths.stations_file)
 
     app = Flask(__name__)
@@ -109,7 +109,7 @@ def create_app(config: Optional[Config] = None) -> Flask:
     app.extensions["asset_version"] = _asset_version(app)
     # Долгоживущий фоновый поток: добор очереди + автопродление каждые poll_interval.
     sync_worker.start()
-    # Владелец потока: Flask не даёт штатного shutdown-hook — гасим при выходе.
+    # Владелец потока: Flask не даёт штатного shutdown-hook - гасим при выходе.
     atexit.register(sync_worker.stop)
 
     _register_pages(app, controller, cfg)
@@ -254,9 +254,9 @@ def _order_play_pos(
 ) -> Optional[int]:
     """Позиция записи очереди для тапа по «Моему плейлисту».
 
-    Приоритет — точный ``id`` (путь/имя файла из строки списка): тап не зависит
-    от позиционного индекса и от хвоста волны. Если ``id`` не задан/не найден —
-    откат к ``index`` (совместимость со старым клиентом). ``None`` — трек не найден.
+    Приоритет - точный ``id`` (путь/имя файла из строки списка): тап не зависит
+    от позиционного индекса и от хвоста волны. Если ``id`` не задан/не найден -
+    откат к ``index`` (совместимость со старым клиентом). ``None`` - трек не найден.
     """
     ident = payload.get("id")
     if ident is not None and str(ident):
@@ -411,7 +411,7 @@ def _register_api_system(
     app: Flask, controller: RadioController, cfg: Config
 ) -> None:
     """Состояние плеера, каталог станций, источник и объявления."""
-    # autoplay уже создан в create_app до регистрации маршрутов — берём тот же объект.
+    # autoplay уже создан в create_app до регистрации маршрутов - берём тот же объект.
     autoplay = app.extensions["autoplay"]
 
     # --- состояние --------------------------------------------------------
@@ -420,7 +420,7 @@ def _register_api_system(
     def api_boot() -> Any:
         """Отчёт инициализации при загрузке (data/logs/init_report.json).
 
-        Только чтение: файл пишет ``radio.init``. Если отчёта нет —
+        Только чтение: файл пишет ``radio.init``. Если отчёта нет -
         ``{"ok": true, "report": null}``.
         """
         path = Path(cfg.paths.log_dir) / "init_report.json"
@@ -520,13 +520,13 @@ def _register_api_system(
     def api_audio() -> Any:
         """Диагностика цепочки громкости.
 
-        Ручка одна — громкость MPD (её пишут кнопка и ``POST /api/volume``).
-        ``stream_volume`` — громкость потока MPD в PulseAudio: её владелец —
+        Ручка одна - громкость MPD (её пишут кнопка и ``POST /api/volume``).
+        ``stream_volume`` - громкость потока MPD в PulseAudio: её владелец -
         ducking (временно, на время объявления) плюс ремонт 0→100. Если
-        ``volume`` > 0, а ``stream_volume`` == 0 — музыка играет «в тишину»;
+        ``volume`` > 0, а ``stream_volume`` == 0 - музыка играет «в тишину»;
         именно этот случай дал баг 22.10.2026 (f3de414).
 
-        Отдельный эндпоинт, а не поле в ``/api/status``: ``pactl`` — это
+        Отдельный эндпоинт, а не поле в ``/api/status``: ``pactl`` - это
         subprocess, в опросе статуса он лишний.
         """
         try:
@@ -541,7 +541,7 @@ def _register_api_system(
                 index = tts.find_sink_input()
                 if index is not None:
                     stream_volume = tts.get_sink_input_volume(index)
-            except Exception:  # noqa: BLE001 - нет pactl/потока — это ответ
+            except Exception:  # noqa: BLE001 - нет pactl/потока - это ответ
                 stream_volume = None
         return _ok(
             volume=volume,
@@ -574,7 +574,7 @@ def _register_api_playback(
     app: Flask, controller: RadioController
 ) -> None:
     """Воспроизведение: play/pause/stop/next/prev/volume."""
-    # cfg нужен для флага user_paused — берём тот же объект, что и create_app.
+    # cfg нужен для флага user_paused - берём тот же объект, что и create_app.
     cfg = app.extensions["radio_config"]
 
     # --- воспроизведение --------------------------------------------------
@@ -585,7 +585,7 @@ def _register_api_playback(
         source = payload.get("source")
 
         if source == "orders":
-            # Тап по УЖЕ играющему треку — полный no-op: не трогаем MPD и не
+            # Тап по УЖЕ играющему треку - полный no-op: не трогаем MPD и не
             # запускаем перестановку/удаление (иначе трек считается покинутым).
             if _is_current_track_request(controller, payload):
                 return _ok()
@@ -611,7 +611,7 @@ def _register_api_playback(
             _set_user_paused(cfg, False)
             return _ok()
 
-        # Без источника — продолжить воспроизведение.
+        # Без источника - продолжить воспроизведение.
         try:
             with controller.mpd.locked(timeout=CONTROL_LOCK_TIMEOUT):
                 controller.mpd.play()
@@ -677,7 +677,7 @@ def _register_api_orders(
     app: Flask, controller: RadioController, cfg: Config
 ) -> None:
     """«Мой плейлист»: живая очередь, заказ и удаление треков."""
-    # wave_state уже создан в create_app — берём тот же объект из расширений.
+    # wave_state уже создан в create_app - берём тот же объект из расширений.
     wave_state = app.extensions["playlist_wave"]
 
     # --- «Мой плейлист» (заказы) ------------------------------------------
@@ -692,7 +692,7 @@ def _register_api_orders(
             log.warning("Не удалось прочитать очередь: %s", exc)
             return _ok(items=[], pending=False, error=str(exc))
 
-        # Последний локальный трек в буфере не убираем (иначе — тишина).
+        # Последний локальный трек в буфере не убираем (иначе - тишина).
         only_local = len(entries) <= 1
         items: List[Dict[str, Any]] = []
         for entry in entries:
@@ -746,7 +746,7 @@ def _register_api_orders(
         # Пока волна грузится (pending или висит request.txt), заказ НЕ отправляем
         # сразу: clear_pending() подрезал бы живую очередь, а запись request.txt
         # потерялась бы (сервер снесёт её вместе с текущей волной). Вместо 409
-        # ПРИНИМАЕМ заказ и откладываем — воркер отправит его, когда канал
+        # ПРИНИМАЕМ заказ и откладываем - воркер отправит его, когда канал
         # освободится (flush_pending_orders).
         fetcher = YtFetcher(cfg.youtubot, cfg.net)
         try:
@@ -756,7 +756,7 @@ def _register_api_orders(
                     _ok(
                         deferred=True,
                         queued=[],
-                        message="Заказ принят — отправим после загрузки волны",
+                        message="Заказ принят - отправим после загрузки волны",
                         pending=pending_len,
                     ),
                     202,
@@ -791,7 +791,7 @@ def _register_api_orders(
         removed = 0
         try:
             with controller.mpd.locked():
-                # С конца — чтобы удаление не сдвигало ещё не обработанные позиции.
+                # С конца - чтобы удаление не сдвигало ещё не обработанные позиции.
                 for pos in sorted(plan["positions"], reverse=True):
                     controller.mpd.delete_pos(pos)
                     removed += 1
@@ -801,7 +801,7 @@ def _register_api_orders(
 
         if removed == 0:
             if plan["current_hit"]:
-                message = "Играет сейчас — убрать нельзя"
+                message = "Играет сейчас - убрать нельзя"
             elif plan["kept"]:
                 message = "Нельзя убрать последний трек буфера"
             else:
@@ -886,7 +886,7 @@ def _register_api_media(
 
 
 def _register_api_errors(app: Flask) -> None:
-    """404: JSON для ``/api/``, HTML-страница — для остальных путей."""
+    """404: JSON для ``/api/``, HTML-страница - для остальных путей."""
 
     @app.errorhandler(RequestEntityTooLarge)
     def too_large(_error_obj) -> Any:
@@ -909,7 +909,7 @@ def main() -> None:
     logsetup.setup_logging(cfg, "webapp")
     app = create_app(cfg)
     # Геоданные: одна попытка при старте, затем повторы до первого успеха.
-    # Поток живёт в radio-web, потому что radio-init — oneshot и уже завершён.
+    # Поток живёт в radio-web, потому что radio-init - oneshot и уже завершён.
     geo_refresher = GeoRefresher(cfg)
     geo_refresher.start()
     atexit.register(geo_refresher.stop)

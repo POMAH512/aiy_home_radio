@@ -59,7 +59,7 @@ class LockLogMPD:
 
 
 def test_skip_playlist_is_atomic(tmp_path) -> None:
-    """current → next → current → delete_file — внутри ОДНОЙ секции ``locked``."""
+    """current → next → current → delete_file - внутри ОДНОЙ секции ``locked``."""
     ctrl = RadioController(Config())
     ctrl.mpd = LockLogMPD(["a.ogg", "b.ogg", "c.ogg"], "a.ogg")
     ctrl.source = SOURCE_PLAYLIST
@@ -74,7 +74,7 @@ def test_skip_playlist_is_atomic(tmp_path) -> None:
     assert [Path(f).name for f in ctrl.mpd._queue] == ["b.ogg", "c.ogg"]
 
 
-# --- 2. add_local: update/wait_update — БЕЗ удержания замка ---------------
+# --- 2. add_local: update/wait_update - БЕЗ удержания замка ---------------
 
 class AddFailMPD:
     """Первая ``add`` падает (база устарела); пишем глубину замка у update/wait."""
@@ -118,12 +118,12 @@ def test_add_local_updates_db_outside_lock(tmp_path) -> None:
     assert ctrl.add_local("x.ogg") is True
 
     assert mpd.log == [("update", 0), ("wait_update", 0)]  # глубина замка 0
-    assert mpd.add_calls == 2  # 1-я попытка (в замке) провалилась, 2-я — успех
+    assert mpd.add_calls == 2  # 1-я попытка (в замке) провалилась, 2-я - успех
     assert mpd._queue == ["x.ogg"]
 
 
 def test_add_local_no_db_update_when_add_ok(tmp_path) -> None:
-    """Если ``add`` прошёл сразу — база MPD не обновляется."""
+    """Если ``add`` прошёл сразу - база MPD не обновляется."""
 
     class OkMPD(AddFailMPD):
         def add(self, name):

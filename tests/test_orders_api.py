@@ -133,7 +133,7 @@ def _local_items(payload):
 # --- removable-флаг -------------------------------------------------------
 
 def test_removable_flag_paused_song_minus_one(tmp_path) -> None:
-    """Текущий (по currentsong) не съёмный, остальные — съёмные, при song == -1."""
+    """Текущий (по currentsong) не съёмный, остальные - съёмные, при song == -1."""
     app, controller = _app(tmp_path)
     controller.mpd = FakeMPD(queue=["A.ogg", "B.ogg"], playing="A.ogg")
 
@@ -145,7 +145,7 @@ def test_removable_flag_paused_song_minus_one(tmp_path) -> None:
 
 
 def test_removable_flag_single_local_not_removable(tmp_path) -> None:
-    """Единственный локальный трек — не съёмный (буфер не должен опустеть)."""
+    """Единственный локальный трек - не съёмный (буфер не должен опустеть)."""
     app, controller = _app(tmp_path)
     controller.mpd = FakeMPD(queue=["only.ogg"], playing="only.ogg")
 
@@ -165,7 +165,7 @@ def test_remove_current_track_blocked(tmp_path) -> None:
     resp = app.test_client().post("/api/orders/remove", json={"items": ["A.ogg"]})
 
     assert resp.status_code == 400
-    assert resp.get_json()["error"] == "Играет сейчас — убрать нельзя"
+    assert resp.get_json()["error"] == "Играет сейчас - убрать нельзя"
     assert controller.mpd._queue == ["A.ogg", "B.ogg"]
 
 
@@ -183,7 +183,7 @@ def test_remove_non_current_track_allowed(tmp_path) -> None:
 
 
 def test_remove_last_local_blocked(tmp_path) -> None:
-    """Единственный локальный трек не убираем — иначе буфер опустеет."""
+    """Единственный локальный трек не убираем - иначе буфер опустеет."""
     app, controller = _app(tmp_path)
     controller.mpd = FakeMPD(queue=["only.ogg"], playing="")
 
@@ -195,7 +195,7 @@ def test_remove_last_local_blocked(tmp_path) -> None:
 
 
 def test_remove_all_locals_keeps_one(tmp_path) -> None:
-    """Попытка убрать все локальные треки — минимум один остаётся в очереди."""
+    """Попытка убрать все локальные треки - минимум один остаётся в очереди."""
     app, controller = _app(tmp_path)
     controller.mpd = FakeMPD(queue=["A.ogg", "B.ogg"], playing="")
 
@@ -250,7 +250,7 @@ def test_play_orders_by_id_beats_index(tmp_path) -> None:
     app, controller = _app(tmp_path)
     controller.mpd = FakeMPD(queue=["A.ogg", "B.ogg", "C.ogg"], playing="A.ogg")
 
-    # index=0 указывает на A, но id=C — должен играть именно C.
+    # index=0 указывает на A, но id=C - должен играть именно C.
     resp = app.test_client().post(
         "/api/play", json={"source": "orders", "index": 0, "id": "C.ogg"}
     )
@@ -273,7 +273,7 @@ def test_play_orders_by_index_fallback(tmp_path) -> None:
 
 
 def test_play_orders_unknown_id_not_found_and_untouched(tmp_path) -> None:
-    """Неизвестный ``id`` (напр. хвост волны) — «Трек не найден», очередь цела."""
+    """Неизвестный ``id`` (напр. хвост волны) - «Трек не найден», очередь цела."""
     app, controller = _app(tmp_path)
     controller.mpd = FakeMPD(queue=["A.ogg", "B.ogg"], playing="A.ogg")
 
@@ -419,13 +419,13 @@ def test_deferred_order_flushed_when_channel_free(tmp_path, monkeypatch) -> None
     (cfg.paths.music_dir / "Order Me.ogg").write_bytes(b"audio")
     wave = app.extensions["playlist_wave"]
 
-    # Канал занят — заказ принят и отложен.
+    # Канал занят - заказ принят и отложен.
     wave.set_pending(True, ttl=600)
     resp = app.test_client().post("/api/order", json={"query": "Order Me"})
     assert resp.status_code == 202
     assert order_module.load_pending_orders(cfg.paths.data_dir)
 
-    # Канал свободен — воркер отправляет отложенное.
+    # Канал свободен - воркер отправляет отложенное.
     wave.set_pending(False)
     stub = _patch_fetcher(monkeypatch)
     result = order_module.flush_pending_orders(cfg, controller, wave, stub)

@@ -14,7 +14,7 @@ spec.loader.exec_module(hil)
 
 
 MPC_PLAYING = (
-    "XELYN - DJ Дождик — Почему же (Xelyn Remix)\n"
+    "XELYN - DJ Дождик - Почему же (Xelyn Remix)\n"
     "[playing] #1/3   0:45/4:39 (16%)\n"
     "volume: 40%   repeat: off   random: off   single: off   consume: on\n"
 )
@@ -84,7 +84,7 @@ def test_parse_mpd_stream_reads_index_and_volume() -> None:
 
 
 def test_parse_mpd_stream_none_when_music_not_playing() -> None:
-    """Пустой список sink-inputs — потока MPD нет."""
+    """Пустой список sink-inputs - потока MPD нет."""
     assert hil.parse_mpd_stream("") is None
 
 
@@ -97,7 +97,7 @@ def test_parse_mpc_status() -> None:
 
 
 def test_collect_flags_stream_at_zero(tmp_path, monkeypatch) -> None:
-    """Главная регрессия: поток 0% при mpc 40% — отчёт не ok."""
+    """Главная регрессия: поток 0% при mpc 40% - отчёт не ok."""
     _prepare(tmp_path, monkeypatch)
     report = hil.collect(_runner(STREAM_SILENT))
     assert report["ok"] is False
@@ -117,7 +117,7 @@ def test_collect_ok_when_chain_healthy(tmp_path, monkeypatch) -> None:
 
 
 def test_collect_reports_missing_amp(tmp_path, monkeypatch) -> None:
-    """Усилитель выключен — проверка amp падает, остальное не мешает."""
+    """Усилитель выключен - проверка amp падает, остальное не мешает."""
     _prepare(tmp_path, monkeypatch)
 
     def run(args, timeout=10.0, env=None):

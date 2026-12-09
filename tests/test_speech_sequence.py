@@ -156,7 +156,7 @@ def test_sequence_first_phrase_failure_is_raised() -> None:
 
 
 def test_sequence_failure_keeps_cause_and_index(caplog) -> None:
-    """Третья фраза падает — в логе номер 3/4, исключение исходное."""
+    """Третья фраза падает - в логе номер 3/4, исключение исходное."""
     played: list = []
 
     def synthesize(text: str) -> str:
@@ -200,7 +200,7 @@ def test_sequence_play_failure_does_not_stop_announcement(caplog) -> None:
 
 
 def test_sequence_empty_phrases_do_nothing() -> None:
-    """Пустой список фраз — ни синтеза, ни проигрывания."""
+    """Пустой список фраз - ни синтеза, ни проигрывания."""
     called: list = []
     run_sequence([], called.append, called.append)
     assert called == []

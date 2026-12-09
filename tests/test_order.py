@@ -206,7 +206,7 @@ def test_sync_tick_caps_downloads_per_tick(tmp_path, monkeypatch) -> None:
     assert wave.read()[2] == 2
     assert wave.remaining() == ["C", "D", "E"]
 
-    # Следующий такт продолжает с курсора — ещё порция, и т.д.
+    # Следующий такт продолжает с курсора - ещё порция, и т.д.
     second = sync_tick(cfg, wave, fetcher, max_files=2)
     assert second["added"] == ["C.ogg", "D.ogg"]
     assert wave.remaining() == ["E"]
@@ -239,7 +239,7 @@ def test_library_grows_across_waves(tmp_path) -> None:
 
 
 def test_wave_tail_is_remaining(tmp_path) -> None:
-    """Хвост волны — незабранные пункты (что ещё не приехало)."""
+    """Хвост волны - незабранные пункты (что ещё не приехало)."""
     cfg = make_config(tmp_path)
     wave = WaveState(tmp_path / "ws.json")
     fetcher = StubFetcher(manifest="A\nB\nC", server_files=["A.ogg", "B.ogg"])
@@ -342,7 +342,7 @@ def test_wave_payload_hides_titles_without_files(tmp_path) -> None:
     """Пункты-обещания без файла (на сервере только .jpg) в хвост не попадают."""
     cfg = make_config(tmp_path)
     wave = WaveState(tmp_path / "ws.json")
-    # В канале сервера лежит только превью .jpg — аудиофайлов нет.
+    # В канале сервера лежит только превью .jpg - аудиофайлов нет.
     fetcher = StubFetcher(
         manifest="Alpha\nBeta", server_files=["Alpha.jpg"], request_present=False
     )
@@ -379,7 +379,7 @@ def test_wave_payload_disk_first_and_dedup(tmp_path) -> None:
         {"title": "On Disk", "source": "disk"},
         {"title": "Server Only", "source": "server"},
     ]
-    # Диск-трек уже в очереди — остаётся только серверный пункт.
+    # Диск-трек уже в очереди - остаётся только серверный пункт.
     assert wave_payload(cfg, wave, queue_names=["On Disk.ogg"]) == [
         {"title": "Server Only", "source": "server"}
     ]
@@ -402,7 +402,7 @@ def test_titles_with_local_names_uses_hint(tmp_path) -> None:
 
 
 def test_titles_with_local_names_missing_file_keeps_title(tmp_path) -> None:
-    """Файла по подсказке нет — оставляем имя из манифеста (пункт пропустится)."""
+    """Файла по подсказке нет - оставляем имя из манифеста (пункт пропустится)."""
     titles = ["Grigory Leps - Waterfall"]
 
     assert titles_with_local_names(
@@ -421,7 +421,7 @@ def test_playable_tail_counts_only_resolvable(tmp_path) -> None:
 
     tail = playable_tail(wave, ["Alpha.ogg"], local_audio_names(music))
 
-    # Alpha — с сервера, Beta — с диска; Gamma — обещание без файла (не считается).
+    # Alpha - с сервера, Beta - с диска; Gamma - обещание без файла (не считается).
     assert tail == ["Alpha", "Beta"]
 
 
@@ -437,13 +437,13 @@ def test_playable_tail_respects_cursor(tmp_path) -> None:
 # --- known.txt (вся библиотека) -------------------------------------------
 
 def test_disk_known_titles_matches_local_files(tmp_path) -> None:
-    """``disk_known_titles`` — нормализованные имена аудио, лежащих на диске."""
+    """``disk_known_titles`` - нормализованные имена аудио, лежащих на диске."""
     cfg = make_config(tmp_path)
     music = Path(cfg.paths.music_dir)
     music.mkdir(parents=True, exist_ok=True)
     (music / "Kino - Gruppa Krovi (Official Video).ogg").write_bytes(b"x")
     (music / "Dolphin - Vesna.ogg").write_bytes(b"x")
-    (music / "cover.jpg").write_bytes(b"x")  # не аудио — игнорируется
+    (music / "cover.jpg").write_bytes(b"x")  # не аудио - игнорируется
 
     assert sorted(disk_known_titles(music)) == ["dolphin vesna", "kino gruppa krovi"]
 
@@ -452,7 +452,7 @@ def test_place_order_pushes_v2_known_before_request(tmp_path) -> None:
     """Перед ``request.txt`` сервер получает снимок диска v2 (маркер ``#v2``).
 
     Регресс 10.11.2026: заказ выкладывал ``known.txt`` БЕЗ маркера (список
-    очереди), сервер отвечал манифестом v1 — дедуп по ``video_id`` при заказах
+    очереди), сервер отвечал манифестом v1 - дедуп по ``video_id`` при заказах
     не работал.
     """
     cfg = make_config(tmp_path)
@@ -521,7 +521,7 @@ def test_stuck_spinner_cleared_by_new_manifest(tmp_path) -> None:
 
 
 def test_stuck_spinner_cleared_when_request_gone(tmp_path) -> None:
-    """(c) Исчез request.txt — снимаем pending (даже при пустом манифесте)."""
+    """(c) Исчез request.txt - снимаем pending (даже при пустом манифесте)."""
     cfg = make_config(tmp_path)
     wave = WaveState(tmp_path / "ws.json")
     wave.set_pending(True, ttl=1000.0)

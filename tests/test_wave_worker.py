@@ -81,7 +81,7 @@ def test_kick_is_non_blocking_and_single_instance(monkeypatch) -> None:
     assert started.wait(timeout=2)
     assert not release.is_set()
 
-    second = worker.kick()  # такт уже идёт — второй не стартует
+    second = worker.kick()  # такт уже идёт - второй не стартует
     assert second["running"] is True
     assert calls["factory"] == 1
 
@@ -141,8 +141,8 @@ def test_schedule_tick_polls_track_change_before_top_up(monkeypatch) -> None:
         fetcher_factory=RecordingFetcher,
         tick_fn=tick_fn,
     )
-    worker._schedule_once()  # история — в такте расписания
-    worker._network_once()  # сетевой такт — только добор
+    worker._schedule_once()  # история - в такте расписания
+    worker._network_once()  # сетевой такт - только добор
     assert order == ["poll", "top_up"]
     assert worker.snapshot()["running"] is False
 
@@ -167,7 +167,7 @@ def test_worker_swallows_errors(monkeypatch) -> None:
 
 
 def test_disabled_worker_does_not_start(monkeypatch) -> None:
-    """При ``autoplay.enabled=false`` поток не стартует, ``kick`` — no-op."""
+    """При ``autoplay.enabled=false`` поток не стартует, ``kick`` - no-op."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     worker = WaveSyncWorker(
         _cfg(enabled=False), FakeWave(), object(),
@@ -231,7 +231,7 @@ def test_worker_ensures_amp_when_playing(monkeypatch) -> None:
 
 
 def test_worker_skips_amp_when_not_playing(monkeypatch) -> None:
-    """Если MPD не играет — усилитель не трогаем (без subprocess)."""
+    """Если MPD не играет - усилитель не трогаем (без subprocess)."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     calls = []
 
@@ -363,7 +363,7 @@ def test_tick_dispatches_holiday(monkeypatch, tmp_path) -> None:
 
 
 def test_tick_skips_empty_text(monkeypatch, tmp_path) -> None:
-    """Пустой текст объявления (погода/праздник) — пропуск, без озвучки."""
+    """Пустой текст объявления (погода/праздник) - пропуск, без озвучки."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "")
     monkeypatch.setattr(ww, "get_holiday_text", lambda h, b: "")
@@ -395,7 +395,7 @@ def test_tick_dispatches_sample(monkeypatch, tmp_path) -> None:
 
 
 def test_work_groups_are_independent(monkeypatch, tmp_path) -> None:
-    """Работы разведены: расписание, сеть, усилитель, consume — свои такты."""
+    """Работы разведены: расписание, сеть, усилитель, consume - свои такты."""
     monkeypatch.setattr(ww, "_renice", lambda *_a, **_k: None)
     monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
     order = []
@@ -433,7 +433,7 @@ def test_work_groups_are_independent(monkeypatch, tmp_path) -> None:
 
 
 def test_failed_playback_retried_within_window_only(monkeypatch, tmp_path) -> None:
-    """Сбой speak не ставит флаг: в окне повтор, вне окна — уже нет."""
+    """Сбой speak не ставит флаг: в окне повтор, вне окна - уже нет."""
     monkeypatch.setattr(ww, "get_weather_text", lambda cfg: "Погода")
     queue = RecordingController()
     calls = []
@@ -453,11 +453,11 @@ def test_failed_playback_retried_within_window_only(monkeypatch, tmp_path) -> No
     worker._dispatch_schedule()  # сбой: очередь пуста, отметки нет
     assert queue.spoken == []
 
-    scheduler.now = datetime(2026, 10, 17, 8, 6, 0)  # внутри окна — повтор
+    scheduler.now = datetime(2026, 10, 17, 8, 6, 0)  # внутри окна - повтор
     worker._dispatch_schedule()
     assert queue.spoken == ["Погода"]
 
-    scheduler.now = datetime(2026, 10, 17, 8, 40, 0)  # вне окна — не повторяем
+    scheduler.now = datetime(2026, 10, 17, 8, 40, 0)  # вне окна - не повторяем
     worker._dispatch_schedule()
     assert queue.spoken == ["Погода"]
     assert len(calls) == 2
@@ -473,16 +473,16 @@ def test_entry_fires_at_most_once_per_day(monkeypatch, tmp_path) -> None:
     worker = _sched_worker(_sched_cfg(tmp_path), queue, scheduler=scheduler)
 
     worker._dispatch_schedule()
-    worker._dispatch_schedule()  # тот же день — повторно не срабатывает
+    worker._dispatch_schedule()  # тот же день - повторно не срабатывает
     assert queue.spoken == ["Погода"]
 
-    scheduler.now = datetime(2026, 10, 18, 8, 0, 0)  # следующий день — снова можно
+    scheduler.now = datetime(2026, 10, 18, 8, 0, 0)  # следующий день - снова можно
     worker._dispatch_schedule()
     assert queue.spoken == ["Погода", "Погода"]
 
 
 def test_missing_schedule_file_is_noop(tmp_path) -> None:
-    """Нет файла расписания — диспетчер молча ничего не делает."""
+    """Нет файла расписания - диспетчер молча ничего не делает."""
     queue = RecordingController()
     worker = _sched_worker(
         _sched_cfg(tmp_path), queue, schedule_path=tmp_path / "absent.txt"
@@ -493,7 +493,7 @@ def test_missing_schedule_file_is_noop(tmp_path) -> None:
 
 
 def test_empty_schedule_file_is_noop(tmp_path) -> None:
-    """Пустой файл расписания — событий нет, диспетчер не падает."""
+    """Пустой файл расписания - событий нет, диспетчер не падает."""
     path = tmp_path / "schedule.txt"
     path.write_text("", encoding="utf-8")
     queue = RecordingController()
@@ -513,7 +513,7 @@ def test_schedule_reparsed_when_file_changes(tmp_path) -> None:
     worker = _sched_worker(cfg, queue)  # без инъекции -> берёт cfg.paths.schedule_file
 
     first = worker._get_scheduler()
-    assert worker._get_scheduler() is first  # без изменений — тот же объект
+    assert worker._get_scheduler() is first  # без изменений - тот же объект
 
     path.write_text("08:00\nweather\n09:00\nxvatit.mp3\n", encoding="utf-8")
     second = worker._get_scheduler()
@@ -878,7 +878,7 @@ def _spy_worker(queue, wave=None, *, cfg=None, autoplay=None):
 
 
 def test_idle_tick_does_not_touch_server(monkeypatch, tmp_path) -> None:
-    """Очередь полна, волна не грузится — ни одного SSH-подключения.
+    """Очередь полна, волна не грузится - ни одного SSH-подключения.
 
     Раньше каждый такт (10 с на устройстве) открывал SFTP-сессию круглосуточно:
     300+ входов в час впустую. Autoplay при этом продолжает работать локально
@@ -898,7 +898,7 @@ def test_idle_tick_does_not_touch_server(monkeypatch, tmp_path) -> None:
 
 
 def test_tick_runs_when_queue_below_target(monkeypatch, tmp_path) -> None:
-    """Очередь опустела — такт идёт в сеть за добором."""
+    """Очередь опустела - такт идёт в сеть за добором."""
     monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
     worker, calls = _spy_worker(_Queue(1), cfg=_cfg_paths(tmp_path))
     worker._first_network_tick = False
@@ -909,7 +909,7 @@ def test_tick_runs_when_queue_below_target(monkeypatch, tmp_path) -> None:
 
 
 def test_tick_runs_while_wave_pending(monkeypatch, tmp_path) -> None:
-    """Волна заказана и грузится — опрашиваем сервер, даже если очередь полна."""
+    """Волна заказана и грузится - опрашиваем сервер, даже если очередь полна."""
     monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
     worker, calls = _spy_worker(
         _Queue(3), wave=FakeWave(True), cfg=_cfg_paths(tmp_path)
@@ -922,7 +922,7 @@ def test_tick_runs_while_wave_pending(monkeypatch, tmp_path) -> None:
 
 
 def test_tick_runs_with_deferred_order(monkeypatch, tmp_path) -> None:
-    """Есть отложенный заказ — его надо отправить, значит сеть нужна."""
+    """Есть отложенный заказ - его надо отправить, значит сеть нужна."""
     monkeypatch.setattr(
         ww, "load_pending_orders", lambda *a, **k: [{"query": "X", "ts": 0.0}]
     )
@@ -935,14 +935,14 @@ def test_tick_runs_with_deferred_order(monkeypatch, tmp_path) -> None:
 
 
 def test_first_tick_always_hits_server(monkeypatch, tmp_path) -> None:
-    """Первый такт после старта — всегда с сетью (known.txt + остатки)."""
+    """Первый такт после старта - всегда с сетью (known.txt + остатки)."""
     monkeypatch.setattr(ww, "load_pending_orders", lambda *a, **k: [])
     worker, calls = _spy_worker(_Queue(3), cfg=_cfg_paths(tmp_path))
 
     worker._network_once()  # первый: сеть нужна
     assert calls["tick"] == 1
 
-    worker._network_once()  # второй: очередь полна, запросов нет — пропуск
+    worker._network_once()  # второй: очередь полна, запросов нет - пропуск
     assert calls["tick"] == 1
 
 
@@ -967,7 +967,7 @@ def test_network_interval_backs_off_while_pending() -> None:
 
 
 def test_network_interval_resets_after_wave() -> None:
-    """Волна пришла (или ожидания нет) — спокойный период."""
+    """Волна пришла (или ожидания нет) - спокойный период."""
     wave = FakeWave(True)
     busy = WaveSyncWorker(_cfg(poll_interval=10.0), wave, _Queue(0))
     busy._pending_since = time.monotonic() - 90.0
@@ -977,7 +977,7 @@ def test_network_interval_resets_after_wave() -> None:
 
 
 class _WaveStub:
-    """Волна с подписью/пунктами — для проверки лога прихода манифеста."""
+    """Волна с подписью/пунктами - для проверки лога прихода манифеста."""
 
     def __init__(self, sig="s1", titles=(), available=(), pending=False) -> None:
         self.sig = sig

@@ -45,7 +45,7 @@ def test_missing_and_corrupt_history(tmp_path) -> None:
 
 
 def test_evict_noop_under_limit(tmp_path) -> None:
-    """Пока файлов <= buffer_size — ничего не вытесняется."""
+    """Пока файлов <= buffer_size - ничего не вытесняется."""
     directory = tmp_path / "music"
     _touch(directory, "a.ogg")
     assert library.evict_to_fit(directory, 5, {}) == []
@@ -73,7 +73,7 @@ def test_evict_lru_by_history(tmp_path) -> None:
 
 
 def test_evict_uses_mtime_without_history(tmp_path) -> None:
-    """Без истории ключ вытеснения — время изменения файла."""
+    """Без истории ключ вытеснения - время изменения файла."""
     directory = tmp_path / "music"
     _touch(directory, "old.ogg", mtime=1000.0)
     _touch(directory, "new.ogg", mtime=2000.0)
@@ -84,7 +84,7 @@ def test_evict_uses_mtime_without_history(tmp_path) -> None:
 
 
 def test_never_played_recent_not_evicted(tmp_path) -> None:
-    """Свежий (по mtime) трек без истории выживает, старый игранный — нет."""
+    """Свежий (по mtime) трек без истории выживает, старый игранный - нет."""
     directory = tmp_path / "music"
     _touch(directory, "played.ogg", mtime=5000.0)
     _touch(directory, "fresh.ogg", mtime=4000.0)
@@ -98,7 +98,7 @@ def test_never_played_recent_not_evicted(tmp_path) -> None:
 # --- персистентный «известный» список (known.json) -----------------------
 
 def test_known_roundtrip_and_dedupe(tmp_path) -> None:
-    """«Известные» названия сохраняются, дубликаты и сортировка — как надо."""
+    """«Известные» названия сохраняются, дубликаты и сортировка - как надо."""
     path = library.known_path(tmp_path)
     assert library.load_known(path) == []
 

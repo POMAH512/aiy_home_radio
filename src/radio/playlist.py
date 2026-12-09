@@ -152,7 +152,7 @@ class PlaylistManager:
             raise PlaylistError(f"Не удалось удалить {name}: {exc}") from exc
 
     def as_mpd_paths(self, names: Optional[Iterable[str]] = None) -> List[str]:
-        """Пути треков для MPD (при необходимости — только выбранные)."""
+        """Пути треков для MPD (при необходимости - только выбранные)."""
         if names is None:
             return [str(path) for path in self.list_tracks()]
         return [str(self._safe_path(name)) for name in names]

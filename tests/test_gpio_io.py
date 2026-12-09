@@ -253,7 +253,7 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
 def test_gesture_controller_never_touches_mpd_directly() -> None:
     """Кнопка работает через порт: прямого доступа к ``controller.mpd`` нет."""
     controller = FakeController()
-    del controller.mpd  # любое обращение к .mpd — AttributeError
+    del controller.mpd  # любое обращение к .mpd - AttributeError
     gesture = _gesture(controller)
     gesture._click_count = 1
 
@@ -263,7 +263,7 @@ def test_gesture_controller_never_touches_mpd_directly() -> None:
 
 
 def test_gesture_table_layout() -> None:
-    """1 — следующий, 2 — пауза/играть, 3 — громкость ВВЕРХ, 4 — ВНИЗ."""
+    """1 - следующий, 2 - пауза/играть, 3 - громкость ВВЕРХ, 4 - ВНИЗ."""
     assert GESTURES == {
         1: "next",
         2: "play_pause",
@@ -310,7 +310,7 @@ def test_click_two_is_play_pause() -> None:
 
 @pytest.mark.parametrize("clicks, delta", [(3, 5), (4, -5)])
 def test_click_three_four_change_volume_and_speak(clicks, delta) -> None:
-    """3 клика — громкость ВВЕРХ, 4 клика — ВНИЗ (с озвучкой)."""
+    """3 клика - громкость ВВЕРХ, 4 клика - ВНИЗ (с озвучкой)."""
     controller = FakeController()
     controller.volume = 40
     gesture = _gesture(controller)
@@ -361,7 +361,7 @@ def test_release_accrues_clicks_in_window() -> None:
 
 
 def test_config_click_window_default() -> None:
-    """Окно серии по умолчанию — 0.7 с (успевает медленный второй клик)."""
+    """Окно серии по умолчанию - 0.7 с (успевает медленный второй клик)."""
     assert GPIOConfig().click_window == 0.7
     assert _build_config({}, PROJECT_ROOT).gpio.click_window == 0.7
 
@@ -488,7 +488,7 @@ def test_hold_beeps_once_on_press() -> None:
 
 
 def test_beep_disabled_by_config() -> None:
-    """``gpio.beep_enabled=false`` — писк не создаётся и не играет."""
+    """``gpio.beep_enabled=false`` - писк не создаётся и не играет."""
     controller = FakeController()
     created = []
 
@@ -706,7 +706,7 @@ def test_hold_before_source_milestone_does_nothing() -> None:
     finally:
         gesture.close()
     assert controller.calls == []
-    assert len(fake_beep.started) == 1  # ровно один — с нажатия
+    assert len(fake_beep.started) == 1  # ровно один - с нажатия
 
 
 def test_hold_source_milestone_at_two_seconds_speaks_then_switches_source() -> None:
@@ -982,7 +982,7 @@ def test_state_provider_explicit_announcing_callable() -> None:
 
 
 def test_state_provider_without_announcing_signal() -> None:
-    """Контроллер без ``is_announcing`` — просто нет объявления, без падения."""
+    """Контроллер без ``is_announcing`` - просто нет объявления, без падения."""
     class Bare:
         def __init__(self) -> None:
             self.source = "radio"
@@ -1038,7 +1038,7 @@ def test_state_provider_caches_player_status() -> None:
     provider()
     assert controller.calls == 2
 
-    # Внутри окна состояние обновляется из кэша — без запроса.
+    # Внутри окна состояние обновляется из кэша - без запроса.
     controller.state = "pause"
     assert provider() == led_mod.STATE_RADIO
     assert controller.calls == 2
@@ -1049,7 +1049,7 @@ def test_state_provider_caches_player_status() -> None:
 
 
 def test_state_provider_status_poll_zero_disables_cache() -> None:
-    """``status_poll=0`` — каждый вызов идёт в плеер (режим тестов)."""
+    """``status_poll=0`` - каждый вызов идёт в плеер (режим тестов)."""
     controller = _CountingStatus()
     provider = gpio_io.make_state_provider(
         controller, GPIOConfig(), net_check=lambda: True, status_poll=0
@@ -1314,7 +1314,7 @@ def _pin_hold_gesture(controller, clock, cap, button, click_window=10.0):
 
 
 def test_hold_monitor_finishes_press_by_pin_when_release_is_lost() -> None:
-    """``when_released`` потерян: пин отпущен — монитор завершает нажатие кликом."""
+    """``when_released`` потерян: пин отпущен - монитор завершает нажатие кликом."""
     controller = FakeController()
     clock = _Clock(0.0)
     button = FakeButton(pressed=True)
@@ -1337,7 +1337,7 @@ def test_hold_monitor_finishes_press_by_pin_when_release_is_lost() -> None:
 
 
 def test_hold_monitor_with_pin_still_pressed_powers_off() -> None:
-    """Пин читается нажатым всё удержание — poweroff на 30 с как раньше."""
+    """Пин читается нажатым всё удержание - poweroff на 30 с как раньше."""
     controller = FakeController()
     clock = _Clock(0.0)
     button = FakeButton(pressed=True)
@@ -1367,7 +1367,7 @@ def test_hold_monitor_single_unpressed_poll_is_debounce() -> None:
         time.sleep(0.001)
         clock.t = min(clock.t + 0.1, 2.0)
         sleeps["n"] += 1
-        # Первый опрос после сна увидит False, следующий — снова True.
+        # Первый опрос после сна увидит False, следующий - снова True.
         button.is_pressed = sleeps["n"] != 1
 
     gesture = _gesture(
@@ -1394,7 +1394,7 @@ def test_hold_monitor_single_unpressed_poll_is_debounce() -> None:
 
 
 def test_pin_finish_then_when_released_counts_one_click() -> None:
-    """Монитор и ``when_released`` оба завершили нажатие — клик ровно один."""
+    """Монитор и ``when_released`` оба завершили нажатие - клик ровно один."""
     controller = FakeController()
     clock = _Clock(0.0)
     button = FakeButton(pressed=True)

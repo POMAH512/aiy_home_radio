@@ -207,7 +207,7 @@ def test_greeting_text_blank_city_is_ignored() -> None:
 
 
 def _geo_runner(tmp_path, cfg) -> "init.InitRunner":
-    """InitRunner с минимумом заглушек — для проверки чтения geo.json."""
+    """InitRunner с минимумом заглушек - для проверки чтения geo.json."""
     return init.InitRunner(
         cfg,
         run=FakeRun(),
@@ -265,14 +265,14 @@ def test_resolve_ip_returns_non_empty_string() -> None:
 
 
 def test_resolve_ip_prefers_default_route(monkeypatch) -> None:
-    """Адрес для приветствия — тот, через который есть интернет (SSH/веб)."""
+    """Адрес для приветствия - тот, через который есть интернет (SSH/веб)."""
     monkeypatch.setattr(init, "_route_source_ipv4", lambda: "192.168.1.109")
     monkeypatch.setattr(init, "interface_ipv4", lambda iface: "192.168.4.1")
     assert init.resolve_ip() == "192.168.1.109"
 
 
 def test_resolve_ip_skips_ap_address(monkeypatch) -> None:
-    """192.168.4.1 — шлюз точки доступа, из домашней сети он недоступен."""
+    """192.168.4.1 - шлюз точки доступа, из домашней сети он недоступен."""
     monkeypatch.setattr(init, "_route_source_ipv4", lambda: None)
 
     def fake_iface(name: str):
@@ -502,7 +502,7 @@ def _chain(cfg=None, **responses):
 
 
 def test_chain_ready_uses_only_pa12_commands() -> None:
-    """На PA 12.2 нет ``get-default-sink``/``get-sink-*`` — их не должно быть."""
+    """На PA 12.2 нет ``get-default-sink``/``get-sink-*`` - их не должно быть."""
     run, runner = _chain()
     result = runner.chain_ready()
 
@@ -570,7 +570,7 @@ def test_volume_sets_mpd_when_boot_volume(tmp_path) -> None:
 
 
 def test_volume_uses_boot_volume_when_audio_boot_none() -> None:
-    """Нет audio.boot_volume — громкость MPD берётся из boot.volume (20 при включении)."""
+    """Нет audio.boot_volume - громкость MPD берётся из boot.volume (20 при включении)."""
     cfg = Config()
     cfg.audio.boot_volume = None
     cfg.boot.volume = 20
@@ -641,7 +641,7 @@ def test_greeting_is_idempotent_within_boot(tmp_path) -> None:
     runner2.p7_greeting()
     assert tts2.calls == []  # уже озвучено в этом загрузе
 
-    # Новый загруз — снова озвучиваем.
+    # Новый загруз - снова озвучиваем.
     tts3 = FakeTTS()
     runner3 = init.InitRunner(
         cfg,
@@ -658,7 +658,7 @@ def test_greeting_is_idempotent_within_boot(tmp_path) -> None:
 
 
 def test_greeting_wait_pad_only_on_final_jingle(tmp_path) -> None:
-    """jingle1 и речь — без ожидания пада; финальный jingle2 — с полным."""
+    """jingle1 и речь - без ожидания пада; финальный jingle2 - с полным."""
     cfg = Config()
     cfg.paths.sounds_dir = tmp_path
     (tmp_path / "r2d2.mp3").write_bytes(b"x")
@@ -782,7 +782,7 @@ def test_greeting_does_not_extend_budget_and_completes(tmp_path) -> None:
     waits = []
 
     class SlowTTS(FakeTTS):
-        """Каждый шаг «съедает» 16 с — больше остатка после старта P7."""
+        """Каждый шаг «съедает» 16 с - больше остатка после старта P7."""
 
         def play_file(
             self, path, duck=False, volume=None, wait_pad=True, pad_ms=None

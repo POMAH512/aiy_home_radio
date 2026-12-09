@@ -456,7 +456,7 @@ def test_abort_discards_prefetched_transient_files(tmp_path, monkeypatch) -> Non
     def synth(text: str) -> Path:
         # Файл появляется именно в момент синтеза (как в жизни). Если создавать
         # его заранее, тест начнёт «убирать» файл задачи, которая вообще не
-        # стартовала, — и будет зависеть от скорости запуска потоков.
+        # стартовала, - и будет зависеть от скорости запуска потоков.
         if text == "three":
             started_three.set()
             release_three.wait(timeout=5.0)
@@ -507,7 +507,7 @@ def test_abort_discards_prefetched_transient_files(tmp_path, monkeypatch) -> Non
     # Отпускаем синтез «три» уже после аборта: колбэк уборки обязан сработать.
     release_three.set()
     assert discarded.wait(2.0), "файл несыгранной фразы остался на диске"
-    assert "three" in paths, "«три» не синтезировалась — уборку проверить нечем"
+    assert "three" in paths, "«три» не синтезировалась - уборку проверить нечем"
     assert not paths["three"].exists()
     assert paths["three"] not in engine._transient
 

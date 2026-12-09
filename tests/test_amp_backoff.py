@@ -15,7 +15,7 @@ class FakeResult:
 
 
 class Runner:
-    """``raspi-gpio``: уровни из очереди, дальше — 0 (усилитель не поднялся)."""
+    """``raspi-gpio``: уровни из очереди, дальше - 0 (усилитель не поднялся)."""
 
     def __init__(self, levels=None):
         self.levels = list(levels or [])
@@ -115,7 +115,7 @@ def test_failed_cycles_are_spaced_by_exponential_backoff(caplog) -> None:
         assert not blocked.cycled
         assert (mpd.stops, mpd.plays) == (1, 1)
 
-        clock.advance(1.0)  # ровно 30 с — попытка разрешена
+        clock.advance(1.0)  # ровно 30 с - попытка разрешена
         retried = _run(mpd, runner, clock, backoff, slept)
         assert retried.cycled
         assert (mpd.stops, mpd.plays) == (2, 2)

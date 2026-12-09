@@ -120,7 +120,7 @@ def test_read_geo_age_from_mtime_when_timestamp_bad(tmp_path) -> None:
 
 
 def test_read_geo_clamps_negative_age(tmp_path) -> None:
-    """Часы ушли назад — возраст не отрицательный."""
+    """Часы ушли назад - возраст не отрицательный."""
     future = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 3600))
     path = _write_geo(tmp_path / "geo.json", timestamp=future)
     info = geo.read_geo(path)
@@ -217,7 +217,7 @@ def test_haversine_known_distance() -> None:
 
 
 def test_build_clusters_merges_close_points() -> None:
-    """Точки в пределах 400 м — один кластер, центр между ними."""
+    """Точки в пределах 400 м - один кластер, центр между ними."""
     clusters = geo.build_clusters(
         [
             _provider("a", 1.0, 53.1900, 45.0100),
@@ -230,7 +230,7 @@ def test_build_clusters_merges_close_points() -> None:
 
 
 def test_build_clusters_keeps_far_points_apart() -> None:
-    """Точки в разных городах — разные кластеры, первый тяжелее."""
+    """Точки в разных городах - разные кластеры, первый тяжелее."""
     clusters = geo.build_clusters(
         [
             _provider("a", 1.0, 53.19, 45.01),
@@ -250,7 +250,7 @@ def test_build_clusters_ignores_failed_providers() -> None:
 
 
 def test_accuracy_stats_radius_and_spread() -> None:
-    """Радиус покрывает 75 % веса, spread — максимальное расхождение."""
+    """Радиус покрывает 75 % веса, spread - максимальное расхождение."""
     clusters = geo.build_clusters(
         [
             _provider("a", 1.0, 53.19, 45.01),
@@ -263,7 +263,7 @@ def test_accuracy_stats_radius_and_spread() -> None:
 
 
 def test_resolve_city_takes_nearest_provider() -> None:
-    """Город — у провайдера, чья точка ближе к центру кластера."""
+    """Город - у провайдера, чья точка ближе к центру кластера."""
     providers = [
         _provider("far", 1.0, 55.0, 37.0, "Москва"),
         _provider("near", 0.5, 53.19, 45.01, "Пенза"),
@@ -333,7 +333,7 @@ def test_resolve_coordinates_none(tmp_path) -> None:
 
 
 def test_detect_public_ip_uses_first_valid(monkeypatch) -> None:
-    """Первый валидный IP из источников; два одинаковых — без предупреждения."""
+    """Первый валидный IP из источников; два одинаковых - без предупреждения."""
     answers = {geo.IP_SOURCES[0]: "203.0.113.7", geo.IP_SOURCES[1]: "203.0.113.7"}
 
     def fake_get(url, timeout, want_json=True, retries=1):
@@ -453,7 +453,7 @@ def test_city_for_greeting_disabled(tmp_path) -> None:
 
 
 def test_geo_refresher_retries_until_success(tmp_path) -> None:
-    """Одна попытка не удалась — поток повторяет до первого успеха."""
+    """Одна попытка не удалась - поток повторяет до первого успеха."""
     cfg = _config_with_geo(tmp_path, retry_seconds=0.01)
     calls = []
 

@@ -20,7 +20,7 @@
 
 Приоритет координат для погоды: ``geo.json`` → ``weather.latitude/longitude``.
 
-Модуль — ещё и CLI: ``python -m radio.geo [--out FILE] [--json] [--ip]``.
+Модуль - ещё и CLI: ``python -m radio.geo [--out FILE] [--json] [--ip]``.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ log = logging.getLogger(__name__)
 
 #: Версия формата ``geo.json``.
 VERSION = "2.0"
-#: User-Agent: Nominatim требует свой, остальные — просто вежливый.
+#: User-Agent: Nominatim требует свой, остальные - просто вежливый.
 USER_AGENT = "radio-geo/2.0 (Raspberry Pi; keyless geolocation)"
 #: Формат ``timestamp`` в ``geo.json`` (локальное время).
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
@@ -56,7 +56,7 @@ CLUSTER_RADIUS_M = 400.0
 #: Сколько источников публичного IP спрашивать максимум.
 _IP_SOURCES_NEEDED = 2
 
-#: Источники публичного IP (первый — основной).
+#: Источники публичного IP (первый - основной).
 IP_SOURCES = [
     "https://api.ipify.org",
     "https://ifconfig.me/ip",
@@ -65,7 +65,7 @@ IP_SOURCES = [
 ]
 
 #: Три независимых бэкенда. ip-api.com отдаёт город по-русски (``lang=ru``)
-#: и поэтому предпочтителен для названия; ipwho.is — первый по надёжности.
+#: и поэтому предпочтителен для названия; ipwho.is - первый по надёжности.
 IPINFO_URL = "https://ipinfo.io/{ip}json"
 IPWHO_URL = "https://ipwho.is/{ip}"
 IPAPI_URL = (
@@ -73,7 +73,7 @@ IPAPI_URL = (
     "?fields=status,message,country,countryCode,regionName,city,zip,lat,lon,"
     "timezone,isp,org,as,query&lang=ru"
 )
-#: Кто отдаёт город prefer-но: 0 — лучше всех (русское имя), 9 — нейтрально.
+#: Кто отдаёт город prefer-но: 0 - лучше всех (русское имя), 9 - нейтрально.
 CITY_PRIORITY = {"ip-api.com": 0, "ipwho.is": 1, "ipinfo.io": 2}
 #: Насколько точка провайдера может расходиться с центром кластера, чтобы его
 #: название города считалось тем же городом (м). Провайдеры дают свои центры с
@@ -115,7 +115,7 @@ def prefer_ipv4() -> None:
 
 
 def _opener(insecure: bool):
-    """Opener без проверки сертификата — только как второй шанс (старый CA)."""
+    """Opener без проверки сертификата - только как второй шанс (старый CA)."""
     with _OPENERS_LOCK:
         if insecure not in _OPENERS:
             handlers = []
@@ -160,7 +160,7 @@ def http_get(
 ) -> Tuple[Any, Optional[BaseException]]:
     """GET с таймаутом. Возвращает ``(data, None)`` или ``(None, error)``.
 
-    ``retries`` — только для временных сбоев (DNS, обрыв). Сертификат
+    ``retries`` - только для временных сбоев (DNS, обрыв). Сертификат
     проверяется; при ошибке сертификата пробуем второй opener без проверки
     (на Pi со старым CA это бывает).
     """
@@ -335,7 +335,7 @@ def parse_ipinfo(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-#: Три независимых бэкенда (ipwho.is и ipwhois.app ранее делили один — убран).
+#: Три независимых бэкенда (ipwho.is и ipwhois.app ранее делили один - убран).
 PROVIDERS: List[Dict[str, Any]] = [
     {
         "name": "ipwho.is",
@@ -405,8 +405,8 @@ def query_providers(ip: Optional[str], timeout: float) -> List[Dict[str, Any]]:
 def build_clusters(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Кластеризует точки провайдеров (радиус ``CLUSTER_RADIUS_M``).
 
-    Вес кластера — сумма весов провайдеров, попавших в него; центр —
-    среднее по точкам. Первый кластер — самый «тяжёлый».
+    Вес кластера - сумма весов провайдеров, попавших в него; центр -
+    среднее по точкам. Первый кластер - самый «тяжёлый».
     """
     points = [item for item in providers if item.get("ok")]
     clusters: List[Dict[str, Any]] = []
@@ -467,10 +467,10 @@ def accuracy_stats(
 def resolve_city(
     providers: List[Dict[str, Any]], primary: Dict[str, Any]
 ) -> Optional[str]:
-    """Город — у провайдера, чья точка ближе к центру кластера.
+    """Город - у провайдера, чья точка ближе к центру кластера.
 
     При равном расстоянии выигрывает ``CITY_PRIORITY`` (ip-api.com отдаёт
-    русское название — его и произносит приветствие).
+    русское название - его и произносит приветствие).
     """
     candidates = [item for item in providers if item.get("ok") and item.get("city")]
     if not candidates:
@@ -541,7 +541,7 @@ def _age_seconds(path: Path, timestamp: Any) -> Optional[float]:
 
 
 def read_geo(path: Union[str, Path]) -> Optional[GeoInfo]:
-    """Читает ``geo.json``; ``None`` — файла нет или он не объект.
+    """Читает ``geo.json``; ``None`` - файла нет или он не объект.
 
     Битые поля не ломают чтение: получается ``GeoInfo`` без координат.
     """
@@ -576,7 +576,7 @@ def read_geo(path: Union[str, Path]) -> Optional[GeoInfo]:
 
 
 def read_city(path: Union[str, Path]) -> Optional[str]:
-    """Город из ``geo.json`` (``None`` — нет файла/города)."""
+    """Город из ``geo.json`` (``None`` - нет файла/города)."""
     info = read_geo(path)
     return info.city if info is not None else None
 
@@ -670,7 +670,7 @@ def refresh_geo(
         warnings.append("город не определён ни одним провайдером")
     if spread > 1500:
         warnings.append(
-            "источники расходятся на %.1f км — город определён грубо" % (spread / 1000.0)
+            "источники расходятся на %.1f км - город определён грубо" % (spread / 1000.0)
         )
 
     payload = _build_payload(
@@ -719,17 +719,17 @@ def city_for_greeting(
     ip_timeout: float = 3.0,
     refresh_timeout: Optional[float] = None,
 ) -> Optional[str]:
-    """Город для приветствия: кэш, а при смене публичного IP — свежий.
+    """Город для приветствия: кэш, а при смене публичного IP - свежий.
 
-    Логика (решение 22.10.2026): возраст сам по себе ничего не значит —
+    Логика (решение 22.10.2026): возраст сам по себе ничего не значит -
     устройство может стоять выключенным ночь в том же городе. Признак
-    переезда — смена публичного IP.
+    переезда - смена публичного IP.
 
-    1. Нет кэша — ``None`` (приветствие без города).
-    2. IP не определился (нет сети) или совпал с кэшем — город из кэша,
+    1. Нет кэша - ``None`` (приветствие без города).
+    2. IP не определился (нет сети) или совпал с кэшем - город из кэша,
        мгновенно.
-    3. IP изменился — обновляем кэш (``refresh_geo`` с урезанным таймаутом)
-       и говорим новый город; не вышло — ``None`` (не врём).
+    3. IP изменился - обновляем кэш (``refresh_geo`` с урезанным таймаутом)
+       и говорим новый город; не вышло - ``None`` (не врём).
     """
     geo_cfg = getattr(cfg, "geo", None)
     if geo_cfg is None or not getattr(geo_cfg, "enabled", True):
@@ -756,14 +756,14 @@ def city_for_greeting(
     fresh = refresh_geo(cfg, timeout=per_request, public_ip=current_ip)
     if fresh is not None and fresh.city:
         return fresh.city
-    log.warning("geo: город после смены IP не определён — приветствие без города")
+    log.warning("geo: город после смены IP не определён - приветствие без города")
     return None
 
 
 class GeoRefresher:
     """Фоновое обновление ``geo.json`` в ``radio-web``.
 
-    Одна попытка при старте; если не вышло — повтор каждые
+    Одна попытка при старте; если не вышло - повтор каждые
     ``geo.retry_seconds`` до первого успеха. После успеха поток выходит:
     смена IP ловится при следующей загрузке (``city_for_greeting``).
     """
@@ -828,7 +828,7 @@ def _parse_args(argv: Optional[List[str]] = None):
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    """CLI: 0 — успех, 2 — геоданные не получены, 130 — Ctrl-C."""
+    """CLI: 0 - успех, 2 - геоданные не получены, 130 - Ctrl-C."""
     args = _parse_args(argv)
     timeout = max(1.0, float(args.timeout))
 
