@@ -282,6 +282,11 @@ def test_normalize_title_matches_server_canon(title: str, expected: str) -> None
     assert normalize_title(title) == expected
 
 
+@pytest.mark.parametrize("dash", ["-", "\u2013", "\u2014", "\u2011"])
+def test_normalize_title_handles_dash_variants(dash: str) -> None:
+    assert normalize_title(f"Земфира {dash} Хочешь? (Official Video)") == "земфира хочешь"
+
+
 def test_normalize_title_never_empty_for_non_empty_input() -> None:
     """Вход с буквами/цифрами не должен давать пустой ключ (``"" in n`` истинно)."""
     for title in ("HD", "4K", "Official Video (Premiere 2025)"):
