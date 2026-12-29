@@ -111,10 +111,14 @@ class WeatherConfig:
     longitude: Optional[float] = None
     timeout: float = 15.0
     retries: int = 3
-    #: HTTP-прокси для запросов погоды (``http://127.0.0.1:12334`` - SSH-туннель
-    #: до Hiddify на Pi 5); ``None`` - напрямую. api.met.no из домашней сети
-    #: не отвечает, через прокси - ~1 с.
+    #: HTTP-прокси для запросов погоды (на Pi 3 - ``http://127.0.0.1:12335``,
+    #: локальный Hiddify); ``None`` - напрямую. Сначала пробуется короткий
+    #: прямой запрос к MET, прокси - запасной путь.
     proxy: Optional[str] = None
+    #: Команда «прогрева» прокси при неудаче погоды (запуск в фоне, не чаще
+    #: раза в 20 мин); ``None``/"" - не запускать. На Pi 3:
+    #: ``sudo -n systemctl start --no-block vpngw-refresh.service``.
+    refresh_command: Optional[str] = None
 
     @property
     def configured(self) -> bool:
@@ -464,6 +468,9 @@ def _build_config(data: Dict[str, Any], root: Path) -> Config:
         proxy=(str(weather_data["proxy"]).strip() or None)
         if weather_data.get("proxy")
         else None,
+        refresh_command=(str(weather_data["refresh_command"]).strip() or None)
+        if weather_data.get("refresh_command")
+        else None,
     )
 
     geo_data = data.get("geo") or {}
@@ -729,6 +736,9 @@ def _apply_env(cfg: Config, paths_data: Optional[Dict[str, Any]] = None) -> None
     weather_proxy = os.environ.get("RADIO_WEATHER_PROXY")
     if weather_proxy is not None:
         cfg.weather.proxy = weather_proxy.strip() or None
+    weather_refresh = os.environ.get("RADIO_WEATHER_REFRESH_COMMAND")
+    if weather_refresh is not None:
+        cfg.weather.refresh_command = weather_refresh.strip() or None
 
     # Геоданные: город и координаты из geo.json
     if get("RADIO_GEO_ENABLED"):

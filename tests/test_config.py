@@ -81,6 +81,26 @@ def test_weather_proxy_env_override(tmp_path, monkeypatch) -> None:
     assert load_config(path).weather.proxy is None
 
 
+def test_weather_refresh_command_from_yaml_and_env(tmp_path, monkeypatch) -> None:
+    """weather.refresh_command читается из yaml; env перекрывает и отключает."""
+    command = "sudo -n systemctl start --no-block vpngw-refresh.service"
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"weather:\n  refresh_command: {command}\n", encoding="utf-8"
+    )
+    assert load_config(path).weather.refresh_command == command
+
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("weather:\n  refresh_command: ''\n", encoding="utf-8")
+    assert load_config(empty).weather.refresh_command is None
+
+    monkeypatch.setenv("RADIO_WEATHER_REFRESH_COMMAND", "echo refresh")
+    assert load_config(path).weather.refresh_command == "echo refresh"
+
+    monkeypatch.setenv("RADIO_WEATHER_REFRESH_COMMAND", "")
+    assert load_config(path).weather.refresh_command is None
+
+
 def test_relative_paths_resolved_to_root(tmp_path) -> None:
     """Относительные пути разрешаются от корня проекта."""
     path = tmp_path / "config.yaml"

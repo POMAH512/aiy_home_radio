@@ -14,14 +14,19 @@
 поэтому модуль можно импортировать и тестировать без установленного requests.
 Координаты берутся из ``geo.json``, затем из ``config.yaml``.
 
-Если задан ``weather.proxy`` (на Pi 3 - ``http://127.0.0.1:12334``, SSH-туннель
-до Hiddify на Pi 5), оба запроса идут через этот HTTP-прокси: ``api.met.no``
-из домашней сети недоступен напрямую (TCP-таймаут), а через VPN отвечает ~1 с.
+Если задан ``weather.proxy`` (на Pi 3 - ``http://127.0.0.1:12335``, локальный
+Hiddify-прокси), сначала делается короткий прямой зонд MET: ответил 200 -
+работаем без прокси (обычно так быстрее); не ответил - запросы идут через
+прокси. Если погода так и не получена и задана ``weather.refresh_command`` -
+в фоне запускается «прогрев» прокси (на Pi 3 - ``vpngw-refresh.service``).
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import shlex
+import subprocess
 import time
 from typing import Any, Dict, Optional, Tuple
 
@@ -41,6 +46,13 @@ _MET_TIMEOUT = 8.0
 _WTTR_TIMEOUT = 8.0
 #: Сколько попыток делать к MET, прежде чем уйти на запасной источник.
 _MET_ATTEMPTS = 2
+#: Предел «быстрого зонда» напрямую (без прокси), сек. Прямой MET обычно
+#: отвечает за ~0.2-0.3 с; если за это время не вышло - идём через прокси,
+#: чтобы не терять секунды на заблокированном прямом пути.
+_DIRECT_PROBE_TIMEOUT = 2.5
+#: Не чаще одного автозапуска прогрева прокси в этот интервал, сек
+#: (refresh идёт ~18-20 мин; отметка - ``data/.weather-refresh.last``).
+_REFRESH_COOLDOWN = 1200.0
 
 #: ``symbol_code`` MET (без суффикса времени суток) → ближайший WMO-код.
 _MET_SYMBOL_TO_WMO = {
@@ -178,7 +190,8 @@ def clothing_hint(
 
     Возвращает одно базовое предложение по «ощущаемой» температуре и не более
     одного дополнительного предложения. Приоритет дополнения: осадки, сильный
-    ветер (>= 8 м/с), высокая влажность (>= 80 %). Лёгкая шапка входит в базовый
+    ветер (>= 8 м/с), высокая влажность (>= 80 %, только при ощущаемой выше
+    0 °C: в мороз «сыро» не говорим). Лёгкая шапка входит в базовый
     совет для 5..10 °C и для 10..15 °C при ветре >= 4 м/с. Влажность описывается
     качественно (ткань, непромокаемость, душность), без числовой поправки:
     ``FeelsLikeC`` у wttr.in уже учитывает ветер и влажность.
@@ -272,7 +285,7 @@ def clothing_hint(
             extra = "Сильный ветер - не надевайте широкополую шляпу."
         else:
             extra = "Сильный ветер - нужна ветрозащита и капюшон."
-    elif humidity is not None and humidity >= 80:
+    elif humidity is not None and humidity >= 80 and temp > 0:
         if temp <= 10:
             extra = "Сыро - выбирайте непромокаемую обувь и одежду не из хлопка."
         elif temp > 20:
@@ -343,6 +356,23 @@ def fetch_weather(
     budget = max(3.0, float(config.timeout))
     started = time.monotonic()
 
+    if proxies is not None:
+        # Быстрый зонд напрямую: MET ответил 200 - тоннель не нужен (и это
+        # быстрее). Не вышло - ниже обычный путь через прокси.
+        direct = _fetch_met(
+            http,
+            lat,
+            lon,
+            timeout=min(_DIRECT_PROBE_TIMEOUT, budget),
+            proxies=None,
+            attempts=1,
+            quiet=True,
+        )
+        if direct is not None:
+            log.info("MET доступен напрямую — работаю без прокси")
+            return direct
+        log.info("MET напрямую не ответил — запрашиваю через прокси")
+
     data = _fetch_met(
         http, lat, lon, timeout=min(_MET_TIMEOUT, budget), proxies=proxies
     )
@@ -366,12 +396,19 @@ def _fetch_met(
     lon: float,
     timeout: float,
     proxies: dict[str, str] | None = None,
+    attempts: int = _MET_ATTEMPTS,
+    quiet: bool = False,
 ) -> Optional[dict]:
-    """Запрос к MET Norway (Locationforecast 2.0 compact)."""
+    """Запрос к MET Norway (Locationforecast 2.0 compact).
+
+    ``quiet`` - писать ошибки в DEBUG (для пробного прямого зонда, когда
+    недоступность прямого пути - штатная ситуация).
+    """
     params = {"lat": round(float(lat), 4), "lon": round(float(lon), 4)}
     headers = {"User-Agent": USER_AGENT}
     extra: dict[str, Any] = {"proxies": proxies} if proxies else {}
-    for attempt in range(1, _MET_ATTEMPTS + 1):
+    report = log.debug if quiet else log.warning
+    for attempt in range(1, max(1, attempts) + 1):
         try:
             response = http.get(
                 MET_URL,
@@ -384,11 +421,11 @@ def _fetch_met(
                 data = _normalize_met(response.json())
                 if data is not None:
                     return data
-                log.warning("MET: ответ без ожидаемых полей")
+                report("MET: ответ без ожидаемых полей")
             else:
-                log.warning("MET вернул HTTP %s", response.status_code)
+                report("MET вернул HTTP %s", response.status_code)
         except Exception as exc:  # noqa: BLE001 - сеть бывает любой
-            log.warning("Ошибка запроса MET (попытка %d): %s", attempt, exc)
+            report("Ошибка запроса MET (попытка %d): %s", attempt, exc)
     return None
 
 
@@ -584,6 +621,58 @@ def format_weather(data: dict[str, Any] | None) -> str:
     )
 
 
+def _run_refresh_command(command: str) -> bool:
+    """Запустить команду прогрева прокси в фоне (не блокируя запрос погоды)."""
+    try:
+        subprocess.Popen(
+            shlex.split(command),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        return True
+    except Exception:  # noqa: BLE001 - прогрев не должен ломать запрос погоды
+        log.warning("Не удалось запустить прогрев прокси", exc_info=True)
+        return False
+
+
+def _maybe_refresh_proxy(cfg: Config) -> None:
+    """После неудачи погоды запустить «прогрев» прокси (если настроен).
+
+    Команда - ``weather.refresh_command`` (на Pi 3: ``sudo -n systemctl start
+    --no-block vpngw-refresh.service``). Запускается в фоне; повтор не чаще
+    раза в :data:`_REFRESH_COOLDOWN` секунд (отметка ``.weather-refresh.last``
+    в каталоге данных). Без ``weather.proxy`` прогрев не нужен.
+    """
+    weather_cfg = getattr(cfg, "weather", None)
+    command = str(getattr(weather_cfg, "refresh_command", "") or "").strip()
+    proxy = str(getattr(weather_cfg, "proxy", "") or "").strip()
+    if not command or not proxy:
+        return
+    data_dir = getattr(getattr(cfg, "paths", None), "data_dir", None)
+    stamp = os.path.join(str(data_dir), ".weather-refresh.last") if data_dir else None
+    now = time.time()
+    if stamp:
+        try:
+            if os.path.exists(stamp) and now - os.path.getmtime(stamp) < _REFRESH_COOLDOWN:
+                log.info("Погода недоступна; прогрев прокси уже запускали недавно")
+                return
+        except OSError:
+            log.debug("не удалось прочитать отметку прогрева", exc_info=True)
+    log.warning("Погода недоступна — запускаю прогрев прокси: %s", command)
+    if not _run_refresh_command(command):
+        return
+    if stamp:
+        try:
+            os.makedirs(os.path.dirname(stamp), exist_ok=True)
+            with open(stamp, "a", encoding="utf-8"):
+                pass
+            os.utime(stamp, (now, now))
+        except OSError:
+            log.debug("не удалось записать отметку прогрева", exc_info=True)
+
+
 def get_weather_text(
     cfg: Config,
     session: Any = None,
@@ -593,10 +682,12 @@ def get_weather_text(
 
     ``coordinates`` - уже разрешённые координаты (``geo.json`` → конфиг).
     Если не переданы, разрешаются здесь; веб-обработчик передаёт их, чтобы
-    не читать ``geo.json`` дважды на один запрос.
+    не читать ``geo.json`` дважды на один запрос. При полной неудаче (оба
+    источника) запускается автопрогрев прокси, если он настроен.
     """
     if coordinates is None:
         coordinates = resolve_coordinates(cfg)
-    return format_weather(
-        fetch_weather(cfg.weather, session=session, coordinates=coordinates)
-    )
+    data = fetch_weather(cfg.weather, session=session, coordinates=coordinates)
+    if data is None:
+        _maybe_refresh_proxy(cfg)
+    return format_weather(data)
